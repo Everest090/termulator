@@ -1,0 +1,565 @@
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
+import { createRoot } from 'react-dom/client'
+import { Terminal as XTerm } from '@xterm/xterm'
+import { FitAddon } from '@xterm/addon-fit'
+import '@xterm/xterm/css/xterm.css'
+import type { ClientMessage, ServerMessage } from '../shared/types'
+import './style.css'
+
+type Status = 'connecting' | 'ready' | 'ended' | 'error'
+
+type AuthState =
+  | { status: 'checking' }
+  | { status: 'signed-out'; configured: boolean }
+  | { status: 'signed-in'; email: string }
+
+const STATUS_LABEL: Record<Status, string> = {
+  connecting: 'Starting container',
+  ready: 'Connected',
+  ended: 'Session ended',
+  error: 'Unavailable',
+}
+
+function formatRemaining(ms: number): string {
+  const total = Math.max(0, Math.ceil(ms / 1000))
+  const minutes = Math.floor(total / 60)
+  const seconds = total % 60
+  return `${minutes}:${seconds.toString().padStart(2, '0')}`
+}
+
+function Brand() {
+  return (
+    <div className="brand">
+      <span className="brand-mark" aria-hidden="true">
+        &gt;_
+      </span>
+      <span className="brand-name">Coding Terminal</span>
+    </div>
+  )
+}
+
+function SignIn({
+  configured,
+  onSignedIn,
+}: {
+  configured: boolean
+  onSignedIn: (email: string) => void
+}) {
+  const [email, setEmail] = useState('')
+  const [code, setCode] = useState('')
+  const [error, setError] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!configured || submitting) return
+    setSubmitting(true)
+    setError('')
+    try {
+      const response = await fetch('/api/auth/sign-in', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, code }),
+      })
+      const body = (await response.json().catch(() => null)) as {
+        email?: string
+        error?: string
+      } | null
+      if (!response.ok || !body?.email) {
+        setError(body?.error || 'Could not sign in. Please try again.')
+        return
+      }
+      onSignedIn(body.email)
+    } catch {
+      setError('Could not reach the terminal server. Please try again.')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <main className="app auth-app">
+      <header className="topbar">
+        <Brand />
+      </header>
+      <section className="auth-shell" aria-labelledby="signin-title">
+        <h1 className="auth-title" id="signin-title">
+          Sign in
+        </h1>
+        <p className="auth-copy">
+          This terminal is limited to approved email addresses. Enter your email and the
+          sign-in code for this server.
+        </p>
+        {!configured ? (
+          <p className="auth-error" role="alert">
+            Sign-in is not set up on this server. Set <code>TERMINAL_ALLOWED_EMAILS</code>{' '}
+            and <code>TERMINAL_SIGN_IN_CODE</code>.
+          </p>
+        ) : (
+          <form className="auth-form" onSubmit={(event) => void submit(event)}>
+            <label>
+              <span>Email address</span>
+              <input
+                type="email"
+                name="email"
+                autoComplete="username"
+                autoFocus
+                required
+                value={email}
+                onChange={(event) => setEmail(event.target.value)}
+              />
+            </label>
+            <label>
+              <span>Sign-in code</span>
+              <input
+                type="password"
+                name="code"
+                autoComplete="current-password"
+                required
+                value={code}
+                onChange={(event) => setCode(event.target.value)}
+              />
+            </label>
+            {error && (
+              <p className="auth-error" role="alert">
+                {error}
+              </p>
+            )}
+            <button type="submit" className="new-session" disabled={submitting}>
+              {submitting ? 'Signing in…' : 'Sign in'}
+            </button>
+          </form>
+        )}
+      </section>
+    </main>
+  )
+}
+
+function App() {
+  const hostRef = useRef<HTMLDivElement>(null)
+  const wsRef = useRef<WebSocket | null>(null)
+  const tokenRef = useRef<string | null>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const terminalEndedRef = useRef(false)
+  const [auth, setAuth] = useState<AuthState>({ status: 'checking' })
+  const [status, setStatus] = useState<Status>('connecting')
+  const [notice, setNotice] = useState('Starting your container…')
+  const [expiresAt, setExpiresAt] = useState<number | null>(null)
+  const [now, setNow] = useState(() => Date.now())
+  const [restarting, setRestarting] = useState(false)
+  const [uploading, setUploading] = useState(false)
+  const [downloading, setDownloading] = useState(false)
+
+  useEffect(() => {
+    let cancelled = false
+    const check = async () => {
+      try {
+        const response = await fetch('/api/auth/me', { cache: 'no-store' })
+        const body = (await response.json().catch(() => null)) as {
+          configured?: boolean
+          signedIn?: boolean
+          email?: string
+        } | null
+        if (cancelled) return
+        if (body?.signedIn && body.email) {
+          setAuth({ status: 'signed-in', email: body.email })
+        } else {
+          setAuth({ status: 'signed-out', configured: body?.configured !== false })
+        }
+      } catch {
+        if (!cancelled) setAuth({ status: 'signed-out', configured: true })
+      }
+    }
+    void check()
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  useEffect(() => {
+    if (status !== 'ready') return
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [status])
+
+  useEffect(() => {
+    const host = hostRef.current
+    if (!host || auth.status !== 'signed-in') return
+
+    const terminal = new XTerm({
+      cursorBlink: true,
+      fontFamily:
+        'ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace',
+      fontSize: 14,
+      lineHeight: 1.25,
+      scrollback: 2000,
+      theme: {
+        background: '#0e1116',
+        foreground: '#e8e3d8',
+        cursor: '#f0b354',
+        cursorAccent: '#0e1116',
+        selectionBackground: '#34445a',
+        black: '#1b1f26',
+        red: '#e06c75',
+        green: '#98c379',
+        yellow: '#e5c07b',
+        blue: '#61afef',
+        magenta: '#c678dd',
+        cyan: '#56b6c2',
+        white: '#d7dae0',
+        brightBlack: '#5c6370',
+        brightRed: '#ef7b85',
+        brightGreen: '#b3d68f',
+        brightYellow: '#f2d18a',
+        brightBlue: '#7fc0f5',
+        brightMagenta: '#d79ae8',
+        brightCyan: '#74ccd6',
+        brightWhite: '#ffffff',
+      },
+    })
+    const fit = new FitAddon()
+    terminal.loadAddon(fit)
+    terminal.open(host)
+
+    const fitNow = () => {
+      try {
+        fit.fit()
+      } catch {}
+    }
+    fitNow()
+
+    const send = (message: ClientMessage) => {
+      const ws = wsRef.current
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message))
+    }
+    terminal.onData((data) => send({ type: 'input', data }))
+    terminal.onResize(({ cols, rows }) => send({ type: 'resize', cols, rows }))
+
+    const observer = new ResizeObserver(() => fitNow())
+    observer.observe(host)
+
+    let disposed = false
+
+    const connect = async () => {
+      let token: string
+      try {
+        const response = await fetch('/api/session', { cache: 'no-store' })
+        if (response.status === 401) {
+          if (!disposed) {
+            terminalEndedRef.current = true
+            setStatus('error')
+            setNotice('Your sign-in has expired. Reload the page to sign in again.')
+          }
+          return
+        }
+        const body = (await response.json()) as { token?: string }
+        if (!response.ok || !body.token) throw new Error('No session token')
+        token = body.token
+      } catch {
+        if (!disposed) {
+          terminalEndedRef.current = true
+          setStatus('error')
+          setNotice('Could not reach the terminal server. Reload the page to try again.')
+        }
+        return
+      }
+      if (disposed) return
+      tokenRef.current = token
+
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+      const ws = new WebSocket(
+        `${protocol}//${window.location.host}/ws?token=${encodeURIComponent(token)}`,
+      )
+      ws.binaryType = 'arraybuffer'
+      wsRef.current = ws
+
+      ws.onopen = () => {
+        if (disposed) return
+        ws.send(
+          JSON.stringify({
+            type: 'resize',
+            cols: terminal.cols,
+            rows: terminal.rows,
+          } satisfies ClientMessage),
+        )
+      }
+
+      ws.onmessage = (event) => {
+        if (disposed) return
+        if (event.data instanceof ArrayBuffer) {
+          terminal.write(new Uint8Array(event.data))
+          return
+        }
+        if (typeof event.data !== 'string') return
+        let message: ServerMessage
+        try {
+          message = JSON.parse(event.data) as ServerMessage
+        } catch {
+          return
+        }
+        if (message.type === 'ready') {
+          setStatus('ready')
+          setExpiresAt(message.expiresAt)
+          setNow(Date.now())
+          setNotice('Connected. Type a command below.')
+          terminal.focus()
+        } else if (message.type === 'exit') {
+          terminalEndedRef.current = true
+          setStatus('ended')
+          if (message.workspaceError) {
+            setNotice(`The shell exited with code ${message.code}. ${message.workspaceError}`)
+            terminal.write(`\r\n\x1b[33m[${message.workspaceError}]\x1b[0m\r\n`)
+          } else {
+            setNotice(
+              `The shell exited with code ${message.code}. Your files in /root are saved. Start a new session to continue.`,
+            )
+            terminal.write('\r\n\x1b[33m[container stopped]\x1b[0m\r\n')
+          }
+        } else if (message.type === 'ended') {
+          terminalEndedRef.current = true
+          setStatus('ended')
+          setNotice(message.message)
+          terminal.write(`\r\n\x1b[33m[${message.message}]\x1b[0m\r\n`)
+        } else if (message.type === 'error') {
+          terminalEndedRef.current = true
+          setStatus('error')
+          setNotice(message.message)
+        }
+      }
+
+      ws.onclose = () => {
+        if (disposed) return
+        if (wsRef.current === ws) wsRef.current = null
+        if (!terminalEndedRef.current) {
+          setStatus((current) =>
+            current === 'ready' || current === 'connecting' ? 'ended' : current,
+          )
+          setNotice(
+            'The live connection closed. Reload the page to reconnect, or start a new session.',
+          )
+        }
+      }
+    }
+    void connect()
+
+    return () => {
+      disposed = true
+      observer.disconnect()
+      wsRef.current?.close()
+      wsRef.current = null
+      tokenRef.current = null
+      terminal.dispose()
+    }
+  }, [auth.status])
+
+  async function startNewSession() {
+    if (restarting) return
+    setRestarting(true)
+    try {
+      await fetch('/api/session/end', { method: 'POST' })
+    } catch {
+      // Reloading still gives a fresh attempt.
+    }
+    window.location.reload()
+  }
+
+  async function signOut() {
+    try {
+      await fetch('/api/auth/sign-out', { method: 'POST' })
+    } catch {
+      // Reloading still signs out locally and shows sign-in again.
+    }
+    window.location.reload()
+  }
+
+  async function uploadFiles(event: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(event.target.files ?? [])
+    event.target.value = ''
+    if (files.length === 0 || uploading) return
+    const token = tokenRef.current
+    if (!token) {
+      setNotice('Start a session before uploading files.')
+      return
+    }
+    setUploading(true)
+    try {
+      const form = new FormData()
+      for (const file of files) form.append('files', file, file.name)
+      const response = await fetch('/api/workspace/upload', {
+        method: 'POST',
+        headers: { 'X-Terminal-Token': token },
+        body: form,
+      })
+      const body = (await response.json().catch(() => null)) as {
+        files?: string[]
+        error?: string
+      } | null
+      if (!response.ok) {
+        setNotice(body?.error || 'Could not upload the files. Please try again.')
+        return
+      }
+      const names = body?.files ?? []
+      const shown = names.slice(0, 3).join(', ')
+      const extra = names.length > 3 ? ` and ${names.length - 3} more` : ''
+      setNotice(`Uploaded to /root: ${shown}${extra}.`)
+    } catch {
+      setNotice('Could not upload the files. Please try again.')
+    } finally {
+      setUploading(false)
+    }
+  }
+
+  async function downloadWorkspace() {
+    if (downloading) return
+    const token = tokenRef.current
+    if (!token) {
+      setNotice('Could not download the workspace. Reload the page to try again.')
+      return
+    }
+    setDownloading(true)
+    try {
+      const response = await fetch('/api/workspace/download', {
+        headers: { 'X-Terminal-Token': token },
+        cache: 'no-store',
+      })
+      if (!response.ok) {
+        const body = (await response.json().catch(() => null)) as { error?: string } | null
+        setNotice(body?.error || 'Could not download the workspace. Please try again.')
+        return
+      }
+      const blob = await response.blob()
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'workspace.zip'
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      setNotice('Downloaded workspace.zip.')
+    } catch {
+      setNotice('Could not download the workspace. Please try again.')
+    } finally {
+      setDownloading(false)
+    }
+  }
+
+  if (auth.status === 'checking') {
+    return (
+      <main className="app auth-app">
+        <header className="topbar">
+          <Brand />
+        </header>
+        <p className="notice" role="status" aria-live="polite">
+          Checking sign-in…
+        </p>
+      </main>
+    )
+  }
+
+  if (auth.status === 'signed-out') {
+    return (
+      <SignIn
+        configured={auth.configured}
+        onSignedIn={(email) => {
+          setStatus('connecting')
+          setNotice('Starting your container…')
+          setAuth({ status: 'signed-in', email })
+        }}
+      />
+    )
+  }
+
+  const remaining = expiresAt !== null ? expiresAt - now : null
+
+  return (
+    <main className="app">
+      <header className="topbar">
+        <Brand />
+        <div className="session-info">
+          <span className="account" title="Signed-in account">
+            {auth.email}
+          </span>
+          <span className={`status status-${status}`} role="status" aria-live="polite">
+            <span className="dot" aria-hidden="true" />
+            {STATUS_LABEL[status]}
+          </span>
+          {status === 'ready' && remaining !== null && (
+            <span className="timer">Ends in {formatRemaining(remaining)}</span>
+          )}
+          <button
+            type="button"
+            className="tool-button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={uploading || restarting || status !== 'ready'}
+          >
+            {uploading ? 'Uploading…' : 'Upload files'}
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            hidden
+            onChange={(event) => void uploadFiles(event)}
+          />
+          <button
+            type="button"
+            className="tool-button"
+            onClick={() => void downloadWorkspace()}
+            disabled={downloading || restarting || status === 'connecting' || status === 'error'}
+          >
+            {downloading ? 'Preparing zip…' : 'Download zip'}
+          </button>
+          <button
+            type="button"
+            className="new-session"
+            onClick={() => void startNewSession()}
+            disabled={restarting || status === 'connecting'}
+          >
+            {restarting ? 'Starting…' : 'New session'}
+          </button>
+          <button
+            type="button"
+            className="tool-button"
+            onClick={() => void signOut()}
+            disabled={restarting}
+          >
+            Sign out
+          </button>
+        </div>
+      </header>
+
+      <section className="terminal-shell" aria-label="Terminal">
+        <div className="terminal-titlebar">
+          <span className="dots" aria-hidden="true">
+            <i />
+            <i />
+            <i />
+          </span>
+          <span className="terminal-title">dev@box · Alpine Linux · isolated container</span>
+        </div>
+        <div
+          className="terminal-host"
+          ref={hostRef}
+          aria-label="Interactive terminal. Type commands here."
+        />
+      </section>
+
+      <p className="notice" role="status" aria-live="polite">
+        {notice}
+      </p>
+      <p className="hint">
+        Each account gets its own container with no network access. It stops after 15 minutes,
+        and each process gets 60 seconds of CPU time. It has <code>python3</code>,{' '}
+        <code>node</code> and <code>npm</code>. Sample programs are ready: try{' '}
+        <code>python3 hello.py</code> or <code>node hello.js</code>, or edit them with{' '}
+        <code>vi hello.py</code>. Files in <code>/root</code> are saved for your next session: up
+        to 32 MB and 1,000 files or folders, with 10 MB per file. Use{' '}
+        <code>Upload files</code> to add files to <code>/root</code>, or{' '}
+        <code>Download zip</code> to get a copy.
+      </p>
+    </main>
+  )
+}
+
+createRoot(document.getElementById('root')!).render(<App />)

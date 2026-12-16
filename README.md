@@ -1,0 +1,365 @@
+# Coding Terminal
+
+A website with a real terminal that runs on the server. Users sign in through
+an email allowlist. Each signed-in account gets its own container, and
+commands run in a real Alpine Linux shell. Files in `/root` are saved for the
+next session of that account.
+
+The page started from the Freebuff `web-app` template. The notes demo, Worker
+API, D1 database and Cloudflare build were replaced by a Bun server with a
+WebSocket terminal. React and the template's build setup are kept.
+
+## Start and check
+
+```sh
+bun install
+bun run build
+bun run dev        # downloads the container image, then serves on port 3000
+bun run typecheck
+bun run test       # end-to-end check of a real terminal session
+```
+
+`bun run test` sets up the image if needed and runs `tests/e2e.test.ts`,
+`tests/workspace.test.ts`, `tests/files.test.ts`, `tests/runtime.test.ts`,
+`tests/managed-runtime.test.ts` and `tests/auth.test.ts`.
+The tests start their own server on a free port with separate instance and
+workspace folders and their own test allowlist and sign-in code, so they can
+run while the dev server is running. They sign in, start a session, run a
+command, check that host files and the network are hidden, and check that the
+container is stopped and its folder is removed on exit. They also check that
+files in `/root` are saved for the same account, come back in the next
+session, stay separate for another account, and follow the workspace size
+limits. The file test checks uploads, zip downloads, file name and path
+checks, symlink safety, size limits and download authentication. The runtime
+test uses a fake runtime to check the start and stop interface and the
+per-user and per-IP limits without starting containers. The managed runtime
+test uses a fake sandbox API factory to check sign-in, the no-network create
+options, input, output, resize, stop and start failure without network calls.
+The auth test checks the email allowlist, signed cookies, sign-out, sign-in
+failure rate limits and API rate limits.
+
+`bun run dev` runs `scripts/setup-rootfs.sh` first. It downloads a small Alpine
+Linux root filesystem (about 3 MB), installs Python 3, Node.js and npm with
+`apk`, and puts the result in `.runtime/rootfs` (about 115 MB on disk). The
+script is safe to run again: it skips work that is already done. `bun run
+start` starts the server without the download step and expects that folder to
+exist. The build writes the page to `dist/`.
+
+Sign-in comes from `.env` in the project root. Copy `.env.example` and set
+`TERMINAL_ALLOWED_EMAILS`, `TERMINAL_SIGN_IN_CODE` and
+`TERMINAL_SESSION_SECRET`. The local `.env` in this workspace has one preview
+account: `dev@local.test` with code `local-preview-code`. Change these values
+before any shared use. Without an allowlist and sign-in code, the page shows a
+setup message and the API refuses sign-in.
+
+## How it works
+
+- `src/client/main.tsx` — xterm.js terminal view and sign-in form. It sends
+  keystrokes and window size over a WebSocket, writes binary frames to the
+  screen, shows the signed-in email, and has buttons to upload files, download
+  the workspace as a zip and sign out.
+- `src/server/index.ts` — Bun HTTP and WebSocket server. It serves the built
+  page, handles allowlist sign-in and sign-out, sets signed HttpOnly
+  `SameSite=Lax` account, session and workspace cookies, checks the allowlist
+  cookie on protected routes, issues a signed token for `/ws`, applies HTTP
+  rate limits, and routes `/ws` to the session manager. The preview proxy
+  rewrites the `Host` header, so the token, not the `Host` header, proves the
+  WebSocket is same-site. It also serves the upload and download endpoints.
+- `src/server/auth.ts` — allowlist sign-in. It normalizes email addresses,
+  checks the shared sign-in code in constant time, signs and verifies the
+  `ct_user` cookie, and turns each email into a stable workspace ID.
+- `src/server/upload.ts` — checks upload requests: file count, names, sizes,
+  workspace limits, and safe writes into the live `/root` folder.
+- `src/server/archive.ts` — builds the workspace zip with the same size limits
+  and skips unsafe names and symlinks.
+- `src/server/session.ts` — one sandbox per session ID. It calls the sandbox
+  runtime to start and stop a sandbox, passes input/output and resize, applies
+  time, output and abuse limits, and waits for stop and workspace save work
+  when sessions end. When the server starts, it asks the runtime to save and
+  remove leftover sandboxes from an earlier run when the backend supports it.
+- `src/server/runtime.ts` — the `ContainerRuntime` interface for sandbox start,
+  input/output, resize and stop, the `ContainerSession` handle type, and the
+  `createContainerRuntime()` picker. `CONTAINER_RUNTIME` selects the backend and
+  defaults to `local`.
+- `src/server/local-runtime.ts` — the local development runtime. It uses
+  Linux namespaces, copies the base image per session, saves and restores
+  workspaces, and starts and stops the local shell process.
+- `src/server/e2b-runtime.ts` — the managed sandbox runtime. It uses the E2B
+  sandbox API with `E2B_API_KEY`, creates sandboxes with no internet access and
+  no public traffic, streams PTY input/output, resizes the terminal and kills
+  the sandbox on stop. The local runtime stays the default for development.
+- `src/server/limits.ts` — per-account and per-IP live session limits, start
+  rate limits, sign-in failure limits, HTTP API rate limits, plus client IP
+  selection.
+- `src/server/workspace.ts` — saves and restores the files in `/root` for each
+  account workspace, enforces the workspace limits, and deletes old saved
+  workspaces.
+- `src/server/container.ts` — low-level local helpers: builds the `unshare`
+  command, copies the base image, tracks instance files and stops stale
+  launchers.
+- `scripts/setup-rootfs.sh` — downloads the base image, installs `python3`,
+  `nodejs` and `npm` into it, and writes the sample programs `hello.py` and
+  `hello.js`. The install runs in a user namespace, so it needs no root access
+  on the host.
+- `scripts/container-enter.sh` — runs inside the new namespaces. It mounts a
+  private `/proc`, `/dev` entries and `/dev/pts`, sets resource limits, and
+  starts the shell in its own session with a controlling terminal.
+- Each session gets its own full copy of the image, about 115 MB of disk.
+
+### Why namespaces instead of Docker
+
+Docker is not installed in this environment, and the server user has no root
+access, so Docker cannot run here. Each container is built from Linux
+namespaces, the same kernel features Docker uses:
+
+- user namespace: the shell is "root" only inside its own namespace
+- mount namespace and chroot: a private copy of the Alpine filesystem; host
+  files are not visible
+- PID namespace: the shell cannot see host processes
+- network namespace: loopback only, no outside network
+- UTS and IPC namespaces: separate hostname and message queues
+- each session sees only its own terminal device in `/dev/pts`, not the
+  terminal devices of other sessions
+
+### Limits and what they do not cover
+
+The server enforces these limits:
+
+- A session stops 15 minutes after it starts.
+- A session stops 60 seconds after the browser disconnects.
+- A session stops when its total output passes 64 MB.
+- The server allows 4 live sessions at once.
+- One signed-in email can have 1 live session, and one IP address can have 2
+  live sessions.
+- One signed-in email can start 10 sessions per 10 minutes, and one IP address
+  can start 20 sessions per 10 minutes.
+- Sign-in failures are limited to 5 per email and 10 per IP address in 10
+  minutes.
+- Signed-in HTTP API requests are limited to 60 per account and 120 per IP
+  address in 60 seconds.
+- The app requires sign-in with an email allowlist and a shared sign-in code.
+  There is no public anonymous access. See "Sign-in allowlist" below.
+
+The container applies these limits with `ulimit` and `prlimit`:
+
+- Each process gets 60 seconds of CPU time and 2 GB of address space. Node.js
+  needs the 2 GB to reserve memory at startup. The address space limit does
+  not cap total memory use for the whole session.
+- Each file can be at most 10 MB. Core dumps are off.
+- The process limit is 128. It counts every process under the server's user,
+  so the server and all sessions share that number.
+
+These limits guard against mistakes and simple abuse. They do not make a
+hardened sandbox.
+
+## Public hosting preparation
+
+The app-side work for hosting is started, but nothing is deployed. The app has
+allowlist sign-in and abuse limits. Phase 1 puts sandbox start, input/output
+and stop behind one interface and adds the managed sandbox API path beside the
+local development runtime.
+
+### Sandbox interface
+
+Sandbox lifecycle and terminal I/O are behind `ContainerRuntime` in
+`src/server/runtime.ts`. The session manager does not call `unshare`,
+`Bun.spawn`, the E2B SDK or local instance files directly. It uses these
+methods:
+
+- `ready()` — can the backend start a sandbox now?
+- `start(options)` — start a sandbox with its output and exit callbacks
+  attached. `options` includes the session and workspace IDs, terminal size
+  and lifetime. It returns a `ContainerSession` with `write()` for input,
+  `resize()`, `stop()` and `homeDir`.
+- `stop()` on the handle — stop the sandbox. On the local backend it also
+  saves workspace files and removes container files. It is safe to call more
+  than once and returns the same result.
+- `reset()` — save and remove sandboxes left by an earlier server run, when
+  the backend supports it.
+- `savedHomeDir(workspaceId)` — home folder for saved workspace downloads, or
+  `null` when the backend has no local saved files.
+
+The sandbox interface has two implementations:
+
+- `LocalContainerRuntime` in `src/server/local-runtime.ts` keeps the
+  namespace and chroot path for local development. It is the default.
+- `E2BSandboxRuntime` in `src/server/e2b-runtime.ts` is the managed sandbox
+  API path from Phase 1. It uses the E2B SDK to start a cloud sandbox, open a
+  PTY shell in `/root` as root, send input, stream output, resize, and stop.
+  The creator sets `allowInternetAccess: false` and
+  `network.allowPublicTraffic: false`, so the sandbox has no outbound internet
+  and no public traffic. It needs sign-in to E2B: set `E2B_API_KEY` on the
+  server. `E2B_TEMPLATE` selects the sandbox template if set. The sandbox
+  lifetime follows the 15 minute session limit, so a sandbox left by a server
+  crash ends at that limit.
+
+`createContainerRuntime()` picks the backend from `CONTAINER_RUNTIME`. The
+default is `local`. Use `CONTAINER_RUNTIME=managed` (or `e2b`) for the managed
+path. Unknown values fail at startup. The local path needs no E2B account.
+
+The managed path uses the same session manager, limits, cookie handling and
+WebSocket protocol as the local path. File upload, zip download and saved
+workspaces use the local `homeDir` path, so they are not available on the
+managed path yet. Those need sandbox file transfer or shared storage in a
+later phase. The managed path does not store files after stop. Sign-in and
+limits apply to both runtime paths.
+
+### Sign-in allowlist
+
+Sign-in uses an email allowlist and one shared sign-in code. No external
+identity provider is needed. Set these environment variables in `.env` (or in
+the server environment):
+
+- `TERMINAL_ALLOWED_EMAILS` — comma-separated email addresses that may sign
+  in. Matching ignores case and surrounding spaces.
+- `TERMINAL_SIGN_IN_CODE` — shared sign-in code. Use a long random value.
+- `TERMINAL_SESSION_SECRET` — secret that signs the `ct_user` cookie. Keep it
+  stable across restarts and use a long random value on a shared server. If it
+  is not set, the server makes a random secret at startup and all users must
+  sign in again after a restart.
+
+See `.env.example` for the template. The local workspace `.env` sets
+`dev@local.test` with code `local-preview-code` for the preview only. Change
+or remove these local values before any shared use.
+
+The page loads a sign-in form at `/`. `POST /api/auth/sign-in` with JSON
+`{ "email": "...", "code": "..." }` creates a signed HttpOnly `SameSite=Lax`
+`ct_user` cookie for 7 days, a fresh `ct_session` cookie and an HttpOnly
+`ct_workspace` cookie. `GET /api/auth/me` reports whether the caller is signed
+in. `POST /api/auth/sign-out` ends the live session for that browser and
+clears the cookies. Wrong email or code gets the same error message, after a
+constant-time code check. Removing an email from the allowlist invalidates
+existing cookies for that email.
+
+All terminal and API routes (`/ws`, `/api/session`, `/api/session/end`, upload
+and download) require the allowlist cookie. Signing in again in the same
+browser ends its old session and starts a fresh session cookie. Each email
+has a stable workspace ID derived from the email, so clearing cookies or
+using another browser does not give a different saved workspace.
+
+This is a simple shared-code allowlist, not a full account system. It has no
+passwords, email verification or password reset. Keep the code and secret out
+of commits, rotate them if they leak, and use a real identity provider if you
+need individual accounts or stronger proof of identity.
+
+### Per-user and per-IP limits
+
+These limits are checked when a signed-in account asks to start a new
+sandbox. A WebSocket reconnect to a live session does not count as a new
+start. Each allowed start attempt counts toward the start window, even if the
+runtime then fails to start.
+
+- Live sessions per signed-in email: 1.
+- Live sessions per IP address: 2.
+- New session starts per signed-in email: 10 in 10 minutes.
+- New session starts per IP address: 20 in 10 minutes.
+- Sign-in failures per email: 5 in 10 minutes.
+- Sign-in failures per IP address: 10 in 10 minutes.
+- Signed-in API requests per account: 60 in 60 seconds.
+- Signed-in API requests per IP address: 120 in 60 seconds.
+- Global live sessions: 4.
+- Windows: a session ends after 15 minutes; a disconnected browser keeps its
+  container for 60 seconds.
+
+A user is the signed-in email from the `ct_user` cookie. A browser cannot get
+a new user identity by clearing cookies, because sign-in needs an allowlisted
+email. Multiple browsers signed in as the same email share the per-user limits
+and saved workspace. The per-IP limit uses the socket address by default.
+Behind a trusted reverse proxy, set `TRUST_PROXY=1` to use the first address
+in `X-Forwarded-For`. Do not set it when clients can send their own
+`X-Forwarded-For` header. These limits are abuse guards, not a hardened
+sandbox.
+
+The constants and messages live in `src/server/limits.ts`, and `/api/health`
+reports the runtime name, sign-in configuration state and limit values.
+
+## Tools inside the container
+
+The image includes Python 3 (`python3`), Node.js (`node`) and `npm`, plus
+BusyBox tools: a POSIX shell (`sh`), `vi`, `awk`, `sed`, `grep`, `sort`,
+`find`, `tar`, `wget`, and common file tools. It does not include compilers.
+`pip` is not installed, and `npm install` cannot download packages because the
+container has no network. The welcome text lists the main tools, shows two
+small sample programs saved in `/root`: `hello.py` (run it with
+`python3 hello.py`) and `hello.js` (run it with `node hello.js`), and notes
+which files are saved for the next session. To add more tools, extend
+`scripts/setup-rootfs.sh`.
+
+## Saved workspaces
+
+Files in `/root` (the home folder where the shell starts) are saved when a
+session ends. The next session for the same signed-in email gets those files
+back. This covers a shell exit, the 15 minute limit, the disconnect timeout,
+the "New session" button, the output limit, and a server shutdown or restart.
+Files in other folders, such as `/tmp` and `/etc`, are not saved.
+
+Each email maps to a stable workspace ID. Sign-in sets this ID in the HttpOnly
+`ct_workspace` cookie, and the server recomputes it from the signed-in email
+on each request. The cookie lasts 30 days. A different email gets a separate
+workspace with the sample programs. Clearing cookies does not change the
+workspace as long as you sign in with the same email. Hidden files in `/root`
+are saved too. A file you delete in one session stays deleted in the next
+session.
+
+Limits for one saved workspace:
+
+- Up to 32 MB in total, including hidden files.
+- Up to 1,000 files and folders.
+- Each file can be at most 10 MB. The container's `ulimit -f` limit enforces
+  this while commands run, and the save check enforces it too.
+
+When `/root` is over a limit at session end, the changes from that session are
+not saved. The earlier saved copy stays. The terminal shows a message that the
+files were not saved. Delete files before the session ends to get under the
+limit.
+
+The server keeps up to 64 saved workspaces and 256 MB in total. When it needs
+space, it deletes the oldest saved workspace. It also deletes saved workspaces
+that have not been saved for 30 days. To change these limits, edit the
+constants in `src/server/workspace.ts` and the welcome text in
+`scripts/setup-rootfs.sh`.
+
+## Upload and download files
+
+The page has two buttons: **Upload files** and **Download zip**.
+
+**Upload files** sends the files you pick into `/root` of the live container.
+The files show up in the shell at once and are saved with the rest of `/root`
+when the session ends. Uploads need a connected session. Limits:
+
+- Up to 20 files at once.
+- Each file can be at most 10 MB.
+- After the upload, `/root` must still be at most 32 MB and 1,000 files and
+  folders. The 32 MB limit includes the files that are already there.
+- File names must be plain names of at most 255 bytes. They cannot contain
+  slashes, backslashes or control characters, and cannot be `.` or `..`.
+- An uploaded file can replace an existing regular file. It cannot replace a
+  folder, a symlink or a special file.
+- A request body over 33 MB is refused. The 33 MB allows 1 MB for the form
+  headers around a full 32 MB upload.
+
+**Download zip** makes `workspace.zip` from the files and folders in `/root`,
+including hidden files. It uses the live session files while a session is
+running and the saved workspace copy after the session ends. Before a
+workspace has saved files, it contains the base sample programs. Symbolic
+links and names with a backslash or control character are left out of the
+zip. If `/root` is over the 32 MB, 1,000 entry or 10 MB file limit, the
+download is refused with a message.
+
+Both endpoints need a signed-in allowlist cookie, the session cookie and the
+signed token from `/api/session` in the `X-Terminal-Token` header. The
+workspace comes from the signed-in email. Uploaded files are written under
+fresh temporary names and then renamed, so an existing symlink is never
+followed. The server checks all names and sizes; the page checks are only for
+quick feedback.
+
+## Publish note
+
+The build output in `dist/` is a static Vite page, but the terminal needs the
+Bun server to start sandboxes. Freebuff Sites serves static files or Workers,
+so a published copy shows the page but cannot run a terminal. Cloudflare
+Workers also cannot run this server. For public hosting, the plan is to run
+this Bun server on a host for long-running processes, set
+`CONTAINER_RUNTIME=managed` with `E2B_API_KEY`, and set a strong
+`TERMINAL_SIGN_IN_CODE` and `TERMINAL_SESSION_SECRET` plus the allowed emails.
+Nothing is deployed yet.

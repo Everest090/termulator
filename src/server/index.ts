@@ -1,0 +1,505 @@
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { extname, join, normalize, sep } from 'node:path'
+import { buildWorkspaceZip } from './archive'
+import {
+  AllowlistAuth,
+  AUTH_COOKIE,
+  AUTH_COOKIE_MAX_AGE_SECONDS,
+  normalizeEmail,
+} from './auth'
+import { projectRoot } from './container'
+import {
+  API_RATE_WINDOW_MS,
+  MAX_LIVE_SESSIONS_PER_IP,
+  MAX_LIVE_SESSIONS_PER_USER,
+  MAX_REQUESTS_PER_IP,
+  MAX_REQUESTS_PER_USER,
+  MAX_SIGN_IN_FAILURES_PER_EMAIL,
+  MAX_SIGN_IN_FAILURES_PER_IP,
+  MAX_STARTS_PER_IP,
+  MAX_STARTS_PER_USER,
+  normalizeClientIp,
+  RateLimiter,
+  SIGN_IN_WINDOW_MS,
+} from './limits'
+import { createContainerRuntime } from './runtime'
+import {
+  MAX_SESSIONS,
+  SESSION_TTL_MS,
+  SessionManager,
+} from './session'
+import { MAX_UPLOAD_BODY_BYTES, saveUploads } from './upload'
+import { pruneWorkspaces, WORKSPACE_COOKIE_MAX_AGE_SECONDS } from './workspace'
+
+const port = Number(process.env.PORT || 3000)
+const clientDir = join(projectRoot, 'dist')
+const runtime = createContainerRuntime()
+const manager = new SessionManager(runtime)
+const auth = new AllowlistAuth()
+await manager.reset()
+pruneWorkspaces()
+manager.startSweeper()
+
+const signInFailuresByEmail = new RateLimiter(
+  MAX_SIGN_IN_FAILURES_PER_EMAIL,
+  SIGN_IN_WINDOW_MS,
+)
+const signInFailuresByIp = new RateLimiter(
+  MAX_SIGN_IN_FAILURES_PER_IP,
+  SIGN_IN_WINDOW_MS,
+)
+const apiLimitsByUser = new RateLimiter(MAX_REQUESTS_PER_USER, API_RATE_WINDOW_MS)
+const apiLimitsByIp = new RateLimiter(MAX_REQUESTS_PER_IP, API_RATE_WINDOW_MS)
+
+const COOKIE = 'ct_session'
+const WORKSPACE_COOKIE = 'ct_workspace'
+const ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const encoder = new TextEncoder()
+
+// Signs a short-lived token for each session. The token proves that the
+// WebSocket client came from this site, even behind a preview proxy that
+// rewrites the Host header.
+const tokenKey = crypto.subtle.importKey(
+  'raw',
+  crypto.getRandomValues(new Uint8Array(32)),
+  { name: 'HMAC', hash: 'SHA-256' },
+  false,
+  ['sign'],
+)
+
+async function wsToken(sessionId: string): Promise<string> {
+  const signature = await crypto.subtle.sign('HMAC', await tokenKey, encoder.encode(sessionId))
+  return Buffer.from(signature).toString('base64url')
+}
+
+function tokensMatch(a: string, b: string): boolean {
+  const left = Buffer.from(a)
+  const right = Buffer.from(b)
+  return left.length === right.length && crypto.timingSafeEqual(left, right)
+}
+
+const MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.json': 'application/json; charset=utf-8',
+}
+
+const PAGE_HEADERS: Record<string, string> = {
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy':
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' ws: wss:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+}
+
+function cookieValue(req: Request, name: string): string | null {
+  const header = req.headers.get('cookie')
+  if (!header) return null
+  for (const part of header.split(';')) {
+    const [key, ...rest] = part.trim().split('=')
+    if (key === name) return rest.join('=') || null
+  }
+  return null
+}
+
+function sessionIdFrom(req: Request): string | null {
+  const value = cookieValue(req, COOKIE)
+  return value && ID_PATTERN.test(value) ? value : null
+}
+
+// Add Secure when a proxy reports HTTPS, so the cookie never travels in clear text.
+function secureSuffix(req: Request): string {
+  return req.headers.get('x-forwarded-proto') === 'https' ? '; Secure' : ''
+}
+
+function authCookieHeader(req: Request, token: string): string {
+  return `${AUTH_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${AUTH_COOKIE_MAX_AGE_SECONDS}${secureSuffix(req)}`
+}
+
+function sessionCookieHeader(req: Request, id: string): string {
+  return `${COOKIE}=${id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400${secureSuffix(req)}`
+}
+
+function workspaceCookieHeader(req: Request, id: string): string {
+  return `${WORKSPACE_COOKIE}=${id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${WORKSPACE_COOKIE_MAX_AGE_SECONDS}${secureSuffix(req)}`
+}
+
+function clearCookieHeader(req: Request, name: string): string {
+  return `${name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureSuffix(req)}`
+}
+
+function json(
+  body: unknown,
+  status = 200,
+  cookies: string[] = [],
+  extraHeaders: Record<string, string> = {},
+): Response {
+  const headers = new Headers({
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'private, no-store',
+    ...extraHeaders,
+  })
+  for (const cookie of cookies) headers.append('Set-Cookie', cookie)
+  return new Response(JSON.stringify(body), { status, headers })
+}
+
+function currentUser(req: Request): string | null {
+  return auth.verifyToken(cookieValue(req, AUTH_COOKIE))
+}
+
+function checkApiRateLimit(email: string, ip: string): Response | null {
+  if (!apiLimitsByUser.canUse(email) || !apiLimitsByIp.canUse(ip)) {
+    const retry = Math.max(
+      apiLimitsByUser.retryAfterSeconds(email),
+      apiLimitsByIp.retryAfterSeconds(ip),
+    )
+    return json(
+      { error: 'Too many requests. Wait a moment and try again.' },
+      429,
+      [],
+      { 'Retry-After': String(Math.max(1, retry)) },
+    )
+  }
+  apiLimitsByUser.take(email)
+  apiLimitsByIp.take(ip)
+  return null
+}
+
+function serveStatic(req: Request, pathname: string): Response {
+  if (!existsSync(clientDir)) {
+    return new Response(
+      'The page is not built yet. Run "bun run build" on the server.',
+      { status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' } },
+    )
+  }
+  let path = pathname
+  try {
+    path = decodeURIComponent(pathname)
+  } catch {
+    return new Response('Bad request', { status: 400 })
+  }
+  if (path.includes('\0')) return new Response('Bad request', { status: 400 })
+  if (path === '/') path = '/index.html'
+  const file = normalize(join(clientDir, path))
+  if (file !== clientDir && !file.startsWith(clientDir + sep)) {
+    return new Response('Not found', { status: 404 })
+  }
+  if (!existsSync(file) || !statSync(file).isFile()) {
+    return new Response('Not found', { status: 404 })
+  }
+  const ext = extname(file)
+  const immutable = path.startsWith('/assets/')
+  const headers: Record<string, string> = {
+    'Content-Type': MIME[ext] || 'application/octet-stream',
+    'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+  }
+  if (path === '/index.html') Object.assign(headers, PAGE_HEADERS)
+  if (req.method === 'HEAD') return new Response(null, { headers })
+  return new Response(readFileSync(file), { headers })
+}
+
+const server = Bun.serve<{
+  sessionId: string
+  workspaceId: string
+  ip: string
+  userKey: string
+}>({
+  port,
+  hostname: '0.0.0.0',
+  // The upload handler also enforces this while streaming the request body.
+  maxRequestBodySize: MAX_UPLOAD_BODY_BYTES,
+  async fetch(req, srv) {
+    const url = new URL(req.url)
+
+    if (url.pathname === '/api/auth/me') {
+      if (req.method !== 'GET') return json({ error: 'Method not allowed.' }, 405)
+      const email = currentUser(req)
+      return json({
+        configured: auth.configured(),
+        signedIn: email !== null,
+        ...(email ? { email } : {}),
+      })
+    }
+
+    if (url.pathname === '/api/auth/sign-in') {
+      if (req.method !== 'POST') return json({ error: 'Method not allowed.' }, 405)
+      if (!auth.configured()) {
+        return json({ error: 'Sign-in is not set up on this server.' }, 503)
+      }
+      const ip = normalizeClientIp(req, srv.requestIP(req)?.address)
+      const contentLength = Number(req.headers.get('content-length') || 0)
+      if (Number.isFinite(contentLength) && contentLength > 4096) {
+        return json({ error: 'Request body is too large.' }, 413)
+      }
+      const rawBody = await req.text()
+      if (rawBody.length > 4096) {
+        return json({ error: 'Request body is too large.' }, 413)
+      }
+      let body: Record<string, unknown>
+      try {
+        const parsed = JSON.parse(rawBody) as unknown
+        if (!parsed || typeof parsed !== 'object') throw new Error('bad body')
+        body = parsed as Record<string, unknown>
+      } catch {
+        return json({ error: 'Send JSON with email and code.' }, 400)
+      }
+      const emailInput = typeof body.email === 'string' ? body.email : ''
+      const normalizedEmail = normalizeEmail(emailInput)
+      const emailKey =
+        normalizedEmail ?? `invalid:${emailInput.trim().toLowerCase().slice(0, 80)}`
+      if (
+        !signInFailuresByIp.canUse(ip) ||
+        !signInFailuresByEmail.canUse(emailKey)
+      ) {
+        const retry = Math.max(
+          signInFailuresByIp.retryAfterSeconds(ip),
+          signInFailuresByEmail.retryAfterSeconds(emailKey),
+        )
+        return json(
+          { error: 'Too many sign-in attempts. Wait a few minutes and try again.' },
+          429,
+          [],
+          { 'Retry-After': String(Math.max(1, retry)) },
+        )
+      }
+      const result = auth.signIn(emailInput, body.code)
+      if (!result.ok) {
+        signInFailuresByIp.record(ip)
+        signInFailuresByEmail.record(emailKey)
+        return json({ error: result.error }, 401)
+      }
+      signInFailuresByIp.reset(ip)
+      signInFailuresByEmail.reset(emailKey)
+
+      const previousSession = sessionIdFrom(req)
+      if (previousSession) {
+        await manager.endSession(
+          previousSession,
+          'stopped',
+          'You signed in again. Start a new session to continue.',
+        )
+      }
+      const workspaceId = auth.workspaceId(result.email)
+      const cookies = [
+        authCookieHeader(req, auth.createToken(result.email)),
+        sessionCookieHeader(req, crypto.randomUUID()),
+        workspaceCookieHeader(req, workspaceId),
+      ]
+      return json({ ok: true, email: result.email }, 200, cookies)
+    }
+
+    if (url.pathname === '/api/auth/sign-out') {
+      if (req.method !== 'POST') return json({ error: 'Method not allowed.' }, 405)
+      const current = sessionIdFrom(req)
+      if (current) {
+        await manager.endSession(
+          current,
+          'stopped',
+          'You signed out. Start a new session after you sign in.',
+        )
+      }
+      return json({ ok: true }, 200, [
+        clearCookieHeader(req, AUTH_COOKIE),
+        clearCookieHeader(req, COOKIE),
+        clearCookieHeader(req, WORKSPACE_COOKIE),
+      ])
+    }
+
+    if (url.pathname === '/ws') {
+      const user = currentUser(req)
+      if (!user) return new Response('Sign in required', { status: 401 })
+      const id = sessionIdFrom(req)
+      if (!id) return new Response('Session cookie required', { status: 401 })
+      const token = url.searchParams.get('token')
+      if (!token || !tokensMatch(token, await wsToken(id))) {
+        return new Response('Forbidden', { status: 403 })
+      }
+      const ip = normalizeClientIp(req, srv.requestIP(req)?.address)
+      const workspaceId = auth.workspaceId(user)
+      if (
+        srv.upgrade(req, {
+          data: { sessionId: id, workspaceId, ip, userKey: user },
+        })
+      ) {
+        return undefined
+      }
+      return new Response('Expected a WebSocket upgrade', { status: 400 })
+    }
+
+    if (url.pathname === '/api/session') {
+      if (req.method !== 'GET') return json({ error: 'Method not allowed.' }, 405)
+      const user = currentUser(req)
+      if (!user) return json({ error: 'Sign in required.' }, 401)
+      const ip = normalizeClientIp(req, srv.requestIP(req)?.address)
+      const limited = checkApiRateLimit(user, ip)
+      if (limited) return limited
+      const cookies: string[] = []
+      let id = sessionIdFrom(req)
+      if (!id) {
+        id = crypto.randomUUID()
+        cookies.push(sessionCookieHeader(req, id))
+      }
+      cookies.push(workspaceCookieHeader(req, auth.workspaceId(user)))
+      return json({ token: await wsToken(id) }, 200, cookies)
+    }
+
+    if (url.pathname === '/api/health') {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return json({ error: 'Method not allowed.' }, 405)
+      }
+      return json({
+        ok: true,
+        containerImageReady: runtime.ready(),
+        runtime: runtime.name,
+        authConfigured: auth.configured(),
+        signInRequired: true,
+        sessions: manager.count(),
+        maxSessions: MAX_SESSIONS,
+        maxSessionsPerUser: MAX_LIVE_SESSIONS_PER_USER,
+        maxSessionsPerIp: MAX_LIVE_SESSIONS_PER_IP,
+        maxStartsPerUser: MAX_STARTS_PER_USER,
+        maxStartsPerIp: MAX_STARTS_PER_IP,
+        maxRequestsPerUser: MAX_REQUESTS_PER_USER,
+        maxRequestsPerIp: MAX_REQUESTS_PER_IP,
+        sessionTtlMs: SESSION_TTL_MS,
+      })
+    }
+
+    if (url.pathname === '/api/session/end') {
+      if (req.method !== 'POST') return json({ error: 'Method not allowed.' }, 405)
+      const user = currentUser(req)
+      if (!user) return json({ error: 'Sign in required.' }, 401)
+      const ip = normalizeClientIp(req, srv.requestIP(req)?.address)
+      const limited = checkApiRateLimit(user, ip)
+      if (limited) return limited
+      const current = sessionIdFrom(req)
+      if (current) {
+        await manager.endSession(
+          current,
+          'stopped',
+          'You ended this session. Start a new session to continue.',
+        )
+      }
+      const cookies = [
+        workspaceCookieHeader(req, auth.workspaceId(user)),
+        sessionCookieHeader(req, crypto.randomUUID()),
+      ]
+      return json({ ok: true }, 200, cookies)
+    }
+
+    if (url.pathname === '/api/workspace/upload') {
+      if (req.method !== 'POST') return json({ error: 'Method not allowed.' }, 405)
+      const user = currentUser(req)
+      if (!user) return json({ error: 'Sign in required.' }, 401)
+      const sessionId = sessionIdFrom(req)
+      if (!sessionId) return json({ error: 'Session cookie required.' }, 401)
+      const ip = normalizeClientIp(req, srv.requestIP(req)?.address)
+      const limited = checkApiRateLimit(user, ip)
+      if (limited) return limited
+      const token = req.headers.get('x-terminal-token')
+      if (!token || !tokensMatch(token, await wsToken(sessionId))) {
+        return json({ error: 'Forbidden.' }, 403)
+      }
+      const workspaceId = auth.workspaceId(user)
+      const home = manager.homeForSession(sessionId, workspaceId)
+      if (!home) {
+        const error = manager.hasLiveSession(sessionId, workspaceId)
+          ? 'File upload is not available in this sandbox yet.'
+          : 'Start a session before uploading files.'
+        return json({ error }, 409)
+      }
+      const result = await saveUploads(req, home)
+      if (!result.ok) return json({ error: result.error }, result.status)
+      return json({ ok: true, files: result.files, bytes: result.bytes })
+    }
+
+    if (url.pathname === '/api/workspace/download') {
+      if (req.method !== 'GET') return json({ error: 'Method not allowed.' }, 405)
+      const user = currentUser(req)
+      if (!user) return json({ error: 'Sign in required.' }, 401)
+      const sessionId = sessionIdFrom(req)
+      if (!sessionId) return json({ error: 'Session cookie required.' }, 401)
+      const ip = normalizeClientIp(req, srv.requestIP(req)?.address)
+      const limited = checkApiRateLimit(user, ip)
+      if (limited) return limited
+      const token = req.headers.get('x-terminal-token')
+      if (!token || !tokensMatch(token, await wsToken(sessionId))) {
+        return json({ error: 'Forbidden.' }, 403)
+      }
+      const workspaceId = auth.workspaceId(user)
+      const home = manager.downloadHome(workspaceId)
+      if (!home) {
+        if (runtime.ready()) {
+          return json({ error: 'File download is not available in this sandbox yet.' }, 409)
+        }
+        return json({ error: runtime.notReadyMessage }, 503)
+      }
+      const zip = buildWorkspaceZip(home)
+      if (!zip.ok) return json({ error: zip.message }, zip.status)
+      return new Response(zip.data, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/zip',
+          'Content-Disposition': 'attachment; filename="workspace.zip"',
+          'Content-Length': String(zip.data.byteLength),
+          'Cache-Control': 'private, no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      })
+    }
+
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      return new Response('Method not allowed', { status: 405 })
+    }
+
+    return serveStatic(req, url.pathname)
+  },
+  websocket: {
+    idleTimeout: 0,
+    maxPayloadLength: 128 * 1024,
+    open(ws) {
+      void manager.attach(
+        ws.data.sessionId,
+        ws.data.workspaceId,
+        ws.data.ip,
+        ws,
+        ws.data.userKey,
+      )
+    },
+    message(ws, message) {
+      if (typeof message === 'string') {
+        manager.handleMessage(ws.data.sessionId, message)
+      }
+    },
+    close(ws) {
+      manager.detach(ws.data.sessionId, ws)
+    },
+  },
+})
+
+console.log(`Coding terminal server listening on http://localhost:${port} (runtime: ${runtime.name})`)
+if (!auth.configured()) {
+  console.warn(
+    'Sign-in is not configured. Set TERMINAL_ALLOWED_EMAILS and TERMINAL_SIGN_IN_CODE.',
+  )
+}
+if (!runtime.ready()) {
+  console.warn(runtime.notReadyMessage)
+}
+
+let shuttingDown = false
+async function shutdown(): Promise<void> {
+  if (shuttingDown) return
+  shuttingDown = true
+  await manager.shutdown()
+  server.stop(true)
+  process.exit(0)
+}
+process.on('SIGINT', () => void shutdown())
+process.on('SIGTERM', () => void shutdown())

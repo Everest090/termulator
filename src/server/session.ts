@@ -1,6 +1,7 @@
 import type { ServerMessage } from '../shared/types'
 import { SessionLimiter } from './limits'
 import {
+  abortable,
   createContainerRuntime,
   type ContainerRuntime,
   type ContainerSession,
@@ -68,6 +69,7 @@ export type SessionManagerOptions = {
 export class SessionManager {
   private sessions = new Map<string, Session>()
   private starting = new Map<string, PendingStart>()
+  private pendingCleanup = new Set<Promise<void>>()
   private sweeper: ReturnType<typeof setInterval> | null = null
   private shuttingDown = false
   private shutdownPromise: Promise<void> | null = null
@@ -201,7 +203,7 @@ export class SessionManager {
 
     let container: ContainerSession
     try {
-      container = await this.runtime.start({
+      const startPromise = this.runtime.start({
         sessionId: id,
         workspaceId,
         cols: 100,
@@ -233,6 +235,8 @@ export class SessionManager {
           }
         },
       })
+      this.trackPendingCleanup(startPromise, pending)
+      container = await abortable(startPromise, pending.abort.signal)
     } catch {
       this.finishPending(id, pending)
       reservation.release()
@@ -243,6 +247,7 @@ export class SessionManager {
         } catch {}
         return
       }
+      if (pending.closed) return
       this.sendJson(ws, {
         type: 'error',
         message: 'Could not start a container on the server. Please try again.',
@@ -417,6 +422,7 @@ export class SessionManager {
       this.sweeper = null
     }
     const message = 'The server is shutting down. Please try again soon.'
+    const cleanup = [...this.pendingCleanup]
     const pending = [...this.starting.values()].map((start) =>
       this.cancelPending(start, message),
     )
@@ -425,6 +431,7 @@ export class SessionManager {
         this.startEnd(session, 'shutdown', message),
       ),
       ...pending,
+      ...cleanup,
     ])
     this.shutdownPromise = new Promise<void>((resolve) => {
       const timer = setTimeout(resolve, this.shutdownTimeoutMs)
@@ -452,6 +459,27 @@ export class SessionManager {
     }
     pending.abort.abort()
     return pending.done
+  }
+
+  private trackPendingCleanup(
+    start: Promise<ContainerSession>,
+    pending: PendingStart,
+  ): void {
+    let tracked!: Promise<void>
+    tracked = start
+      .then(
+        async (container) => {
+          if (!pending.abort.signal.aborted) return
+          try {
+            await container.stop()
+          } catch {}
+        },
+        () => {},
+      )
+      .finally(() => {
+        this.pendingCleanup.delete(tracked)
+      })
+    this.pendingCleanup.add(tracked)
   }
 
   private finishPending(id: string, pending: PendingStart): void {

@@ -459,11 +459,12 @@ test('a socket closed during start stops the container and releases its slot', a
   const ws = new FakeSocket()
   const attaching = manager.attach(sid(1), wid(1), '203.0.113.31', ws, 'alice@example.test')
   manager.detach(sid(1), ws)
-  releaseStart()
   await attaching
+  expect(manager.count()).toBe(0)
+  releaseStart()
+  await waitFor('late container stop', () => runtime.containers.get(sid(1))?.stopped === true)
 
   expect(runtime.startCalls).toBe(1)
-  expect(runtime.containers.get(sid(1))?.stopped).toBe(true)
   expect(manager.count()).toBe(0)
 
   // The same account can start again after the pending container is stopped.
@@ -512,18 +513,18 @@ test('endSession cancels a pending start for its workspace and frees the slot', 
     'You signed in again. Start a new session to continue.',
     wid(1),
   )
-  releaseCancel()
   await attaching
 
-  expect(runtime.containers.get(sid(2))?.stopped).toBe(true)
   expect(manager.count()).toBe(0)
   expect(ws.controls()).toContainEqual({
     type: 'ended',
-    message: 'You signed in again. Start a new session to continue. Your files in /root are saved.',
+    message: 'You signed in again. Start a new session to continue.',
   })
   expect(ws.closed).toEqual({ code: 1000, reason: 'stopped' })
+  releaseCancel()
+  await waitFor('late container stop', () => runtime.containers.get(sid(2))?.stopped === true)
 
-  // A failed stop is reported instead of claiming the files were saved.
+  // A failed late stop does not claim that the files were saved.
   let releaseFailed!: () => void
   runtime.startGate = new Promise<void>((resolve) => {
     releaseFailed = resolve
@@ -532,12 +533,13 @@ test('endSession cancels a pending start for its workspace and frees the slot', 
   const failedWs = new FakeSocket()
   const failedAttach = manager.attach(sid(3), wid(1), '203.0.113.34', failedWs, 'alice@example.test')
   await manager.endSession(sid(3), 'stopped', 'You signed out.', wid(1))
-  releaseFailed()
   await failedAttach
   expect(failedWs.controls()).toContainEqual({
     type: 'ended',
-    message: 'You signed out. Your files could not be saved.',
+    message: 'You signed out.',
   })
+  releaseFailed()
+  await waitFor('late failed container stop', () => runtime.containers.get(sid(3))?.stopped === true)
   await manager.shutdown()
 })
 
@@ -554,10 +556,9 @@ test('a pending start times out, aborts and stops its container', async () => {
   const attaching = manager.attach(sid(1), wid(1), '203.0.113.37', ws, 'alice@example.test')
 
   await waitFor('start timeout abort', () => runtime.lastStartOptions?.signal?.aborted)
-  releaseStart()
+  // The pending start ends and frees its slot even while the runtime is stuck.
   await attaching
 
-  expect(runtime.containers.get(sid(1))?.stopped).toBe(true)
   expect(manager.count()).toBe(0)
   expect(ws.controls()).toContainEqual({
     type: 'ended',
@@ -570,6 +571,10 @@ test('a pending start times out, aborts and stops its container', async () => {
   const next = new FakeSocket()
   await manager.attach(sid(2), wid(1), '203.0.113.38', next, 'alice@example.test')
   expect(next.controls()).toContainEqual(expect.objectContaining({ type: 'ready' }))
+
+  // A late container from the timed-out start is stopped.
+  releaseStart()
+  await waitFor('late container stop', () => runtime.containers.get(sid(1))?.stopped === true)
   await manager.shutdown()
 })
 
@@ -589,16 +594,16 @@ test('pending output is capped before the session is ready', async () => {
   options.onData(new Uint8Array(5))
   options.onData(new Uint8Array(5))
   expect(options.signal?.aborted).toBe(true)
-  releaseStart()
   await attaching
 
-  expect(runtime.containers.get(sid(1))?.stopped).toBe(true)
   expect(ws.output()).toBe('')
   expect(ws.controls()).toContainEqual({
     type: 'ended',
     message: expect.stringContaining('too much output'),
   })
   expect(manager.count()).toBe(0)
+  releaseStart()
+  await waitFor('late container stop', () => runtime.containers.get(sid(1))?.stopped === true)
   await manager.shutdown()
 })
 
@@ -624,7 +629,7 @@ test('shutdown returns at its deadline when a start is hung', async () => {
   // The late start result still stops its container and frees the slot.
   releaseStart()
   await attaching
-  expect(runtime.containers.get(sid(1))?.stopped).toBe(true)
+  await waitFor('late container stop', () => runtime.containers.get(sid(1))?.stopped === true)
   expect(manager.count()).toBe(0)
 })
 
@@ -648,7 +653,7 @@ test('shutdown cancels pending starts and waits for their containers to stop', a
   expect(manager.count()).toBe(0)
   expect(ws.controls()).toContainEqual({
     type: 'ended',
-    message: 'The server is shutting down. Please try again soon. Your files in /root are saved.',
+    message: 'The server is shutting down. Please try again soon.',
   })
   expect(ws.closed).toEqual({ code: 1000, reason: 'stopped' })
   await attaching

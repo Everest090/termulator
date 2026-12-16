@@ -164,9 +164,9 @@ The server enforces these limits:
 
 - A session stops 15 minutes after it starts.
 - A session stops 60 seconds after the browser disconnects.
-- A pending sandbox start stops after 60 seconds if it is not ready.
+- A pending sandbox start stops after 60 seconds if it is not ready. It releases its slot at once and stops any sandbox that finishes later.
 - A session stops when its total output passes 64 MB. Output sent before the session is ready counts toward this limit.
-- On server shutdown, the server rejects new terminal connections and waits up to 10 seconds for active and starting sessions to stop.
+- On server shutdown, the server rejects new terminal connections, cancels pending starts, and waits up to 10 seconds for active and starting sessions to stop.
 - The server allows 10 live sessions at once by default. Set
   `TERMINAL_MAX_SESSIONS` to a positive whole number to change this.
 - One signed-in email can have 1 live session, and one IP address can have 2

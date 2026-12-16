@@ -14,7 +14,11 @@ import type {
   ContainerStartOptions,
   ContainerStopResult,
 } from '../src/server/runtime'
-import { SessionManager } from '../src/server/session'
+import {
+  DEFAULT_MAX_SESSIONS,
+  parseMaxSessions,
+  SessionManager,
+} from '../src/server/session'
 import type { ServerMessage } from '../src/shared/types'
 
 setDefaultTimeout(10_000)
@@ -73,12 +77,15 @@ class FakeContainer implements ContainerSession {
 
 class FakeRuntime implements ContainerRuntime {
   readonly name = 'fake'
+  readonly savesWorkspace = true
   readonly notReadyMessage = 'The fake runtime is not ready.'
   readyValue = true
   savedHome: string | null = null
   startCalls = 0
   resetCalls = 0
   failNextStart = false
+  nextStopResult: ContainerStopResult | null = null
+  startGate: Promise<void> | null = null
   containers = new Map<string, FakeContainer>()
 
   ready(): boolean {
@@ -89,7 +96,7 @@ class FakeRuntime implements ContainerRuntime {
     this.resetCalls += 1
   }
 
-  savedHomeDir(): string | null {
+  savedHomeDir(_workspaceId: string): string | null {
     return this.savedHome
   }
 
@@ -99,7 +106,12 @@ class FakeRuntime implements ContainerRuntime {
       this.failNextStart = false
       throw new Error('start failed')
     }
+    if (this.startGate) await this.startGate
     const container = new FakeContainer(options)
+    if (this.nextStopResult) {
+      container.stopResult = this.nextStopResult
+      this.nextStopResult = null
+    }
     this.containers.set(options.sessionId, container)
     return container
   }
@@ -141,7 +153,7 @@ test('SessionManager starts, writes to, resizes and stops containers through the
   expect(runtime.resetCalls).toBe(1)
 
   const ws = new FakeSocket()
-  await manager.attach(sid(1), wid(1), '203.0.113.10', ws)
+  await manager.attach(sid(1), wid(1), '203.0.113.10', ws, 'alice@example.test')
   expect(runtime.startCalls).toBe(1)
   expect(ws.controls()).toContainEqual(
     expect.objectContaining({ type: 'ready' }),
@@ -150,9 +162,9 @@ test('SessionManager starts, writes to, resizes and stops containers through the
   container.homeDir = '/live/home'
   runtime.savedHome = '/saved/home'
   expect(manager.count()).toBe(1)
-  expect(manager.homeForSession(sid(1), wid(1))).toBe('/live/home')
-  expect(manager.homeForSession(sid(1), wid(2))).toBeNull()
-  expect(manager.downloadHome(wid(1))).toBe('/live/home')
+  expect(manager.workspaceForSession(sid(1), wid(1))?.homeDir).toBe('/live/home')
+  expect(manager.workspaceForSession(sid(1), wid(2))).toBeNull()
+  expect(manager.activeWorkspaceForWorkspace(wid(1))?.homeDir).toBe('/live/home')
 
   manager.handleMessage(sid(1), JSON.stringify({ type: 'input', data: 'ls\r' }))
   expect(container.written).toEqual(['ls\r'])
@@ -175,11 +187,12 @@ test('SessionManager starts, writes to, resizes and stops containers through the
   expect(container.stopped).toBe(true)
   expect(ws.closed).toEqual({ code: 1000, reason: 'exit' })
   await waitFor('session removal after exit', () => manager.count() === 0)
-  expect(manager.downloadHome(wid(1))).toBe('/saved/home')
+  expect(manager.activeWorkspaceForWorkspace(wid(1))).toBeNull()
+  expect(runtime.savedHomeDir(wid(1))).toBe('/saved/home')
 
   // A forced stop goes through the same interface and saves the files.
   const ws2 = new FakeSocket()
-  await manager.attach(sid(2), wid(1), '203.0.113.10', ws2)
+  await manager.attach(sid(2), wid(1), '203.0.113.10', ws2, 'alice@example.test')
   const container2 = runtime.containers.get(sid(2))!
   await manager.endSession(sid(2), 'stopped', 'You ended this session.')
   expect(container2.stopped).toBe(true)
@@ -195,7 +208,7 @@ test('SessionManager starts, writes to, resizes and stops containers through the
   // A failing start releases the live slot and does not leave a session.
   runtime.failNextStart = true
   const ws3 = new FakeSocket()
-  await manager.attach(sid(3), wid(1), '203.0.113.10', ws3)
+  await manager.attach(sid(3), wid(1), '203.0.113.10', ws3, 'alice@example.test')
   expect(runtime.startCalls).toBe(3)
   expect(ws3.controls()).toContainEqual({
     type: 'error',
@@ -205,7 +218,7 @@ test('SessionManager starts, writes to, resizes and stops containers through the
   expect(manager.count()).toBe(0)
 
   const ws4 = new FakeSocket()
-  await manager.attach(sid(4), wid(1), '203.0.113.10', ws4)
+  await manager.attach(sid(4), wid(1), '203.0.113.10', ws4, 'alice@example.test')
   expect(runtime.startCalls).toBe(4)
   expect(ws4.controls()).toContainEqual(expect.objectContaining({ type: 'ready' }))
   await manager.shutdown()
@@ -218,12 +231,12 @@ test('live session limits apply per browser workspace and per IP address', async
   const manager = new SessionManager(runtime)
 
   const ws1 = new FakeSocket()
-  await manager.attach(sid(1), wid(1), '203.0.113.20', ws1)
+  await manager.attach(sid(1), wid(1), '203.0.113.20', ws1, wid(1))
   expect(runtime.startCalls).toBe(1)
 
-  // Same workspace, different IP: blocked by the per-user limit.
+  // Same user key, different IP: blocked by the per-user limit.
   const ws2 = new FakeSocket()
-  await manager.attach(sid(2), wid(1), '203.0.113.21', ws2)
+  await manager.attach(sid(2), wid(1), '203.0.113.21', ws2, wid(1))
   expect(runtime.startCalls).toBe(1)
   expect(ws2.controls()).toContainEqual({
     type: 'error',
@@ -233,12 +246,12 @@ test('live session limits apply per browser workspace and per IP address', async
 
   // Same IP, second user: allowed up to the per-IP live limit.
   const ws3 = new FakeSocket()
-  await manager.attach(sid(3), wid(2), '203.0.113.20', ws3)
+  await manager.attach(sid(3), wid(2), '203.0.113.20', ws3, wid(2))
   expect(runtime.startCalls).toBe(2)
   expect(MAX_LIVE_SESSIONS_PER_IP).toBe(2)
 
   const ws4 = new FakeSocket()
-  await manager.attach(sid(4), wid(3), '203.0.113.20', ws4)
+  await manager.attach(sid(4), wid(3), '203.0.113.20', ws4, wid(3))
   expect(runtime.startCalls).toBe(2)
   expect(ws4.controls()).toContainEqual({
     type: 'error',
@@ -248,16 +261,102 @@ test('live session limits apply per browser workspace and per IP address', async
 
   // A third user from another IP fits under the global limit and is allowed.
   const ws5 = new FakeSocket()
-  await manager.attach(sid(5), wid(3), '203.0.113.22', ws5)
+  await manager.attach(sid(5), wid(3), '203.0.113.22', ws5, wid(3))
   expect(runtime.startCalls).toBe(3)
   expect(MAX_LIVE_SESSIONS_PER_USER).toBe(1)
 
   // Ending a session frees its live slots.
   await manager.endSession(sid(1), 'stopped', 'ended')
   const ws6 = new FakeSocket()
-  await manager.attach(sid(6), wid(1), '203.0.113.20', ws6)
+  await manager.attach(sid(6), wid(1), '203.0.113.20', ws6, wid(1))
   expect(runtime.startCalls).toBe(4)
   expect(ws6.controls()).toContainEqual(expect.objectContaining({ type: 'ready' }))
+  await manager.shutdown()
+  expect(manager.count()).toBe(0)
+})
+
+test('global live session limit defaults to 10 and can be configured', async () => {
+  expect(DEFAULT_MAX_SESSIONS).toBe(10)
+  expect(parseMaxSessions(undefined)).toBe(10)
+  expect(parseMaxSessions('')).toBe(10)
+  expect(parseMaxSessions('15')).toBe(15)
+  for (const bad of ['0', '-1', '1.5', 'ten']) {
+    expect(() => parseMaxSessions(bad)).toThrow('TERMINAL_MAX_SESSIONS')
+  }
+
+  // Ten different accounts from ten IP addresses fit by default; the eleventh is blocked.
+  const defaultRuntime = new FakeRuntime()
+  const defaultManager = new SessionManager(defaultRuntime)
+  for (let i = 1; i <= 10; i++) {
+    const ws = new FakeSocket()
+    await defaultManager.attach(
+      sid(i),
+      wid(i),
+      `203.0.113.${i}`,
+      ws,
+      `user-${i}@example.test`,
+    )
+    expect(ws.controls()).toContainEqual(expect.objectContaining({ type: 'ready' }))
+  }
+  expect(defaultManager.count()).toBe(10)
+  const extra = new FakeSocket()
+  await defaultManager.attach(
+    sid(11),
+    wid(11),
+    '203.0.113.11',
+    extra,
+    'user-11@example.test',
+  )
+  expect(defaultRuntime.startCalls).toBe(10)
+  expect(extra.controls()).toContainEqual({
+    type: 'error',
+    message: 'All terminal slots are busy. Close another session or try again in a few minutes.',
+  })
+  expect(extra.closed).toEqual({ code: 1013, reason: 'Busy' })
+  await defaultManager.shutdown()
+
+  // A smaller configured limit still keeps per-user limits active below the global cap.
+  const runtime = new FakeRuntime()
+  const manager = new SessionManager(runtime, new SessionLimiter(), 3)
+  for (let i = 1; i <= 3; i++) {
+    const ws = new FakeSocket()
+    await manager.attach(
+      sid(i),
+      wid(i),
+      `203.0.113.${20 + i}`,
+      ws,
+      `limited-${i}@example.test`,
+    )
+    expect(ws.controls()).toContainEqual(expect.objectContaining({ type: 'ready' }))
+  }
+  const blocked = new FakeSocket()
+  await manager.attach(sid(4), wid(4), '203.0.113.24', blocked, 'limited-4@example.test')
+  expect(runtime.startCalls).toBe(3)
+  expect(blocked.closed).toEqual({ code: 1013, reason: 'Busy' })
+
+  await manager.endSession(sid(1), 'stopped', 'ended')
+  const duplicateUser = new FakeSocket()
+  await manager.attach(
+    sid(5),
+    wid(5),
+    '203.0.113.25',
+    duplicateUser,
+    'limited-2@example.test',
+  )
+  expect(duplicateUser.controls()).toContainEqual({
+    type: 'error',
+    message: 'This account already has a live session. Close it before you start another.',
+  })
+  const allowed = new FakeSocket()
+  await manager.attach(
+    sid(6),
+    wid(6),
+    '203.0.113.26',
+    allowed,
+    'limited-4@example.test',
+  )
+  expect(runtime.startCalls).toBe(4)
+  expect(allowed.controls()).toContainEqual(expect.objectContaining({ type: 'ready' }))
   await manager.shutdown()
   expect(manager.count()).toBe(0)
 })
@@ -320,18 +419,160 @@ test('account keys apply per signed-in user, not per workspace cookie', async ()
   expect(manager.count()).toBe(0)
 })
 
+test('endSession ignores a workspace that does not own the session', async () => {
+  const runtime = new FakeRuntime()
+  const manager = new SessionManager(runtime)
+  const ws = new FakeSocket()
+  await manager.attach(sid(1), wid(1), '203.0.113.80', ws, wid(1))
+
+  await manager.endSession(sid(1), 'stopped', 'ended', wid(2))
+  expect(manager.count()).toBe(1)
+  expect(ws.closed).toBeNull()
+
+  await manager.endSession(sid(1), 'stopped', 'ended', wid(1))
+  expect(manager.count()).toBe(0)
+})
+
 test('a not-ready runtime sends its message and does not start a container', async () => {
   const runtime = new FakeRuntime()
   runtime.readyValue = false
   const manager = new SessionManager(runtime)
   const ws = new FakeSocket()
-  await manager.attach(sid(1), wid(1), '203.0.113.30', ws)
+  await manager.attach(sid(1), wid(1), '203.0.113.30', ws, wid(1))
   expect(runtime.startCalls).toBe(0)
   expect(ws.controls()).toContainEqual({
     type: 'error',
     message: 'The fake runtime is not ready.',
   })
   expect(ws.closed).toEqual({ code: 1011, reason: 'Not ready' })
+})
+
+test('a socket closed during start stops the container and releases its slot', async () => {
+  const runtime = new FakeRuntime()
+  let releaseStart!: () => void
+  runtime.startGate = new Promise<void>((resolve) => {
+    releaseStart = resolve
+  })
+  const manager = new SessionManager(runtime)
+  const ws = new FakeSocket()
+  const attaching = manager.attach(sid(1), wid(1), '203.0.113.31', ws, 'alice@example.test')
+  manager.detach(sid(1), ws)
+  releaseStart()
+  await attaching
+
+  expect(runtime.startCalls).toBe(1)
+  expect(runtime.containers.get(sid(1))?.stopped).toBe(true)
+  expect(manager.count()).toBe(0)
+
+  // The same account can start again after the pending container is stopped.
+  runtime.startGate = null
+  const ws2 = new FakeSocket()
+  await manager.attach(sid(2), wid(1), '203.0.113.31', ws2, 'alice@example.test')
+  expect(ws2.controls()).toContainEqual(expect.objectContaining({ type: 'ready' }))
+  await manager.shutdown()
+  expect(manager.count()).toBe(0)
+})
+
+test('endSession cancels a pending start for its workspace and frees the slot', async () => {
+  const runtime = new FakeRuntime()
+  let releaseStart!: () => void
+  runtime.startGate = new Promise<void>((resolve) => {
+    releaseStart = resolve
+  })
+  const manager = new SessionManager(runtime)
+
+  // A different workspace cannot cancel the pending start.
+  const otherWs = new FakeSocket()
+  const otherAttach = manager.attach(
+    sid(1),
+    wid(1),
+    '203.0.113.32',
+    otherWs,
+    'alice@example.test',
+  )
+  await manager.endSession(sid(1), 'stopped', 'You signed out.', wid(2))
+  releaseStart()
+  await otherAttach
+  expect(manager.count()).toBe(1)
+  await manager.endSession(sid(1), 'stopped', 'ended', wid(1))
+  expect(manager.count()).toBe(0)
+
+  // Signing in again cancels the start, stops its container and frees the slot.
+  let releaseCancel!: () => void
+  runtime.startGate = new Promise<void>((resolve) => {
+    releaseCancel = resolve
+  })
+  const ws = new FakeSocket()
+  const attaching = manager.attach(sid(2), wid(1), '203.0.113.33', ws, 'alice@example.test')
+  await manager.endSession(
+    sid(2),
+    'stopped',
+    'You signed in again. Start a new session to continue.',
+    wid(1),
+  )
+  releaseCancel()
+  await attaching
+
+  expect(runtime.containers.get(sid(2))?.stopped).toBe(true)
+  expect(manager.count()).toBe(0)
+  expect(ws.controls()).toContainEqual({
+    type: 'ended',
+    message: 'You signed in again. Start a new session to continue. Your files in /root are saved.',
+  })
+  expect(ws.closed).toEqual({ code: 1000, reason: 'stopped' })
+
+  // A failed stop is reported instead of claiming the files were saved.
+  let releaseFailed!: () => void
+  runtime.startGate = new Promise<void>((resolve) => {
+    releaseFailed = resolve
+  })
+  runtime.nextStopResult = { ok: false, message: 'Your files could not be saved.' }
+  const failedWs = new FakeSocket()
+  const failedAttach = manager.attach(sid(3), wid(1), '203.0.113.34', failedWs, 'alice@example.test')
+  await manager.endSession(sid(3), 'stopped', 'You signed out.', wid(1))
+  releaseFailed()
+  await failedAttach
+  expect(failedWs.controls()).toContainEqual({
+    type: 'ended',
+    message: 'You signed out. Your files could not be saved.',
+  })
+  await manager.shutdown()
+})
+
+test('shutdown cancels pending starts and waits for their containers to stop', async () => {
+  const runtime = new FakeRuntime()
+  let releaseStart!: () => void
+  runtime.startGate = new Promise<void>((resolve) => {
+    releaseStart = resolve
+  })
+  const manager = new SessionManager(runtime)
+  const ws = new FakeSocket()
+  const attaching = manager.attach(sid(1), wid(1), '203.0.113.35', ws, 'alice@example.test')
+
+  const shuttingDown = manager.shutdown()
+  const again = manager.shutdown()
+  expect(again).toBe(shuttingDown)
+  releaseStart()
+  await shuttingDown
+
+  expect(runtime.containers.get(sid(1))?.stopped).toBe(true)
+  expect(manager.count()).toBe(0)
+  expect(ws.controls()).toContainEqual({
+    type: 'ended',
+    message: 'The server is shutting down. Please try again soon. Your files in /root are saved.',
+  })
+  expect(ws.closed).toEqual({ code: 1000, reason: 'stopped' })
+  await attaching
+
+  // A late attach during or after shutdown cannot start a new container.
+  const late = new FakeSocket()
+  await manager.attach(sid(2), wid(1), '203.0.113.36', late, 'alice@example.test')
+  expect(runtime.startCalls).toBe(1)
+  expect(late.controls()).toContainEqual({
+    type: 'error',
+    message: 'The server is shutting down. Please try again soon.',
+  })
+  expect(late.closed).toEqual({ code: 1013, reason: 'Shutdown' })
 })
 
 test('SessionLimiter enforces live slots and start windows', () => {
@@ -399,6 +640,7 @@ test('normalizeClientIp uses the socket address unless proxy trust is enabled', 
     headers: { 'x-forwarded-for': '198.51.100.7, 10.0.0.1' },
   })
   expect(normalizeClientIp(request, '::ffff:127.0.0.1', false)).toBe('127.0.0.1')
+  expect(normalizeClientIp(request, '::FFFF:127.0.0.1', false)).toBe('127.0.0.1')
   expect(normalizeClientIp(request, '::ffff:127.0.0.1', true)).toBe('198.51.100.7')
   expect(normalizeClientIp(request, null, false)).toBe('unknown')
 
@@ -406,6 +648,7 @@ test('normalizeClientIp uses the socket address unless proxy trust is enabled', 
     headers: { 'x-forwarded-for': 'not-an-ip, 10.0.0.1' },
   })
   expect(normalizeClientIp(badHeader, '192.0.2.5', true)).toBe('192.0.2.5')
+  expect(normalizeClientIp(badHeader, '999.999.999.999', true)).toBe('unknown')
   expect(normalizeClientIp(new Request('http://localhost/ws'), '2001:db8::1', true)).toBe(
     '2001:db8::1',
   )

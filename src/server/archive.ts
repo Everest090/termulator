@@ -1,18 +1,31 @@
-import { lstatSync, readdirSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { closeSync } from 'node:fs'
 import { deflateRawSync } from 'node:zlib'
+import { PinnedDir, readFdLimited } from './pinned-dir'
 import {
   WORKSPACE_FILE_MAX_BYTES,
   WORKSPACE_MAX_BYTES,
   WORKSPACE_MAX_ENTRIES,
+  type LimitReason,
 } from './workspace'
 
 export type ZipResult =
   | { ok: true; data: Uint8Array<ArrayBuffer> }
   | { ok: false; status: number; message: string }
 
+export type WorkspaceTreeEntry = {
+  name: string
+  kind: 'file' | 'dir' | 'symlink' | 'other'
+  size: number
+  mode: number
+}
+
+export type WorkspaceTreeReader = {
+  readRoot(): Promise<boolean>
+  listDir(path: string): Promise<WorkspaceTreeEntry[]>
+  readFile(path: string): Promise<Uint8Array>
+}
+
 type ZipEntry = { name: string; dir: boolean; mode: number; data: Buffer }
-type LimitReason = 'size' | 'entries' | 'file-size'
 type Totals = { bytes: number; entries: number }
 
 class ZipLimitError extends Error {
@@ -38,29 +51,103 @@ function limitMessage(reason: LimitReason): string {
 }
 
 function collect(
-  dir: string,
+  dir: PinnedDir,
   prefix: string,
   entries: ZipEntry[],
   totals: Totals,
 ): void {
-  for (const name of readdirSync(dir).sort()) {
+  for (const name of dir.list().sort()) {
     totals.entries += 1
     if (totals.entries > WORKSPACE_MAX_ENTRIES) throw new ZipLimitError('entries')
-    const full = join(dir, name)
-    const stat = lstatSync(full)
     if (UNSAFE_NAME.test(name)) continue
+    const stat = dir.lstat(name)
     const zipName = prefix ? `${prefix}/${name}` : name
     if (stat.isDirectory()) {
-      entries.push({ name: `${zipName}/`, dir: true, mode: stat.mode & 0o777, data: Buffer.alloc(0) })
-      collect(full, zipName, entries, totals)
+      const child = dir.openChildDir(name)
+      try {
+        entries.push({
+          name: `${zipName}/`,
+          dir: true,
+          mode: child.stat().mode & 0o777,
+          data: Buffer.alloc(0),
+        })
+        collect(child, zipName, entries, totals)
+      } finally {
+        child.close()
+      }
     } else if (stat.isFile()) {
       if (stat.size > WORKSPACE_FILE_MAX_BYTES) throw new ZipLimitError('file-size')
-      const data = readFileSync(full)
+      const opened = dir.openRegularFile(name)
+      if (!opened) continue
+      try {
+        if (opened.stat.size > WORKSPACE_FILE_MAX_BYTES) throw new ZipLimitError('file-size')
+        const data = readFdLimited(opened.fd, WORKSPACE_FILE_MAX_BYTES)
+        if (!data) throw new ZipLimitError('file-size')
+        totals.bytes += data.byteLength
+        if (totals.bytes > WORKSPACE_MAX_BYTES) throw new ZipLimitError('size')
+        entries.push({ name: zipName, dir: false, mode: opened.stat.mode & 0o777, data })
+      } finally {
+        closeSync(opened.fd)
+      }
+    }
+  }
+}
+
+async function collectTree(
+  reader: WorkspaceTreeReader,
+  dirPath: string,
+  prefix: string,
+  entries: ZipEntry[],
+  totals: Totals,
+): Promise<void> {
+  const children = await reader.listDir(dirPath)
+  children.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+  for (const child of children) {
+    totals.entries += 1
+    if (totals.entries > WORKSPACE_MAX_ENTRIES) throw new ZipLimitError('entries')
+    if (UNSAFE_NAME.test(child.name)) continue
+    const zipName = prefix ? `${prefix}/${child.name}` : child.name
+    const childPath = `${dirPath}/${child.name}`
+    if (child.kind === 'dir') {
+      entries.push({
+        name: `${zipName}/`,
+        dir: true,
+        mode: child.mode & 0o777,
+        data: Buffer.alloc(0),
+      })
+      await collectTree(reader, childPath, zipName, entries, totals)
+    } else if (child.kind === 'file') {
+      if (child.size > WORKSPACE_FILE_MAX_BYTES) throw new ZipLimitError('file-size')
+      const data = Buffer.from(await reader.readFile(childPath))
       if (data.byteLength > WORKSPACE_FILE_MAX_BYTES) throw new ZipLimitError('file-size')
       totals.bytes += data.byteLength
       if (totals.bytes > WORKSPACE_MAX_BYTES) throw new ZipLimitError('size')
-      entries.push({ name: zipName, dir: false, mode: stat.mode & 0o777, data })
+      entries.push({
+        name: zipName,
+        dir: false,
+        mode: child.mode & 0o777,
+        data,
+      })
     }
+  }
+}
+
+/** Builds a zip from a remote tree with the same limits and skipped names. */
+export async function buildWorkspaceZipFromReader(
+  reader: WorkspaceTreeReader,
+): Promise<ZipResult> {
+  try {
+    if (!(await reader.readRoot())) {
+      return { ok: false, status: 409, message: 'The /root folder is not available.' }
+    }
+    const entries: ZipEntry[] = []
+    await collectTree(reader, '/root', '', entries, { bytes: 0, entries: 0 })
+    return { ok: true, data: new Uint8Array(buildZip(entries)) }
+  } catch (error) {
+    if (error instanceof ZipLimitError) {
+      return { ok: false, status: 413, message: limitMessage(error.reason) }
+    }
+    return { ok: false, status: 409, message: 'Could not read the files in /root.' }
   }
 }
 
@@ -163,21 +250,20 @@ function buildZip(entries: ZipEntry[]): Buffer {
  * entry limits as saved workspaces so one download stays small.
  */
 export function buildWorkspaceZip(homeDir: string): ZipResult {
+  const dir = PinnedDir.open(homeDir)
+  if (!dir) {
+    return { ok: false, status: 409, message: 'The /root folder is not available.' }
+  }
   try {
-    const stat = lstatSync(homeDir)
-    if (!stat.isDirectory()) {
-      return { ok: false, status: 409, message: 'The /root folder is not available.' }
-    }
     const entries: ZipEntry[] = []
-    collect(homeDir, '', entries, { bytes: 0, entries: 0 })
-    const built = buildZip(entries)
-    const data = new Uint8Array(built.byteLength)
-    data.set(built)
-    return { ok: true, data }
+    collect(dir, '', entries, { bytes: 0, entries: 0 })
+    return { ok: true, data: new Uint8Array(buildZip(entries)) }
   } catch (error) {
     if (error instanceof ZipLimitError) {
       return { ok: false, status: 413, message: limitMessage(error.reason) }
     }
     return { ok: false, status: 409, message: 'Could not read the files in /root.' }
+  } finally {
+    dir.close()
   }
 }

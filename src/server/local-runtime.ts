@@ -15,7 +15,15 @@ import type {
   ContainerStartOptions,
   ContainerStopResult,
 } from './runtime'
-import { restoreWorkspace, saveWorkspace, savedWorkspaceRoot } from './workspace'
+import type { SandboxLimitKind } from './sandbox-limits'
+import { sandboxLimitMonitor } from './sandbox-monitor'
+import {
+  pruneWorkspaces,
+  restoreWorkspace,
+  saveWorkspace,
+  savedWorkspaceRoot,
+} from './workspace'
+import { withWorkspaceLock } from './workspace-lock'
 
 /** Minimal environment for the host-side launcher, not for the container shell. */
 const HOST_ENV = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: '/root' }
@@ -36,9 +44,15 @@ export class LocalContainerRuntime implements ContainerRuntime {
   }
 
   async reset(): Promise<void> {
-    resetInstances((workspaceId, root) => {
-      saveWorkspace(workspaceId, root)
+    await resetInstances((workspaceId, root) => {
+      const saved = saveWorkspace(workspaceId, root)
+      if (!saved.ok) {
+        console.warn(
+          `Could not save workspace ${workspaceId} after a crash: ${saved.message}`,
+        )
+      }
     })
+    await pruneWorkspaces()
   }
 
   savedHomeDir(workspaceId: string): string | null {
@@ -48,9 +62,13 @@ export class LocalContainerRuntime implements ContainerRuntime {
   async start(options: ContainerStartOptions): Promise<ContainerSession> {
     const { sessionId, workspaceId, cols, rows, onData, onExit } = options
     const root = createInstance(sessionId)
-    writeInstanceWorkspace(sessionId, workspaceId)
     try {
-      restoreWorkspace(workspaceId, root)
+      await withWorkspaceLock(workspaceId, () => {
+        restoreWorkspace(workspaceId, root)
+        // Write the marker after restore so a crash during restore cannot save a
+        // partial copy over the complete saved workspace.
+        writeInstanceWorkspace(sessionId, workspaceId)
+      })
     } catch (error) {
       removeInstance(sessionId)
       throw error
@@ -58,14 +76,20 @@ export class LocalContainerRuntime implements ContainerRuntime {
 
     let active = false
     const pending: Uint8Array[] = []
-    const terminal = new Bun.Terminal({
-      cols,
-      rows,
-      data: (_term, data) => {
-        if (active) onData(data)
-        else pending.push(data)
-      },
-    })
+    let terminal: Bun.Terminal
+    try {
+      terminal = new Bun.Terminal({
+        cols,
+        rows,
+        data: (_term, data) => {
+          if (active) onData(data)
+          else pending.push(data)
+        },
+      })
+    } catch (error) {
+      removeInstance(sessionId)
+      throw error
+    }
 
     let proc: Bun.Subprocess
     try {
@@ -79,16 +103,30 @@ export class LocalContainerRuntime implements ContainerRuntime {
     }
     writeInstancePid(sessionId, proc.pid)
     let exited = false
+    let limitKind: SandboxLimitKind | null = null
+    const reportLimit = (kind: SandboxLimitKind) => {
+      if (limitKind) return
+      limitKind = kind
+      sandboxLimitMonitor.remove(proc.pid)
+      try {
+        proc.kill('SIGKILL')
+      } catch {}
+      if (options.onLimit) options.onLimit(kind)
+      else onExit(137)
+    }
+    sandboxLimitMonitor.add(proc.pid, root, reportLimit)
     void proc.exited.then((code) => {
       exited = true
-      onExit(code)
+      sandboxLimitMonitor.remove(proc.pid)
+      if (limitKind === null) onExit(code)
     })
 
     let stopPromise: Promise<ContainerStopResult> | null = null
     const stop = (): Promise<ContainerStopResult> => {
       if (stopPromise) return stopPromise
-      stopPromise = (async () => {
+      stopPromise = withWorkspaceLock<ContainerStopResult>(workspaceId, async () => {
         active = false
+        sandboxLimitMonitor.remove(proc.pid)
         if (!exited) {
           try {
             proc.kill('SIGKILL')
@@ -105,7 +143,12 @@ export class LocalContainerRuntime implements ContainerRuntime {
           removeInstance(sessionId)
         } catch {}
         return saved.ok ? { ok: true } : { ok: false, message: saved.message }
-      })()
+      }).then(async (result) => {
+        // Prune after the workspace lock is free so pruning cannot wait on a
+        // lock that this stop holds.
+        await pruneWorkspaces()
+        return result
+      })
       return stopPromise
     }
 

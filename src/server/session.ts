@@ -5,16 +5,21 @@ import {
   type ContainerRuntime,
   type ContainerSession,
   type ContainerStopResult,
+  type ContainerWorkspace,
+  type SandboxLimitKind,
 } from './runtime'
+import { SANDBOX_LIMIT_MESSAGES } from './sandbox-limits'
+import { MAX_SESSIONS } from './session-config'
+
+export { DEFAULT_MAX_SESSIONS, MAX_SESSIONS, parseMaxSessions } from './session-config'
 
 export const SESSION_TTL_MS = 15 * 60 * 1000
-export const MAX_SESSIONS = 4
 const DISCONNECT_GRACE_MS = 60 * 1000
 const MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 const MAX_INPUT_BYTES = 64 * 1024
 const SWEEP_MS = 5_000
 
-type EndReason = 'expired' | 'stopped' | 'closed' | 'output-limit' | 'shutdown'
+type EndReason = 'expired' | 'stopped' | 'closed' | 'output-limit' | 'limit' | 'shutdown'
 
 type ClientSocket = {
   send(data: string | Uint8Array): unknown
@@ -39,25 +44,28 @@ type Session = {
 
 type PendingStart = {
   ws: ClientSocket
+  workspaceId: string
   closed: boolean
+  cancelMessage: string | null
+  done: Promise<void>
+  finish: () => void
 }
 
 export class SessionManager {
   private sessions = new Map<string, Session>()
   private starting = new Map<string, PendingStart>()
   private sweeper: ReturnType<typeof setInterval> | null = null
+  private shuttingDown = false
+  private shutdownPromise: Promise<void> | null = null
 
   constructor(
     private readonly runtime: ContainerRuntime = createContainerRuntime(),
     private readonly limiter = new SessionLimiter(),
+    private readonly maxSessions = MAX_SESSIONS,
   ) {}
 
   count(): number {
     return this.sessions.size
-  }
-
-  ready(): boolean {
-    return this.runtime.ready()
   }
 
   /** Save workspace files and remove containers left by an earlier server run. */
@@ -76,8 +84,16 @@ export class SessionManager {
     workspaceId: string,
     ip: string,
     ws: ClientSocket,
-    userKey: string = workspaceId,
+    userKey: string,
   ): Promise<void> {
+    if (this.shuttingDown) {
+      this.sendJson(ws, {
+        type: 'error',
+        message: 'The server is shutting down. Please try again soon.',
+      })
+      ws.close(1013, 'Shutdown')
+      return
+    }
     const existing = this.sessions.get(id)
     if (existing) {
       if (existing.userKey !== userKey) {
@@ -120,7 +136,7 @@ export class SessionManager {
       return
     }
 
-    if (this.sessions.size + this.starting.size >= MAX_SESSIONS) {
+    if (this.sessions.size + this.starting.size >= this.maxSessions) {
       this.sendJson(ws, {
         type: 'error',
         message:
@@ -137,11 +153,23 @@ export class SessionManager {
       return
     }
 
-    const pending: PendingStart = { ws, closed: false }
+    let finish!: () => void
+    const done = new Promise<void>((resolve) => {
+      finish = resolve
+    })
+    const pending: PendingStart = {
+      ws,
+      workspaceId,
+      closed: false,
+      cancelMessage: null,
+      done,
+      finish,
+    }
     this.starting.set(id, pending)
     const pendingOutput: Uint8Array[] = []
     let session: Session | undefined
     let earlyExit: number | null = null
+    let earlyLimit: SandboxLimitKind | null = null
 
     let container: ContainerSession
     try {
@@ -159,9 +187,16 @@ export class SessionManager {
           if (session) this.onExit(session, code)
           else earlyExit = code
         },
+        onLimit: (kind) => {
+          if (session) {
+            void this.startEnd(session, 'limit', SANDBOX_LIMIT_MESSAGES[kind])
+          } else {
+            earlyLimit = kind
+          }
+        },
       })
     } catch {
-      this.starting.delete(id)
+      this.finishPending(id, pending)
       reservation.release()
       this.sendJson(ws, {
         type: 'error',
@@ -170,15 +205,30 @@ export class SessionManager {
       ws.close(1011, 'Start failed')
       return
     }
-    this.starting.delete(id)
 
     if (pending.closed) {
+      // Keep the starting entry while the sandbox stops so a quick reconnect
+      // cannot start a second container for the same session ID.
+      let stopped: ContainerStopResult
       try {
-        await container.stop()
-      } catch {}
+        stopped = await container.stop()
+      } catch {
+        stopped = { ok: false, message: 'Your files could not be saved.' }
+      }
+      this.finishPending(id, pending)
       reservation.release()
+      if (pending.cancelMessage !== null) {
+        this.sendJson(ws, {
+          type: 'ended',
+          message: this.endedMessage(pending.cancelMessage, stopped),
+        })
+        try {
+          ws.close(1000, 'stopped')
+        } catch {}
+      }
       return
     }
+    this.finishPending(id, pending)
 
     const active: Session = {
       id,
@@ -200,7 +250,11 @@ export class SessionManager {
       if (active.finished) break
       this.onOutput(active, chunk)
     }
-    if (earlyExit !== null) this.onExit(active, earlyExit)
+    if (earlyLimit !== null) {
+      void this.startEnd(active, 'limit', SANDBOX_LIMIT_MESSAGES[earlyLimit])
+    } else if (earlyExit !== null) {
+      this.onExit(active, earlyExit)
+    }
   }
 
   detach(id: string, ws: ClientSocket): void {
@@ -256,49 +310,90 @@ export class SessionManager {
     return Boolean(session && !session.finished && session.workspaceId === workspaceId)
   }
 
-  /** Home folder of a live session, if the session and workspace match. */
-  homeForSession(id: string, workspaceId: string): string | null {
+  /** Live file access for one session, if the session and workspace match. */
+  workspaceForSession(
+    id: string,
+    workspaceId: string,
+  ): { homeDir: string | null; workspace?: ContainerWorkspace } | null {
     const session = this.sessions.get(id)
     if (!session || session.finished || session.workspaceId !== workspaceId) return null
-    return session.container.homeDir
+    return this.workspaceAccess(session.container)
   }
 
-  /** Home folder of any live session in this workspace, for downloads. */
-  activeHomeForWorkspace(workspaceId: string): string | null {
+  /** Live file access for any active session in this workspace. */
+  activeWorkspaceForWorkspace(
+    workspaceId: string,
+  ): { homeDir: string | null; workspace?: ContainerWorkspace } | null {
     for (const session of this.sessions.values()) {
       if (!session.finished && session.workspaceId === workspaceId) {
-        if (session.container.homeDir) return session.container.homeDir
+        return this.workspaceAccess(session.container)
       }
     }
     return null
   }
 
-  /** Home folder for a zip download: live files first, then saved files. */
-  downloadHome(workspaceId: string): string | null {
-    return this.activeHomeForWorkspace(workspaceId) ?? this.runtime.savedHomeDir(workspaceId)
+  private workspaceAccess(container: ContainerSession): {
+    homeDir: string | null
+    workspace?: ContainerWorkspace
+  } {
+    return {
+      homeDir: container.homeDir,
+      ...(container.workspace ? { workspace: container.workspace } : {}),
+    }
   }
 
-  /** Stop a session from an HTTP request. */
-  endSession(id: string, reason: EndReason, message: string): Promise<void> {
+  /** Stop a session, optionally only when it belongs to this workspace. */
+  endSession(
+    id: string,
+    reason: EndReason,
+    message: string,
+    workspaceId?: string,
+  ): Promise<void> {
+    const pending = this.starting.get(id)
+    if (pending) {
+      if (workspaceId === undefined || pending.workspaceId === workspaceId) {
+        this.cancelPending(pending, message)
+      }
+      return Promise.resolve()
+    }
     const session = this.sessions.get(id)
     if (!session) return Promise.resolve()
+    if (workspaceId !== undefined && session.workspaceId !== workspaceId) {
+      return Promise.resolve()
+    }
     return this.startEnd(session, reason, message)
   }
 
-  async shutdown(): Promise<void> {
+  shutdown(): Promise<void> {
+    if (this.shutdownPromise) return this.shutdownPromise
+    this.shuttingDown = true
     if (this.sweeper) {
       clearInterval(this.sweeper)
       this.sweeper = null
     }
-    await Promise.all(
-      [...this.sessions.values()].map((session) =>
-        this.startEnd(
-          session,
-          'shutdown',
-          'The server is shutting down. Please try again soon.',
-        ),
-      ),
+    const message = 'The server is shutting down. Please try again soon.'
+    const pending = [...this.starting.values()].map((start) =>
+      this.cancelPending(start, message),
     )
+    this.shutdownPromise = Promise.all([
+      ...[...this.sessions.values()].map((session) =>
+        this.startEnd(session, 'shutdown', message),
+      ),
+      ...pending,
+    ]).then(() => undefined)
+    return this.shutdownPromise
+  }
+
+  private cancelPending(pending: PendingStart, message: string): Promise<void> {
+    pending.closed = true
+    pending.cancelMessage = message
+    return pending.done
+  }
+
+  private finishPending(id: string, pending: PendingStart): void {
+    if (this.starting.get(id) !== pending) return
+    this.starting.delete(id)
+    pending.finish()
   }
 
   private onOutput(session: Session, data: Uint8Array): void {
@@ -350,13 +445,8 @@ export class SessionManager {
       const stopped = await this.stopContainer(session)
       session.releaseLimit()
       this.sessions.delete(session.id)
-      const finalMessage = !stopped.ok
-        ? `${message} ${stopped.message}`
-        : this.runtime.savesWorkspace === false
-          ? `${message} Files in this sandbox are not saved.`
-          : `${message} Your files in /root are saved.`
       if (socket) {
-        this.sendJson(socket, { type: 'ended', message: finalMessage })
+        this.sendJson(socket, { type: 'ended', message: this.endedMessage(message, stopped) })
         try {
           socket.close(1000, reason)
         } catch {}
@@ -371,6 +461,13 @@ export class SessionManager {
     } catch {
       return { ok: false, message: 'Your files could not be saved.' }
     }
+  }
+
+  private endedMessage(message: string, stopped: ContainerStopResult): string {
+    if (!stopped.ok) return `${message} ${stopped.message}`
+    return !this.runtime.savesWorkspace
+      ? `${message} Files in this sandbox are not saved.`
+      : `${message} Your files in /root are saved.`
   }
 
   private sweep(now = Date.now()): void {

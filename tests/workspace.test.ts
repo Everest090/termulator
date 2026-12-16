@@ -1,6 +1,7 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { workspaceIdForEmail } from '../src/server/auth'
 import { projectRoot, rootfsReady } from '../src/server/container'
 import type { ServerMessage } from '../src/shared/types'
 import {
@@ -39,6 +40,41 @@ async function freePort(): Promise<number> {
   await probe.stop(true)
   if (!port) throw new Error('Could not find a free port for the test server')
   return port
+}
+
+function startServer(port: number, tempRoot: string) {
+  return Bun.spawn([process.execPath, 'src/server/index.ts'], {
+    cwd: projectRoot,
+    env: {
+      ...process.env,
+      ...authTestEnv(),
+      PORT: String(port),
+      TERMINAL_INSTANCES_DIR: join(tempRoot, 'instances'),
+      TERMINAL_WORKSPACES_DIR: join(tempRoot, 'workspaces'),
+    },
+    stdout: 'ignore',
+    stderr: 'ignore',
+  })
+}
+
+async function waitForHealth(base: string): Promise<void> {
+  await waitFor(
+    'server health',
+    async () => {
+      try {
+        const response = await fetch(`${base}/api/health`)
+        if (!response.ok) return false
+        const data = (await response.json()) as {
+          ok: boolean
+          containerImageReady: boolean
+        }
+        return data.ok && data.containerImageReady
+      } catch {
+        return false
+      }
+    },
+    10_000,
+  )
 }
 
 type Terminal = {
@@ -141,7 +177,7 @@ async function exitShell(
   return message
 }
 
-test('files in /root are saved per browser, restored, and kept within limits', async () => {
+test('files in /root are saved per account, restored, and kept within limits', async () => {
   if (!rootfsReady()) {
     throw new Error(
       'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
@@ -153,18 +189,7 @@ test('files in /root are saved per browser, restored, and kept within limits', a
   const instancesDir = join(tempRoot, 'instances')
   const workspacesDir = join(tempRoot, 'workspaces')
   const base = `http://127.0.0.1:${port}`
-  const serverProc = Bun.spawn([process.execPath, 'src/server/index.ts'], {
-    cwd: projectRoot,
-    env: {
-      ...process.env,
-      ...authTestEnv(),
-      PORT: String(port),
-      TERMINAL_INSTANCES_DIR: instancesDir,
-      TERMINAL_WORKSPACES_DIR: workspacesDir,
-    },
-    stdout: 'ignore',
-    stderr: 'ignore',
-  })
+  const serverProc = startServer(port, tempRoot)
 
   const open: Terminal[] = []
   const connect = async (jar: CookieJar) => {
@@ -174,25 +199,9 @@ test('files in /root are saved per browser, restored, and kept within limits', a
   }
 
   try {
-    await waitFor(
-      'server health',
-      async () => {
-        try {
-          const response = await fetch(`${base}/api/health`)
-          if (!response.ok) return false
-          const data = (await response.json()) as {
-            ok: boolean
-            containerImageReady: boolean
-          }
-          return data.ok && data.containerImageReady
-        } catch {
-          return false
-        }
-      },
-      10_000,
-    )
+    await waitForHealth(base)
 
-    // Check the sign-in and workspace cookie flags.
+    // Check the sign-in and session cookie flags.
     const freshJar: CookieJar = new Map()
     const freshResponse = await signIn(base, freshJar, 'alice@example.test')
     expect(freshResponse.status).toBe(200)
@@ -203,24 +212,18 @@ test('files in /root are saved per browser, restored, and kept within limits', a
     expect(freshAuthCookie).toContain('Path=/')
     expect(freshAuthCookie).toContain('HttpOnly')
     expect(freshAuthCookie).toContain('SameSite=Lax')
-    const freshWorkspaceCookie = freshCookies.find((item) =>
-      item.startsWith('ct_workspace='),
-    )
-    expect(freshWorkspaceCookie).toBeTruthy()
-    expect(freshWorkspaceCookie).toContain('Path=/')
-    expect(freshWorkspaceCookie).toContain('HttpOnly')
-    expect(freshWorkspaceCookie).toContain('SameSite=Lax')
-    expect(freshWorkspaceCookie).toContain(`Max-Age=${30 * 24 * 60 * 60}`)
+    expect(freshCookies.some((item) => item.startsWith('ct_workspace='))).toBe(false)
 
     const jarA: CookieJar = new Map()
     const jarB: CookieJar = new Map()
     expect((await signIn(base, jarA, 'alice@example.test')).status).toBe(200)
     expect((await signIn(base, jarB, 'bob@example.test')).status).toBe(200)
+    const workspaceIdA = workspaceIdForEmail('alice@example.test')
+    const workspaceIdB = workspaceIdForEmail('bob@example.test')
+    expect(workspaceIdA).not.toBe(workspaceIdB)
 
     // Browser A, session 1: start fresh, then create, edit, delete and chmod files.
     const a1 = await connect(jarA)
-    const workspaceIdA = jarA.get('ct_workspace')!
-    expect(workspaceIdA).toMatch(/^[0-9a-f-]{36}$/)
     const start = await a1.run(
       'test -f hello.py && p=YES || p=NO; test -f hello.js && j=YES || j=NO; ' +
         'echo "SAMPLE-$T-$p-$j"',
@@ -249,7 +252,6 @@ test('files in /root are saved per browser, restored, and kept within limits', a
 
     // Browser A, session 2: the files come back, including deletion and exec bit.
     const a2 = await connect(jarA)
-    expect(jarA.get('ct_workspace')).toBe(workspaceIdA)
     const restored = await a2.run(
       'test -f hello.js && js=STILL || js=GONE; test -x run.sh && x=YES || x=NO; ' +
         'echo "JS-$T-$js"; echo "EXEC-$T-$x"; echo "TODO-$T-$(cat notes/todo.txt)"; ' +
@@ -294,7 +296,6 @@ test('files in /root are saved per browser, restored, and kept within limits', a
     })
     expect(endResponse.status).toBe(200)
     absorbCookies(endResponse, jarA)
-    expect(jarA.get('ct_workspace')).toBe(workspaceIdA)
     expect(jarA.get('ct_session')).not.toBe(oldSessionId)
     await waitFor('old instance folder removal', () =>
       !existsSync(join(instancesDir, oldSessionId)),
@@ -317,7 +318,6 @@ test('files in /root are saved per browser, restored, and kept within limits', a
 
     // Browser B has its own workspace, with the untouched sample files.
     const b1 = await connect(jarB)
-    expect(jarB.get('ct_workspace')).not.toBe(workspaceIdA)
     const freshBrowser = await b1.run(
       'test -f notes/todo.txt && n=YES || n=NO; test -f stop.txt && s=YES || s=NO; ' +
         'test -f hello.js && j=YES || j=NO; test -f hello.py && p=YES || p=NO; ' +
@@ -336,7 +336,64 @@ test('files in /root are saved per browser, restored, and kept within limits', a
     expect(b1Exit.code).toBe(0)
     expect(b1Exit.workspaceError).toBeTruthy()
     expect(b1Exit.workspaceError).toContain('1,000')
-    expect(existsSync(join(workspacesDir, jarB.get('ct_workspace')!))).toBe(false)
+    expect(existsSync(join(workspacesDir, workspaceIdB))).toBe(false)
+  } finally {
+    for (const terminal of open) terminal.close()
+    try {
+      serverProc.kill('SIGKILL')
+    } catch {}
+    await serverProc.exited
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
+})
+
+test('files are saved after a server crash and restored on restart', async () => {
+  if (!rootfsReady()) {
+    throw new Error(
+      'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
+    )
+  }
+
+  const port = await freePort()
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-crash-'))
+  const instancesDir = join(tempRoot, 'instances')
+  const workspacesDir = join(tempRoot, 'workspaces')
+  const base = `http://127.0.0.1:${port}`
+  let serverProc = startServer(port, tempRoot)
+  const open: Terminal[] = []
+
+  try {
+    await waitForHealth(base)
+    const jarA: CookieJar = new Map()
+    expect((await signIn(base, jarA, 'alice@example.test')).status).toBe(200)
+    const terminal = await openTerminal(base, port, jarA)
+    open.push(terminal)
+    const setup = await terminal.run("echo 'saved after crash' > crash.txt; echo \"CRASH-$T-OK\"")
+    expect(setup.output).toContain(`CRASH-${setup.tag}-OK`)
+    const sessionId = terminal.sessionId
+    const workspaceId = workspaceIdForEmail('alice@example.test')
+
+    // Kill the server while the shell is still running, without a clean stop.
+    serverProc.kill('SIGKILL')
+    await serverProc.exited
+    expect(existsSync(join(instancesDir, sessionId))).toBe(true)
+    expect(existsSync(join(workspacesDir, workspaceId, 'root', 'crash.txt'))).toBe(false)
+
+    // The next server run saves the leftover files and removes the old instance.
+    serverProc = startServer(port, tempRoot)
+    await waitForHealth(base)
+    expect(
+      readFileSync(join(workspacesDir, workspaceId, 'root', 'crash.txt'), 'utf8'),
+    ).toContain('saved after crash')
+    expect(existsSync(join(instancesDir, sessionId))).toBe(false)
+
+    const jarB: CookieJar = new Map()
+    expect((await signIn(base, jarB, 'alice@example.test')).status).toBe(200)
+    const next = await openTerminal(base, port, jarB)
+    open.push(next)
+    const restored = await next.run('echo "RESTORED-$T-$(cat crash.txt)"')
+    expect(restored.output).toContain(`RESTORED-${restored.tag}-saved after crash`)
+    await exitShell(next, base, instancesDir)
   } finally {
     for (const terminal of open) terminal.close()
     try {

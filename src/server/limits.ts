@@ -1,3 +1,5 @@
+import { isIP } from 'node:net'
+
 /** Basic abuse limits for public hosting. Users are identified by their
  * signed-in email address; network limits use the client IP address. */
 export const MAX_LIVE_SESSIONS_PER_USER = 1
@@ -14,14 +16,11 @@ export const MAX_REQUESTS_PER_USER = 60
 export const MAX_REQUESTS_PER_IP = 120
 export const API_RATE_WINDOW_MS = 60 * 1000
 
-const IP_PATTERN = /^[0-9a-fA-F:.]{2,64}$/
-
 function normalizeIp(value: string | null | undefined): string | null {
   if (!value) return null
-  let ip = value.trim()
+  let ip = value.trim().toLowerCase()
   if (ip.startsWith('::ffff:')) ip = ip.slice(7)
-  if (!IP_PATTERN.test(ip)) return null
-  return ip.toLowerCase()
+  return isIP(ip) === 0 ? null : ip
 }
 
 /**
@@ -90,6 +89,8 @@ export class SessionLimiter {
 
     userStarts.push(now)
     ipStarts.push(now)
+    this.startsByUser.set(userKey, userStarts)
+    this.startsByIp.set(ip, ipStarts)
     this.liveByUser.set(userKey, (this.liveByUser.get(userKey) ?? 0) + 1)
     this.liveByIp.set(ip, (this.liveByIp.get(ip) ?? 0) + 1)
 
@@ -122,8 +123,8 @@ export class SessionLimiter {
     now: number,
   ): number[] {
     const fresh = (map.get(key) ?? []).filter((time) => now - time < START_WINDOW_MS)
-    // Keep the array in the map so the caller's push() is recorded.
-    map.set(key, fresh)
+    if (fresh.length === 0) map.delete(key)
+    else map.set(key, fresh)
     return fresh
   }
 
@@ -180,7 +181,8 @@ export class RateLimiter {
     const now = this.now()
     const fresh = this.fresh(key, now)
     if (fresh.length < this.limit) return 0
-    const oldest = fresh[0]!
+    // Wait until enough of the oldest records expire to drop below the limit.
+    const oldest = fresh[fresh.length - this.limit]!
     return Math.max(1, Math.ceil((this.windowMs - (now - oldest)) / 1000))
   }
 

@@ -8,6 +8,8 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { SANDBOX_SHARED_PROCESS_CEILING } from './sandbox-limits'
+import { withWorkspaceLock } from './workspace-lock'
 
 export const projectRoot = resolve(import.meta.dir, '../..')
 const runtimeDir = join(projectRoot, '.runtime')
@@ -17,6 +19,12 @@ const instancesDir = process.env.TERMINAL_INSTANCES_DIR
   ? resolve(process.env.TERMINAL_INSTANCES_DIR)
   : join(runtimeDir, 'instances')
 const enterScript = join(projectRoot, 'scripts', 'container-enter.sh')
+const INSTANCE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+function instanceDir(id: string): string {
+  if (!INSTANCE_ID_PATTERN.test(id)) throw new Error('Invalid session ID')
+  return join(instancesDir, id)
+}
 
 /** Home folder of the base image, used before a workspace has saved files. */
 export function baseHomeDir(): string {
@@ -36,7 +44,8 @@ export function rootfsReady(): boolean {
 
 /** Makes a private, writable copy of the base image for one session. */
 export function createInstance(id: string): string {
-  const dir = join(instancesDir, id)
+  const dir = instanceDir(id)
+  rmSync(dir, { recursive: true, force: true })
   mkdirSync(dir, { recursive: true })
   const root = join(dir, 'rootfs')
   cpSync(rootfsDir, root, { recursive: true, verbatimSymlinks: true })
@@ -46,49 +55,54 @@ export function createInstance(id: string): string {
 /** Records the launcher PID so a later server run can stop a leftover container. */
 export function writeInstancePid(id: string, pid: number): void {
   try {
-    writeFileSync(join(instancesDir, id, 'pid'), String(pid))
+    writeFileSync(join(instanceDir(id), 'pid'), String(pid))
   } catch {}
 }
 
 /** Records which saved workspace belongs to this instance. */
 export function writeInstanceWorkspace(id: string, workspaceId: string): void {
   try {
-    writeFileSync(join(instancesDir, id, 'workspace'), workspaceId)
+    writeFileSync(join(instanceDir(id), 'workspace'), workspaceId)
   } catch {}
 }
 
 export function removeInstance(id: string): void {
-  rmSync(join(instancesDir, id), { recursive: true, force: true })
+  rmSync(instanceDir(id), { recursive: true, force: true })
 }
 
 /**
  * Stops container launchers left by a crashed or killed server run, lets the
  * caller save their workspace files, then removes their instance folders.
  */
-export function resetInstances(
-  save?: (workspaceId: string, instanceRoot: string) => void,
-): void {
-  if (existsSync(instancesDir)) {
-    for (const id of readdirSync(instancesDir)) {
-      killStaleLauncher(id)
+export async function resetInstances(
+  save?: (workspaceId: string, instanceRoot: string) => void | Promise<void>,
+  dir = instancesDir,
+): Promise<void> {
+  if (existsSync(dir)) {
+    for (const id of readdirSync(dir)) {
+      killStaleLauncher(id, dir)
       if (!save) continue
       try {
-        const workspaceId = readFileSync(join(instancesDir, id, 'workspace'), 'utf8').trim()
-        if (workspaceId) save(workspaceId, join(instancesDir, id, 'rootfs'))
+        const workspaceId = readFileSync(join(dir, id, 'workspace'), 'utf8').trim()
+        if (workspaceId) {
+          await withWorkspaceLock(workspaceId, () =>
+            save(workspaceId, join(dir, id, 'rootfs')),
+          )
+        }
       } catch {}
     }
   }
-  rmSync(instancesDir, { recursive: true, force: true })
-  mkdirSync(instancesDir, { recursive: true })
+  rmSync(dir, { recursive: true, force: true })
+  mkdirSync(dir, { recursive: true })
 }
 
-function killStaleLauncher(id: string): void {
+function killStaleLauncher(id: string, dir: string): void {
   try {
-    const pid = Number(readFileSync(join(instancesDir, id, 'pid'), 'utf8')) || 0
+    const pid = Number(readFileSync(join(dir, id, 'pid'), 'utf8')) || 0
     if (pid <= 1) return
     const cmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf8')
     // Only kill a process that is still this session's unshare launcher.
-    if (cmdline.includes('unshare') && cmdline.includes(join(instancesDir, id))) {
+    if (cmdline.includes('unshare') && cmdline.includes(join(dir, id))) {
       process.kill(pid, 'SIGKILL')
     }
   } catch {}
@@ -117,5 +131,6 @@ export function containerCommand(root: string): string[] {
     '/bin/sh',
     enterScript,
     root,
+    String(SANDBOX_SHARED_PROCESS_CEILING),
   ]
 }

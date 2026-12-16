@@ -3,6 +3,7 @@
 # It prepares the private root filesystem, applies limits, and starts the shell.
 set -e
 ROOT="$1"
+PROCESS_CEILING="${2:-896}"
 
 # Do not let bind mounts spread back to the host mount namespace.
 mount --make-rprivate / 2>/dev/null || true
@@ -35,13 +36,18 @@ ulimit -v 2097152 2>/dev/null || true
 ulimit -f 20480 2>/dev/null || true
 ulimit -c 0 2>/dev/null || true
 
-# setsid gives the shell its own session and a controlling terminal, so job
-# control, Ctrl+C and full-screen tools like vi work. --wait keeps it as PID 1.
-# prlimit sets the process count limit; it counts every process of the server
-# user, so the server and all sessions share the value.
+# Enter the private root filesystem before starting a new session, so PID 1
+# and every child stay inside the chroot (including /proc/1/root). The child
+# gets its own session and controlling terminal, while PID 1 waits for it.
+# prlimit sets a shared ceiling for all sandbox shells. The server monitor
+# stops a sandbox at its own lower process limit before it can pass this
+# ceiling and affect other sessions.
 exec /usr/bin/env -i \
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   HOME=/root TERM=xterm-256color LANG=C.UTF-8 \
-  /usr/bin/prlimit --nproc=128:128 \
-  /usr/bin/setsid --fork --wait --ctty \
-  /usr/sbin/chroot "$ROOT" /bin/sh -c 'cd /root && exec /bin/sh -l'
+  /usr/bin/prlimit --nproc="$PROCESS_CEILING:$PROCESS_CEILING" \
+  /usr/sbin/chroot "$ROOT" /bin/sh -c '
+    cd /root
+    /bin/busybox setsid -c /bin/sh -l
+    exit $?
+  '

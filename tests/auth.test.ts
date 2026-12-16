@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import {
   AllowlistAuth,
   AUTH_COOKIE_MAX_AGE_SECONDS,
+  LOCAL_DEV_EMAIL,
   normalizeEmail,
   workspaceIdForEmail,
 } from '../src/server/auth'
@@ -13,6 +14,7 @@ import {
   MAX_SIGN_IN_FAILURES_PER_EMAIL,
   RateLimiter,
 } from '../src/server/limits'
+import { isLoopbackHost, resolveListenHost } from '../src/server/listen'
 import {
   absorbCookies,
   authTestEnv,
@@ -52,7 +54,7 @@ async function freePort(): Promise<number> {
   return port
 }
 
-async function startTestServer(): Promise<{
+async function startTestServer(envOverrides: Record<string, string> = {}): Promise<{
   base: string
   tempRoot: string
   proc: ReturnType<typeof Bun.spawn>
@@ -65,6 +67,7 @@ async function startTestServer(): Promise<{
     env: {
       ...process.env,
       ...authTestEnv(),
+      ...envOverrides,
       PORT: String(port),
       TERMINAL_INSTANCES_DIR: join(tempRoot, 'instances'),
       TERMINAL_WORKSPACES_DIR: join(tempRoot, 'workspaces'),
@@ -76,8 +79,8 @@ async function startTestServer(): Promise<{
     try {
       const response = await fetch(`${base}/api/health`)
       if (!response.ok) return false
-      const data = (await response.json()) as { ok?: boolean; authConfigured?: boolean }
-      return Boolean(data.ok && data.authConfigured)
+      const data = (await response.json()) as { ok?: boolean }
+      return Boolean(data.ok)
     } catch {
       return false
     }
@@ -172,6 +175,46 @@ test('RateLimiter enforces sliding windows, records and resets', () => {
   expect(limiter.retryAfterSeconds('c')).toBe(1)
   limiter.prune(now + 1_000)
   expect(limiter.canUse('c')).toBe(true)
+
+  // Extra recorded hits wait for enough old hits to expire to get under the limit.
+  const over = new RateLimiter(2, 4_000, () => now)
+  over.record('d')
+  now += 1_000
+  over.record('d')
+  now += 1_000
+  over.record('d')
+  expect(over.retryAfterSeconds('d')).toBe(3)
+})
+
+test('open local development listens on loopback unless TERMINAL_HOST overrides it', () => {
+  expect(resolveListenHost({}, true)).toEqual({ hostname: '127.0.0.1', loopbackOnly: true })
+  expect(resolveListenHost({ TERMINAL_HOST: '   ' }, true)).toEqual({
+    hostname: '127.0.0.1',
+    loopbackOnly: true,
+  })
+  expect(resolveListenHost({}, false)).toEqual({ hostname: '0.0.0.0', loopbackOnly: false })
+  expect(resolveListenHost({ TERMINAL_HOST: '127.0.0.1' }, true)).toEqual({
+    hostname: '127.0.0.1',
+    loopbackOnly: true,
+  })
+  expect(resolveListenHost({ TERMINAL_HOST: '0.0.0.0' }, true)).toEqual({
+    hostname: '0.0.0.0',
+    loopbackOnly: false,
+  })
+  expect(resolveListenHost({ TERMINAL_HOST: '0.0.0.0' }, false)).toEqual({
+    hostname: '0.0.0.0',
+    loopbackOnly: false,
+  })
+
+  expect(isLoopbackHost('localhost')).toBe(true)
+  expect(isLoopbackHost('127.0.0.1')).toBe(true)
+  expect(isLoopbackHost('127.12.34.56')).toBe(true)
+  expect(isLoopbackHost('::1')).toBe(true)
+  expect(isLoopbackHost('[::1]')).toBe(true)
+  expect(isLoopbackHost('::ffff:127.0.0.1')).toBe(true)
+  expect(isLoopbackHost('0.0.0.0')).toBe(false)
+  expect(isLoopbackHost('192.168.1.10')).toBe(false)
+  expect(isLoopbackHost('example.test')).toBe(false)
 })
 
 test('allowlist sign-in gates the app and rate-limits failed attempts', async () => {
@@ -202,10 +245,7 @@ test('allowlist sign-in gates the app and rate-limits failed attempts', async ()
     expect(authCookie).toContain('Path=/')
     expect(authCookie).toContain('HttpOnly')
     expect(authCookie).toContain('SameSite=Lax')
-    const workspaceCookie = setCookies.find((item) => item.startsWith('ct_workspace='))
-    expect(workspaceCookie).toContain(
-      `ct_workspace=${workspaceIdForEmail('alice@example.test')}`,
-    )
+    expect(setCookies.some((item) => item.startsWith('ct_workspace='))).toBe(false)
 
     const me = (await (
       await fetch(`${base}/api/auth/me`, { headers: { Cookie: cookieHeader(jar) } })
@@ -244,6 +284,139 @@ test('allowlist sign-in gates the app and rate-limits failed attempts', async ()
     expect(((await blocked.json()) as { error: string }).error).toContain(
       'Too many sign-in attempts',
     )
+  } finally {
+    await stopTestServer(proc, tempRoot)
+  }
+})
+
+test('local development is open without sign-in and uses one local account', async () => {
+  const { base, proc, tempRoot } = await startTestServer({
+    TERMINAL_ALLOWED_EMAILS: '',
+    TERMINAL_SIGN_IN_CODE: '',
+    TERMINAL_LOCAL_OPEN: '',
+  })
+  try {
+    const me = (await (await fetch(`${base}/api/auth/me`)).json()) as {
+      configured: boolean
+      signedIn: boolean
+      email: string
+      local: boolean
+    }
+    expect(me).toEqual({
+      configured: false,
+      signedIn: true,
+      email: LOCAL_DEV_EMAIL,
+      local: true,
+    })
+    const health = (await (await fetch(`${base}/api/health`)).json()) as {
+      signInRequired: boolean
+      listenHost: string
+    }
+    expect(health.signInRequired).toBe(false)
+    expect(health.listenHost).toBe('127.0.0.1')
+
+    const signInResponse = await fetch(`${base}/api/auth/sign-in`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+    expect(signInResponse.status).toBe(200)
+    expect(await signInResponse.json()).toEqual({ ok: true, email: LOCAL_DEV_EMAIL })
+
+    const sessionResponse = await fetch(`${base}/api/session`)
+    expect(sessionResponse.status).toBe(200)
+    const cookieJar: CookieJar = new Map()
+    absorbCookies(sessionResponse, cookieJar)
+    const { token } = (await sessionResponse.json()) as { token: string }
+
+    // Auth checks pass without a sign-in cookie; a plain request is not an upgrade.
+    const wsResponse = await fetch(`${base}/ws?token=${encodeURIComponent(token)}`, {
+      headers: { Cookie: cookieHeader(cookieJar) },
+    })
+    expect(wsResponse.status).toBe(400)
+    expect(await wsResponse.text()).toBe('Expected a WebSocket upgrade')
+
+    const endResponse = await fetch(`${base}/api/session/end`, {
+      method: 'POST',
+      headers: { Cookie: cookieHeader(cookieJar) },
+    })
+    expect(endResponse.status).toBe(200)
+  } finally {
+    await stopTestServer(proc, tempRoot)
+  }
+})
+
+test('TERMINAL_LOCAL_OPEN opens local development even when sign-in is configured', async () => {
+  const { base, proc, tempRoot } = await startTestServer({ TERMINAL_LOCAL_OPEN: '1' })
+  try {
+    const me = (await (await fetch(`${base}/api/auth/me`)).json()) as {
+      configured: boolean
+      signedIn: boolean
+      email: string
+      local: boolean
+    }
+    expect(me).toEqual({
+      configured: true,
+      signedIn: true,
+      email: LOCAL_DEV_EMAIL,
+      local: true,
+    })
+    const health = (await (await fetch(`${base}/api/health`)).json()) as {
+      listenHost: string
+    }
+    expect(health.listenHost).toBe('127.0.0.1')
+    expect((await fetch(`${base}/api/session`)).status).toBe(200)
+  } finally {
+    await stopTestServer(proc, tempRoot)
+  }
+})
+
+test('TERMINAL_HOST explicitly allows open local development on another address', async () => {
+  const { base, proc, tempRoot } = await startTestServer({
+    TERMINAL_LOCAL_OPEN: '1',
+    TERMINAL_HOST: '0.0.0.0',
+  })
+  try {
+    const health = (await (await fetch(`${base}/api/health`)).json()) as {
+      signInRequired: boolean
+      listenHost: string
+    }
+    expect(health.signInRequired).toBe(false)
+    expect(health.listenHost).toBe('0.0.0.0')
+    expect((await fetch(`${base}/api/session`)).status).toBe(200)
+  } finally {
+    await stopTestServer(proc, tempRoot)
+  }
+})
+
+test('managed runtime requires sign-in even without auth settings or local open', async () => {
+  const { base, proc, tempRoot } = await startTestServer({
+    CONTAINER_RUNTIME: 'managed',
+    E2B_API_KEY: '',
+    TERMINAL_ALLOWED_EMAILS: '',
+    TERMINAL_SIGN_IN_CODE: '',
+    TERMINAL_LOCAL_OPEN: '1',
+  })
+  try {
+    const me = (await (await fetch(`${base}/api/auth/me`)).json()) as {
+      configured: boolean
+      signedIn: boolean
+    }
+    expect(me).toEqual({ configured: false, signedIn: false })
+    const health = (await (await fetch(`${base}/api/health`)).json()) as {
+      signInRequired: boolean
+      listenHost: string
+    }
+    expect(health.signInRequired).toBe(true)
+    expect(health.listenHost).toBe('0.0.0.0')
+    expect((await fetch(`${base}/api/session`)).status).toBe(401)
+    expect((await fetch(`${base}/api/workspace/download`)).status).toBe(401)
+    const signInResponse = await fetch(`${base}/api/auth/sign-in`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+    expect(signInResponse.status).toBe(503)
   } finally {
     await stopTestServer(proc, tempRoot)
   }

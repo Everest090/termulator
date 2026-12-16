@@ -1,9 +1,16 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
 import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
+import { workspaceIdForEmail } from '../src/server/auth'
 import { projectRoot, rootfsReady } from '../src/server/container'
 import type { ServerMessage } from '../src/shared/types'
-import { authTestEnv, signIn } from './test-helpers'
+import {
+  absorbCookies,
+  authTestEnv,
+  cookieHeader,
+  signIn,
+  type CookieJar,
+} from './test-helpers'
 
 setDefaultTimeout(90_000)
 
@@ -23,6 +30,19 @@ async function waitFor<T>(
   throw new Error(`Timed out waiting for ${label}`)
 }
 
+function settled(promise: Promise<unknown>): () => boolean {
+  let done = false
+  void promise.then(
+    () => {
+      done = true
+    },
+    () => {
+      done = true
+    },
+  )
+  return () => done
+}
+
 async function freePort(): Promise<number> {
   const probe = Bun.serve({
     hostname: '127.0.0.1',
@@ -35,20 +55,6 @@ async function freePort(): Promise<number> {
   return port
 }
 
-type CookieJar = Map<string, string>
-
-function cookieHeader(jar: CookieJar): string {
-  return [...jar].map(([name, value]) => `${name}=${value}`).join('; ')
-}
-
-function absorbCookies(response: Response, jar: CookieJar): void {
-  for (const item of response.headers.getSetCookie()) {
-    const pair = item.split(';')[0]
-    const at = pair.indexOf('=')
-    if (at > 0) jar.set(pair.slice(0, at), pair.slice(at + 1))
-  }
-}
-
 type Terminal = {
   sessionId: string
   token: string
@@ -58,6 +64,19 @@ type Terminal = {
   send: (text: string) => void
   run: (body: string) => Promise<{ output: string; tag: string }>
   close: () => void
+}
+
+type WorkspaceUsage = {
+  ok: boolean
+  bytes: number
+  entries: number
+  largestFileBytes: number
+  overBytes: boolean
+  overEntries: boolean
+  overFileSize: boolean
+  maxBytes: number
+  maxEntries: number
+  maxFileBytes: number
 }
 
 async function openTerminal(base: string, port: number, jar: CookieJar): Promise<Terminal> {
@@ -216,6 +235,13 @@ test('file uploads and workspace zip downloads check paths, sizes and auth', asy
     })
     const download = (t: Terminal) =>
       fetch(`${base}/api/workspace/download`, { headers: uploadHeaders(t) })
+    const getUsage = async (t: Terminal): Promise<WorkspaceUsage> => {
+      const response = await fetch(`${base}/api/workspace/usage`, {
+        headers: uploadHeaders(t),
+      })
+      expect(response.status).toBe(200)
+      return (await response.json()) as WorkspaceUsage
+    }
     const uploadForm = (
       t: Terminal,
       files: { name: string; data: string | Uint8Array<ArrayBuffer> }[],
@@ -244,9 +270,90 @@ test('file uploads and workspace zip downloads check paths, sizes and auth', asy
         body,
       })
     }
+    const slowUpload = (t: Terminal, filename: string, data: string) => {
+      const boundary = `----slow${Math.random().toString(36).slice(2)}`
+      const encoder = new TextEncoder()
+      const head = encoder.encode(
+        `--${boundary}\r\n` +
+          `Content-Disposition: form-data; name="files"; filename="${filename}"\r\n` +
+          'Content-Type: application/octet-stream\r\n\r\n',
+      )
+      const bytes = encoder.encode(data)
+      const tail = encoder.encode(`\r\n--${boundary}--\r\n`)
+      const body = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(head)
+          controller.enqueue(bytes.subarray(0, 4))
+          await sleep(150)
+          controller.enqueue(bytes.subarray(4))
+          controller.enqueue(tail)
+          controller.close()
+        },
+      })
+      return fetch(`${base}/api/workspace/upload`, {
+        method: 'POST',
+        headers: {
+          ...uploadHeaders(t),
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+          'Content-Length': String(head.length + bytes.length + tail.length),
+        },
+        body,
+        duplex: 'half',
+      } as RequestInit)
+    }
+    const startGatedUpload = (t: Terminal, filename: string, data: string) => {
+      const boundary = `----gated${Math.random().toString(36).slice(2)}`
+      const encoder = new TextEncoder()
+      const head = encoder.encode(
+        `--${boundary}\r\n` +
+          `Content-Disposition: form-data; name="files"; filename="${filename}"\r\n` +
+          'Content-Type: application/octet-stream\r\n\r\n',
+      )
+      const bytes = encoder.encode(data)
+      const tail = encoder.encode(`\r\n--${boundary}--\r\n`)
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const body = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(head)
+          controller.enqueue(bytes.subarray(0, Math.min(4, bytes.length)))
+          await gate
+          controller.enqueue(bytes.subarray(4))
+          controller.enqueue(tail)
+          controller.close()
+        },
+      })
+      const response = fetch(`${base}/api/workspace/upload`, {
+        method: 'POST',
+        headers: {
+          ...uploadHeaders(t),
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+          'Content-Length': String(head.length + bytes.length + tail.length),
+        },
+        body,
+        duplex: 'half',
+      } as RequestInit)
+      return { response, release }
+    }
+    const waitForUploadLock = async (t: Terminal) => {
+      for (let i = 0; i < 100; i++) {
+        const probe = await uploadForm(t, [{ name: 'lock-probe.txt', data: 'probe\n' }])
+        if (probe.status === 409) {
+          await probe.arrayBuffer()
+          return
+        }
+        expect(probe.status).toBe(200)
+        await probe.arrayBuffer()
+        await sleep(10)
+      }
+      throw new Error('Timed out waiting for the upload lock')
+    }
 
-    // Download checks: sign-in, cookies and signed token are required.
+    // Download and usage checks: sign-in, cookies and signed token are required.
     expect((await fetch(`${base}/api/workspace/download`)).status).toBe(401)
+    expect((await fetch(`${base}/api/workspace/usage`)).status).toBe(401)
     const freshJar: CookieJar = new Map()
     expect((await signIn(base, freshJar, 'bob@example.test')).status).toBe(200)
     const freshSession = await fetch(`${base}/api/session`, {
@@ -266,6 +373,13 @@ test('file uploads and workspace zip downloads check paths, sizes and auth', asy
       (
         await fetch(`${base}/api/workspace/download`, {
           headers: { Cookie: cookieHeader(freshJar), 'X-Terminal-Token': 'wrong' },
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await fetch(`${base}/api/workspace/usage`, {
+          headers: { Cookie: cookieHeader(freshJar) },
         })
       ).status,
     ).toBe(403)
@@ -336,7 +450,7 @@ test('file uploads and workspace zip downloads check paths, sizes and auth', asy
     const jarA: CookieJar = new Map()
     expect((await signIn(base, jarA, 'alice@example.test')).status).toBe(200)
     const a = await connect(jarA)
-    const workspaceIdA = jarA.get('ct_workspace')!
+    const workspaceIdA = workspaceIdForEmail('alice@example.test')
     const instanceRoot = join(instancesDir, a.sessionId, 'rootfs')
     const home = join(instanceRoot, 'root')
     expect(existsSync(home)).toBe(true)
@@ -347,6 +461,20 @@ test('file uploads and workspace zip downloads check paths, sizes and auth', asy
     )
     expect(prep.output).toContain(`PREP-${prep.tag}-OK`)
 
+    // Workspace usage reports the current /root files and the limits.
+    const initialUsage = await getUsage(a)
+    expect(initialUsage).toMatchObject({
+      ok: true,
+      overBytes: false,
+      overEntries: false,
+      overFileSize: false,
+      maxBytes: 32 * 1024 * 1024,
+      maxEntries: 1000,
+      maxFileBytes: 10 * 1024 * 1024,
+    })
+    expect(initialUsage.entries).toBeGreaterThanOrEqual(5)
+    expect(initialUsage.bytes).toBeLessThan(1024 * 1024)
+
     // A valid upload lands in /root and shows up in the shell.
     const first = await uploadForm(a, [{ name: 'note.txt', data: 'first upload\n' }])
     expect(first.status).toBe(200)
@@ -355,6 +483,62 @@ test('file uploads and workspace zip downloads check paths, sizes and auth', asy
     expect(readFileSync(join(home, 'note.txt'), 'utf8')).toBe('first upload\n')
     const seeUpload = await a.run('echo "NOTE-$T-$(cat note.txt)"')
     expect(seeUpload.output).toContain(`NOTE-${seeUpload.tag}-first upload`)
+
+    // A second upload while one is still streaming is refused.
+    const slow = slowUpload(a, 'race-one.txt', 'slow upload\n')
+    await sleep(40)
+    const parallel = await uploadForm(a, [{ name: 'race-two.txt', data: 'fast upload\n' }])
+    expect(parallel.status).toBe(409)
+    expect(((await parallel.json()) as { error: string }).error).toContain(
+      'already in progress',
+    )
+    const slowResponse = await slow
+    expect(slowResponse.status).toBe(200)
+    await slowResponse.arrayBuffer()
+    const clearRace = await a.run(
+      'rm -f race-one.txt race-two.txt; echo "RACE-$T-CLEARED"',
+    )
+    expect(clearRace.output).toContain(`RACE-${clearRace.tag}-CLEARED`)
+    expect(existsSync(join(home, 'race-one.txt'))).toBe(false)
+    expect(existsSync(join(home, 'race-two.txt'))).toBe(false)
+
+    // A download waits for an upload and gets complete files, not temp files.
+    const gatedDownload = startGatedUpload(a, 'during-download.txt', 'finished upload\n')
+    await waitForUploadLock(a)
+    await a.run('rm -f lock-probe.txt; echo "PROBE-$T-CLEAN"')
+    const downloadDuringUpload = download(a)
+    const downloadDone = settled(downloadDuringUpload)
+    await sleep(80)
+    expect(downloadDone()).toBe(false)
+    gatedDownload.release()
+    const gatedDownloadResponse = await gatedDownload.response
+    expect(gatedDownloadResponse.status).toBe(200)
+    await gatedDownloadResponse.arrayBuffer()
+    const waitedDownload = await downloadDuringUpload
+    expect(waitedDownload.status).toBe(200)
+    const waitedZipPath = join(tempRoot, 'during-download.zip')
+    await Bun.write(waitedZipPath, new Uint8Array(await waitedDownload.arrayBuffer()))
+    const waitedZip = await verifyZip(waitedZipPath)
+    expect(waitedZip.names).toContain('during-download.txt')
+    expect(waitedZip.texts['during-download.txt']).toBe('finished upload\n')
+
+    // Usage also waits for the upload to finish before it measures /root.
+    const usageBefore = await getUsage(a)
+    const gatedUsage = startGatedUpload(a, 'during-usage.txt', 'usage upload bytes\n')
+    await waitForUploadLock(a)
+    await a.run('rm -f lock-probe.txt; echo "PROBE-$T-CLEAN"')
+    const usageDuringUpload = getUsage(a)
+    const usageDone = settled(usageDuringUpload)
+    await sleep(80)
+    expect(usageDone()).toBe(false)
+    gatedUsage.release()
+    const gatedUsageResponse = await gatedUsage.response
+    expect(gatedUsageResponse.status).toBe(200)
+    await gatedUsageResponse.arrayBuffer()
+    const afterUploadUsage = await usageDuringUpload
+    expect(afterUploadUsage.bytes).toBeGreaterThanOrEqual(
+      usageBefore.bytes + Buffer.byteLength('usage upload bytes\n'),
+    )
 
     // Replacing a regular file works.
     const overwrite = await uploadForm(a, [{ name: 'note.txt', data: 'second version\n' }])
@@ -426,6 +610,10 @@ test('file uploads and workspace zip downloads check paths, sizes and auth', asy
     expect(lstatSync(join(home, 'big1.bin')).size).toBe(9 * 1024 * 1024)
     expect(lstatSync(join(home, 'big2.bin')).size).toBe(9 * 1024 * 1024)
     expect(lstatSync(join(home, 'big3.bin')).size).toBe(9 * 1024 * 1024)
+    const nearUsage = await getUsage(a)
+    expect(nearUsage.overBytes).toBe(false)
+    expect(nearUsage.bytes).toBeGreaterThanOrEqual(27 * 1024 * 1024)
+    expect(nearUsage.bytes).toBeLessThan(32 * 1024 * 1024)
 
     // A fourth 9 MB file would pass 32 MB, so it is rejected without a partial write.
     const overTotal = await uploadForm(a, [{ name: 'big4.bin', data: nineMB() }])
@@ -478,11 +666,15 @@ test('file uploads and workspace zip downloads check paths, sizes and auth', asy
       'dd if=/dev/zero of=big5.bin bs=1M count=9 2>/dev/null; echo "EXTRA-$T-OK"',
     )
     expect(addExtra.output).toContain(`EXTRA-${addExtra.tag}-OK`)
+    const overUsage = await getUsage(a)
+    expect(overUsage.overBytes).toBe(true)
     const overDownload = await download(a)
     expect(overDownload.status).toBe(413)
     expect(((await overDownload.json()) as { error: string }).error).toContain('32 MB')
     const removeExtra = await a.run('rm -f big5.bin; echo "REMOVED-$T-OK"')
     expect(removeExtra.output).toContain(`REMOVED-${removeExtra.tag}-OK`)
+    const recoveredUsage = await getUsage(a)
+    expect(recoveredUsage.overBytes).toBe(false)
 
     // End the session and download again from the saved workspace copy.
     a.send('exit 0\r')
@@ -509,6 +701,37 @@ test('file uploads and workspace zip downloads check paths, sizes and auth', asy
     expect(savedZip.names).not.toContain('link')
     expect(savedZip.texts['note.txt']).toBe('second version\n')
     expect(savedZip.sizes['big3.bin']).toBe(9 * 1024 * 1024)
+    const savedUsage = await getUsage(a)
+    expect(savedUsage.overBytes).toBe(false)
+    expect(savedUsage.bytes).toBeGreaterThanOrEqual(27 * 1024 * 1024)
+    expect(savedUsage.bytes).toBeLessThan(32 * 1024 * 1024)
+
+    // Stopping a session during an upload waits, then saves the uploaded file.
+    const c = await connect(freshJar)
+    const gatedStop = startGatedUpload(c, 'before-stop.txt', 'saved during stop\n')
+    await waitForUploadLock(c)
+    await c.run('rm -f lock-probe.txt; echo "PROBE-$T-CLEAN"')
+    const endDuringUpload = fetch(`${base}/api/session/end`, {
+      method: 'POST',
+      headers: uploadHeaders(c),
+    })
+    const endDone = settled(endDuringUpload)
+    await sleep(80)
+    expect(endDone()).toBe(false)
+    gatedStop.release()
+    const gatedStopResponse = await gatedStop.response
+    expect(gatedStopResponse.status).toBe(200)
+    await gatedStopResponse.arrayBuffer()
+    const endResponse = await endDuringUpload
+    expect(endResponse.status).toBe(200)
+    expect(existsSync(join(instancesDir, c.sessionId))).toBe(false)
+    const savedAfterStop = await download(c)
+    expect(savedAfterStop.status).toBe(200)
+    const savedAfterStopPath = join(tempRoot, 'after-stop.zip')
+    await Bun.write(savedAfterStopPath, new Uint8Array(await savedAfterStop.arrayBuffer()))
+    const savedAfterStopZip = await verifyZip(savedAfterStopPath)
+    expect(savedAfterStopZip.names).toContain('before-stop.txt')
+    expect(savedAfterStopZip.texts['before-stop.txt']).toBe('saved during stop\n')
   } finally {
     for (const terminal of open) terminal.close()
     try {

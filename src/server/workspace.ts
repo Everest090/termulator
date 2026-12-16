@@ -1,5 +1,6 @@
 import {
   chmodSync,
+  closeSync,
   copyFileSync,
   existsSync,
   lstatSync,
@@ -13,31 +14,35 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { PinnedDir, readFdLimited } from './pinned-dir'
+import { withWorkspaceLock } from './workspace-lock'
 
 /** Limits for one browser's saved files in /root. */
 export const WORKSPACE_MAX_BYTES = 32 * 1024 * 1024
 export const WORKSPACE_MAX_ENTRIES = 1000
 export const WORKSPACE_FILE_MAX_BYTES = 10 * 1024 * 1024
-export const WORKSPACE_COOKIE_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
 
-/** Limits for all saved workspaces on the server. */
+/** Limits and cleanup timing for all saved workspaces on the server. */
 const STORE_MAX_BYTES = 256 * 1024 * 1024
 const STORE_MAX_COUNT = 64
-const WORKSPACE_TTL_MS = WORKSPACE_COOKIE_MAX_AGE_SECONDS * 1000
+const WORKSPACE_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const TMP_TTL_MS = 60 * 60 * 1000
 
 const ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const projectRoot = resolve(import.meta.dir, '../..')
-// Tests set this to a separate folder so they do not touch live workspaces.
-const workspacesDir = process.env.TERMINAL_WORKSPACES_DIR
-  ? resolve(process.env.TERMINAL_WORKSPACES_DIR)
-  : join(projectRoot, '.runtime', 'workspaces')
 
-export type SaveResult =
-  | { ok: true; bytes: number }
-  | { ok: false; message: string }
+// Tests pass a separate folder so they do not touch live workspaces.
+function defaultWorkspacesDir(): string {
+  return process.env.TERMINAL_WORKSPACES_DIR
+    ? resolve(process.env.TERMINAL_WORKSPACES_DIR)
+    : join(projectRoot, '.runtime', 'workspaces')
+}
+
+export type SaveResult = { ok: true } | { ok: false; message: string }
 
 export type LimitReason = 'size' | 'entries' | 'file-size'
+
+type Totals = { bytes: number; entries: number }
 
 class LimitError extends Error {
   constructor(readonly reason: LimitReason) {
@@ -45,15 +50,24 @@ class LimitError extends Error {
   }
 }
 
-/** Counts files and folders in a home folder while checking the limits. */
-export function measureHome(
-  homeDir: string,
+function countEntry(totals: Totals): void {
+  totals.entries += 1
+  if (totals.entries > WORKSPACE_MAX_ENTRIES) throw new LimitError('entries')
+}
+
+function countBytes(totals: Totals, size: number): void {
+  if (size > WORKSPACE_FILE_MAX_BYTES) throw new LimitError('file-size')
+  totals.bytes += size
+  if (totals.bytes > WORKSPACE_MAX_BYTES) throw new LimitError('size')
+}
+
+/** Counts files and folders in a pinned home folder while checking limits. */
+export function measurePinnedHome(
+  dir: PinnedDir,
 ): { ok: true; bytes: number; entries: number } | { ok: false; reason: LimitReason | 'error' } {
   const totals = { bytes: 0, entries: 0 }
   try {
-    const stat = lstatSync(homeDir)
-    if (!stat.isDirectory()) return { ok: false, reason: 'error' }
-    measureDir(homeDir, totals)
+    measureDir(dir, totals)
     return { ok: true, ...totals }
   } catch (error) {
     if (error instanceof LimitError) return { ok: false, reason: error.reason }
@@ -61,25 +75,88 @@ export function measureHome(
   }
 }
 
-function measureDir(dir: string, totals: { bytes: number; entries: number }): void {
-  for (const name of readdirSync(dir)) {
-    totals.entries += 1
-    if (totals.entries > WORKSPACE_MAX_ENTRIES) throw new LimitError('entries')
-    const path = join(dir, name)
-    const stat = lstatSync(path)
+function measureDir(dir: PinnedDir, totals: Totals): void {
+  for (const name of dir.list()) {
+    countEntry(totals)
+    const stat = dir.lstat(name)
     if (stat.isDirectory()) {
-      measureDir(path, totals)
+      const child = dir.openChildDir(name)
+      try {
+        measureDir(child, totals)
+      } finally {
+        child.close()
+      }
     } else if (stat.isFile()) {
-      if (stat.size > WORKSPACE_FILE_MAX_BYTES) throw new LimitError('file-size')
-      totals.bytes += stat.size
-      if (totals.bytes > WORKSPACE_MAX_BYTES) throw new LimitError('size')
+      countBytes(totals, stat.size)
+    }
+  }
+}
+
+export type WorkspaceUsage = {
+  bytes: number
+  entries: number
+  largestFileBytes: number
+  overBytes: boolean
+  overEntries: boolean
+  overFileSize: boolean
+}
+
+/**
+ * Measures a home folder for display. It stops walking after the file size,
+ * total size or entry limit is passed, so a very large folder stays cheap.
+ */
+export function measureUsage(homeDir: string): WorkspaceUsage | null {
+  const dir = PinnedDir.open(homeDir)
+  if (!dir) return null
+  const usage: WorkspaceUsage = {
+    bytes: 0,
+    entries: 0,
+    largestFileBytes: 0,
+    overBytes: false,
+    overEntries: false,
+    overFileSize: false,
+  }
+  try {
+    scanUsage(dir, usage)
+    return usage
+  } catch {
+    return null
+  } finally {
+    dir.close()
+  }
+}
+
+function scanUsage(dir: PinnedDir, usage: WorkspaceUsage): void {
+  for (const name of dir.list()) {
+    if (usage.overBytes || usage.overEntries) return
+    usage.entries += 1
+    if (usage.entries > WORKSPACE_MAX_ENTRIES) {
+      usage.overEntries = true
+      return
+    }
+    const stat = dir.lstat(name)
+    if (stat.isDirectory()) {
+      const child = dir.openChildDir(name)
+      try {
+        scanUsage(child, usage)
+      } finally {
+        child.close()
+      }
+    } else if (stat.isFile()) {
+      if (stat.size > WORKSPACE_FILE_MAX_BYTES) usage.overFileSize = true
+      usage.bytes += stat.size
+      if (stat.size > usage.largestFileBytes) usage.largestFileBytes = stat.size
+      if (usage.bytes > WORKSPACE_MAX_BYTES) {
+        usage.overBytes = true
+        return
+      }
     }
   }
 }
 
 const numberFormat = new Intl.NumberFormat('en-US')
 
-function limitMessage(reason: LimitReason): string {
+export function workspaceLimitMessage(reason: LimitReason): string {
   if (reason === 'size') {
     return `Your files were not saved: /root is larger than the ${WORKSPACE_MAX_BYTES / (1024 * 1024)} MB workspace limit.`
   }
@@ -89,38 +166,42 @@ function limitMessage(reason: LimitReason): string {
   return `Your files were not saved: a file in /root is larger than the ${WORKSPACE_FILE_MAX_BYTES / (1024 * 1024)} MB file limit.`
 }
 
-const SAVE_FAILED = 'Your files could not be saved.'
+export const WORKSPACE_SAVE_FAILED = 'Your files could not be saved.'
 
 /**
- * Copies one folder tree while checking the workspace limits. Regular files,
- * folders and symlinks are kept; other file types are skipped. Folder modes
- * are applied after their contents are copied so read-only folders work.
+ * Copies one pinned folder tree while checking the workspace limits. Regular
+ * files, folders and symlinks are kept; other file types are skipped. Folder
+ * modes are applied after their contents are copied so read-only folders work.
  */
-function snapshotDir(
-  srcDir: string,
-  destDir: string,
-  totals: { bytes: number; entries: number },
-): void {
-  const dirMode = lstatSync(srcDir).mode & 0o777
+function snapshotDir(srcDir: PinnedDir, destDir: string, totals: Totals): void {
+  const dirMode = srcDir.stat().mode & 0o777
   mkdirSync(destDir, { recursive: true })
-  for (const name of readdirSync(srcDir)) {
-    totals.entries += 1
-    if (totals.entries > WORKSPACE_MAX_ENTRIES) throw new LimitError('entries')
-    const src = join(srcDir, name)
+  for (const name of srcDir.list()) {
+    countEntry(totals)
     const dest = join(destDir, name)
-    const stat = lstatSync(src)
+    const stat = srcDir.lstat(name)
     if (stat.isDirectory()) {
-      snapshotDir(src, dest, totals)
+      const child = srcDir.openChildDir(name)
+      try {
+        snapshotDir(child, dest, totals)
+      } finally {
+        child.close()
+      }
     } else if (stat.isSymbolicLink()) {
-      symlinkSync(readlinkSync(src), dest)
+      symlinkSync(srcDir.readlink(name), dest)
     } else if (stat.isFile()) {
       if (stat.size > WORKSPACE_FILE_MAX_BYTES) throw new LimitError('file-size')
-      copyFileSync(src, dest)
-      const copied = lstatSync(dest).size
-      if (copied > WORKSPACE_FILE_MAX_BYTES) throw new LimitError('file-size')
-      totals.bytes += copied
-      if (totals.bytes > WORKSPACE_MAX_BYTES) throw new LimitError('size')
-      chmodSync(dest, stat.mode & 0o777)
+      const opened = srcDir.openRegularFile(name)
+      if (!opened) continue
+      try {
+        const data = readFdLimited(opened.fd, WORKSPACE_FILE_MAX_BYTES)
+        if (!data) throw new LimitError('file-size')
+        countBytes(totals, data.byteLength)
+        writeFileSync(dest, data, { flag: 'wx', mode: 0o600 })
+        chmodSync(dest, opened.stat.mode & 0o777)
+      } finally {
+        closeSync(opened.fd)
+      }
     }
   }
   chmodSync(destDir, dirMode)
@@ -144,39 +225,73 @@ function copyTree(src: string, dest: string): void {
 /**
  * Saves the files in the container's /root folder for this workspace.
  * The old saved copy stays unchanged when the new files break a limit or
- * cannot be copied.
+ * cannot be copied. A complete new copy replaces it in one step, with a
+ * backup folder so a crash during the swap cannot lose the earlier copy.
  */
-export function saveWorkspace(id: string, instanceRoot: string): SaveResult {
-  if (!ID_PATTERN.test(id)) return { ok: false, message: SAVE_FAILED }
+export function saveWorkspace(
+  id: string,
+  instanceRoot: string,
+  dir = defaultWorkspacesDir(),
+): SaveResult {
+  if (!ID_PATTERN.test(id)) return { ok: false, message: WORKSPACE_SAVE_FAILED }
   const source = join(instanceRoot, 'root')
+  const target = join(dir, id)
   let staging: string | null = null
-  let bytes = 0
+  let sourceDir: PinnedDir | null = null
   try {
-    if (!lstatSync(source).isDirectory()) return { ok: false, message: SAVE_FAILED }
-    mkdirSync(workspacesDir, { recursive: true })
-    staging = join(workspacesDir, `.tmp-${id}-${crypto.randomUUID()}`)
+    sourceDir = PinnedDir.open(source)
+    if (!sourceDir) return { ok: false, message: WORKSPACE_SAVE_FAILED }
+    mkdirSync(dir, { recursive: true })
+    staging = join(dir, `.tmp-${id}-${crypto.randomUUID()}`)
     mkdirSync(staging, { recursive: true })
     const totals = { bytes: 0, entries: 0 }
-    snapshotDir(source, join(staging, 'root'), totals)
-    bytes = totals.bytes
-    writeFileSync(join(staging, 'size'), String(bytes))
-    const target = join(workspacesDir, id)
-    rmSync(target, { recursive: true, force: true })
-    renameSync(staging, target)
+    snapshotDir(sourceDir, join(staging, 'root'), totals)
+    writeFileSync(join(staging, 'size'), String(totals.bytes))
+
+    let backup: string | null = null
+    if (existsSync(target)) {
+      backup = join(dir, `.old-${id}-${crypto.randomUUID()}`)
+      renameSync(target, backup)
+    }
+    try {
+      renameSync(staging, target)
+    } catch (error) {
+      if (backup) {
+        try {
+          renameSync(backup, target)
+        } catch {}
+      }
+      throw error
+    }
     staging = null
+    if (backup) {
+      try {
+        rmSync(backup, { recursive: true, force: true })
+      } catch {}
+    }
+    return { ok: true }
   } catch (error) {
-    if (staging) rmSync(staging, { recursive: true, force: true })
-    if (error instanceof LimitError) return { ok: false, message: limitMessage(error.reason) }
-    return { ok: false, message: SAVE_FAILED }
+    if (staging) {
+      try {
+        rmSync(staging, { recursive: true, force: true })
+      } catch {}
+    }
+    if (error instanceof LimitError) {
+      return { ok: false, message: workspaceLimitMessage(error.reason) }
+    }
+    return { ok: false, message: WORKSPACE_SAVE_FAILED }
+  } finally {
+    sourceDir?.close()
   }
-  pruneStore(id)
-  return { ok: true, bytes }
 }
 
 /** Path to a saved workspace's root folder, or null when none is saved. */
-export function savedWorkspaceRoot(id: string): string | null {
+export function savedWorkspaceRoot(
+  id: string,
+  dir = defaultWorkspacesDir(),
+): string | null {
   if (!ID_PATTERN.test(id)) return null
-  const saved = join(workspacesDir, id, 'root')
+  const saved = join(dir, id, 'root')
   try {
     return lstatSync(saved).isDirectory() ? saved : null
   } catch {
@@ -188,8 +303,12 @@ export function savedWorkspaceRoot(id: string): string | null {
  * Copies the saved /root files into the container. Returns false when this
  * workspace has no saved files yet, so the base image files stay in place.
  */
-export function restoreWorkspace(id: string, instanceRoot: string): boolean {
-  const saved = savedWorkspaceRoot(id)
+export function restoreWorkspace(
+  id: string,
+  instanceRoot: string,
+  dir = defaultWorkspacesDir(),
+): boolean {
+  const saved = savedWorkspaceRoot(id, dir)
   if (!saved) return false
   const dest = join(instanceRoot, 'root')
   rmSync(dest, { recursive: true, force: true })
@@ -197,45 +316,92 @@ export function restoreWorkspace(id: string, instanceRoot: string): boolean {
   return true
 }
 
-/** Removes saved workspaces that are too old or over the server limits. */
-export function pruneWorkspaces(): void {
-  pruneStore('')
+async function withCleanupLock(id: string, task: () => void): Promise<void> {
+  if (ID_PATTERN.test(id)) await withWorkspaceLock(id, task)
+  else task()
 }
 
-function pruneStore(keepId: string): void {
+/** Removes old, temporary and over-limit saved workspaces. */
+export async function pruneWorkspaces(dir = defaultWorkspacesDir()): Promise<void> {
   try {
-    if (!existsSync(workspacesDir)) return
+    if (!existsSync(dir)) return
     const now = Date.now()
-    const items: { id: string; path: string; savedAt: number; bytes: number }[] = []
-    for (const name of readdirSync(workspacesDir)) {
-      const path = join(workspacesDir, name)
-      try {
-        const stat = lstatSync(path)
-        if (!stat.isDirectory()) continue
-        if (name.startsWith('.')) {
-          if (now - stat.mtimeMs > TMP_TTL_MS) rmSync(path, { recursive: true, force: true })
-          continue
-        }
-        if (now - stat.mtimeMs > WORKSPACE_TTL_MS) {
-          rmSync(path, { recursive: true, force: true })
-          continue
-        }
-        let bytes = 0
-        try {
-          bytes = Number(readFileSync(join(path, 'size'), 'utf8')) || 0
-        } catch {}
-        items.push({ id: name, path, savedAt: stat.mtimeMs, bytes })
-      } catch {}
+    const names = readdirSync(dir)
+
+    // Finish interrupted saves first: restore an orphaned backup, or drop a
+    // backup whose replacement is already in place. Remove old staging folders.
+    for (const name of names) {
+      const path = join(dir, name)
+      if (name.startsWith('.old-')) {
+        const id = name.slice(5, 41)
+        await withCleanupLock(id, () => {
+          try {
+            if (!existsSync(path)) return
+            const target = join(dir, id)
+            if (!existsSync(target)) {
+              renameSync(path, target)
+            } else {
+              rmSync(path, { recursive: true, force: true })
+            }
+          } catch {}
+        })
+      } else if (name.startsWith('.tmp-')) {
+        const id = name.slice(5, 41)
+        await withCleanupLock(id, () => {
+          try {
+            if (existsSync(path) && now - lstatSync(path).mtimeMs > TMP_TTL_MS) {
+              rmSync(path, { recursive: true, force: true })
+            }
+          } catch {}
+        })
+      }
     }
+
+    const items: { id: string; path: string; savedAt: number; bytes: number }[] = []
+    for (const name of names) {
+      if (name.startsWith('.')) continue
+      const path = join(dir, name)
+      await withWorkspaceLock(name, () => {
+        try {
+          if (!existsSync(path)) return
+          const stat = lstatSync(path)
+          if (!stat.isDirectory()) return
+          if (now - stat.mtimeMs > WORKSPACE_TTL_MS) {
+            rmSync(path, { recursive: true, force: true })
+            return
+          }
+          let bytes = 0
+          try {
+            bytes = Number(readFileSync(join(path, 'size'), 'utf8')) || 0
+          } catch {}
+          items.push({ id: name, path, savedAt: stat.mtimeMs, bytes })
+        } catch {}
+      })
+    }
+
     let count = items.length
     let totalBytes = items.reduce((sum, item) => sum + item.bytes, 0)
     items.sort((a, b) => a.savedAt - b.savedAt)
     for (const item of items) {
       if (count <= STORE_MAX_COUNT && totalBytes <= STORE_MAX_BYTES) break
-      if (item.id === keepId) continue
-      rmSync(item.path, { recursive: true, force: true })
-      count -= 1
-      totalBytes -= item.bytes
+      let removed = false
+      await withWorkspaceLock(item.id, () => {
+        try {
+          if (!existsSync(item.path)) {
+            removed = true
+            return
+          }
+          const stat = lstatSync(item.path)
+          // Skip a workspace that changed after the scan.
+          if (!stat.isDirectory() || stat.mtimeMs !== item.savedAt) return
+          rmSync(item.path, { recursive: true, force: true })
+          removed = true
+        } catch {}
+      })
+      if (removed) {
+        count -= 1
+        totalBytes -= item.bytes
+      }
     }
   } catch {}
 }

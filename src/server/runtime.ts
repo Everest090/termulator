@@ -1,5 +1,11 @@
+import type { ZipResult } from './archive'
 import { E2BSandboxRuntime } from './e2b-runtime'
 import { LocalContainerRuntime } from './local-runtime'
+import type { SandboxLimitKind } from './sandbox-limits'
+import type { UploadResult } from './upload'
+import type { WorkspaceUsage } from './workspace'
+
+export type { SandboxLimitKind }
 
 export type ContainerStartOptions = {
   sessionId: string
@@ -7,16 +13,24 @@ export type ContainerStartOptions = {
   cols: number
   rows: number
   /** Sandbox lifetime in milliseconds, when the backend supports a limit. */
-  timeoutMs?: number
+  timeoutMs: number
   /** Called for each chunk of terminal output. */
   onData: (data: Uint8Array) => void
   /** Called once when the sandbox stops. */
   onExit: (code: number) => void
+  /** Called when a per-sandbox resource limit stops the sandbox. */
+  onLimit?: (kind: SandboxLimitKind) => void
 }
 
 export type ContainerStopResult =
   | { ok: true }
   | { ok: false; message: string }
+
+export type ContainerWorkspace = {
+  upload(req: Request): Promise<UploadResult>
+  zip(): Promise<ZipResult>
+  usage(): Promise<WorkspaceUsage | null>
+}
 
 export type ContainerSession = {
   /**
@@ -24,6 +38,8 @@ export type ContainerSession = {
    * does not use a local path.
    */
   readonly homeDir: string | null
+  /** File operations for a live sandbox that has no local home path. */
+  readonly workspace?: ContainerWorkspace
   write(data: string): void
   resize(cols: number, rows: number): void
   /**
@@ -37,16 +53,13 @@ export type ContainerSession = {
 export interface ContainerRuntime {
   readonly name: string
   readonly notReadyMessage: string
-  /**
-   * True when stop() saves workspace files. False for backends that have no
-   * workspace storage yet. Defaults to true when omitted.
-   */
-  readonly savesWorkspace?: boolean
+  /** True when stop() saves workspace files in the workspace store. */
+  readonly savesWorkspace: boolean
   /** True when the runtime can start a sandbox now. */
   ready(): boolean
   /** Starts a sandbox with its input, output and resize handlers attached. */
   start(options: ContainerStartOptions): Promise<ContainerSession>
-  /** Saves and removes sandboxes left by an earlier server run. */
+  /** Cleans up sandboxes left by an earlier server run. */
   reset(): Promise<void>
   /** Home folder for a saved workspace download, or null when unavailable. */
   savedHomeDir(workspaceId: string): string | null

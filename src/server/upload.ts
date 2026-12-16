@@ -1,22 +1,14 @@
+import { closeSync } from 'node:fs'
+import { PinnedDir, writeAllFd } from './pinned-dir'
 import {
-  closeSync,
-  constants,
-  lstatSync,
-  openSync,
-  renameSync,
-  rmSync,
-  writeSync,
-} from 'node:fs'
-import { resolve, sep } from 'node:path'
-import {
-  measureHome,
+  measurePinnedHome,
   WORKSPACE_FILE_MAX_BYTES,
   WORKSPACE_MAX_BYTES,
   WORKSPACE_MAX_ENTRIES,
   type LimitReason,
 } from './workspace'
 
-export const MAX_UPLOAD_FILES = 20
+const MAX_UPLOAD_FILES = 20
 // The workspace data limit plus room for multipart headers and boundaries.
 export const MAX_UPLOAD_BODY_BYTES = WORKSPACE_MAX_BYTES + 1024 * 1024
 const MAX_NAME_BYTES = 255
@@ -28,7 +20,24 @@ export type UploadResult =
   | { ok: true; files: string[]; bytes: number }
   | { ok: false; status: number; error: string }
 
-function fail(status: number, error: string): UploadResult {
+export type UploadEntry = { kind: 'file' | 'dir' | 'symlink' | 'other'; size: number }
+
+export type UploadMeasureResult =
+  | { ok: true; bytes: number; entries: number }
+  | { ok: false; reason: LimitReason | 'error' }
+
+export type UploadTarget = {
+  /** Opens the home folder; false means /root is missing or unsafe. */
+  open(): Promise<boolean>
+  close(): Promise<void> | void
+  measure(): Promise<UploadMeasureResult>
+  lstat(name: string): Promise<UploadEntry | null>
+  writeTemp(name: string, data: Uint8Array): Promise<void>
+  renameTemp(temp: string, dest: string): Promise<void>
+  removeTemp(temp: string): Promise<void>
+}
+
+function fail(status: number, error: string): { ok: false; status: number; error: string } {
   return { ok: false, status, error }
 }
 
@@ -54,7 +63,7 @@ function nameError(name: string): string | null {
   return null
 }
 
-async function readBodyLimited(
+export async function readBodyLimited(
   req: Request,
   limit: number,
 ): Promise<Uint8Array<ArrayBuffer> | null> {
@@ -90,23 +99,14 @@ async function readBodyLimited(
   return body
 }
 
-function removeTemp(paths: string[]): void {
-  for (const path of paths) {
-    try {
-      rmSync(path, { force: true })
-    } catch {}
-  }
-}
+type ParsedUpload =
+  | { ok: true; files: File[] }
+  | { ok: false; status: number; error: string }
 
-/**
- * Reads uploaded files from a multipart request and writes them into the live
- * container's /root folder. All names, sizes and limits are checked before
- * any file is written, and files are staged under fresh names so an existing
- * symlink or folder is never followed or replaced.
- */
-export async function saveUploads(req: Request, homeDir: string): Promise<UploadResult> {
+async function parseUpload(req: Request): Promise<ParsedUpload> {
   const contentType = req.headers.get('content-type') ?? ''
-  if (!contentType.toLowerCase().startsWith('multipart/form-data')) {
+  const mediaType = contentType.split(';', 1)[0].trim().toLowerCase()
+  if (mediaType !== 'multipart/form-data') {
     return fail(415, 'Send files as a multipart form.')
   }
   const body = await readBodyLimited(req, MAX_UPLOAD_BODY_BYTES)
@@ -137,14 +137,7 @@ export async function saveUploads(req: Request, homeDir: string): Promise<Upload
   const files: File[] = []
   const seen = new Set<string>()
   for (const value of values) {
-    if (
-      typeof value === 'string' ||
-      typeof value.name !== 'string' ||
-      typeof value.size !== 'number' ||
-      typeof value.arrayBuffer !== 'function'
-    ) {
-      return fail(400, 'The upload form is not valid.')
-    }
+    if (typeof value === 'string') return fail(400, 'The upload form is not valid.')
     const badName = nameError(value.name)
     if (badName) return fail(400, badName)
     if (seen.has(value.name)) {
@@ -159,100 +152,140 @@ export async function saveUploads(req: Request, homeDir: string): Promise<Upload
     }
     files.push(value)
   }
+  return { ok: true, files }
+}
 
-  // lstat rejects /root if it was replaced by a symlink inside the container.
-  const home = resolve(homeDir)
-  let homeStat
-  try {
-    homeStat = lstatSync(home)
-  } catch {
-    homeStat = null
+async function removeStaged(target: UploadTarget, staged: { temp: string }[]): Promise<void> {
+  for (const item of staged) {
+    try {
+      await target.removeTemp(item.temp)
+    } catch {}
   }
-  if (!homeStat || !homeStat.isDirectory()) {
+}
+
+/**
+ * Shared upload path for local folders and the managed sandbox. All names,
+ * sizes and limits are checked before any file is written, and files are
+ * staged under fresh names so an existing symlink or folder is never followed
+ * or replaced.
+ */
+export async function saveUploadsToTarget(
+  req: Request,
+  target: UploadTarget,
+): Promise<UploadResult> {
+  const parsed = await parseUpload(req)
+  if (!parsed.ok) return parsed
+  const files = parsed.files
+
+  if (!(await target.open())) {
     return fail(409, 'The /root folder is not available. Start a new session or check /root.')
   }
-
-  const usage = measureHome(home)
-  if (!usage.ok) {
-    if (usage.reason === 'error') {
-      return fail(500, 'Could not check the files in /root. Please try again.')
-    }
-    return fail(413, limitText(usage.reason))
-  }
-
-  let nextBytes = usage.bytes
-  let nextEntries = usage.entries
-  const targets: { file: File; dest: string }[] = []
-  for (const file of files) {
-    const dest = resolve(home, file.name)
-    if (!dest.startsWith(home + sep)) return fail(400, 'Invalid file name.')
-    let existing
-    try {
-      existing = lstatSync(dest)
-    } catch {
-      existing = null
-    }
-    if (existing) {
-      if (existing.isDirectory()) {
-        return fail(409, `A folder named "${file.name}" already exists in /root.`)
-      }
-      if (existing.isSymbolicLink()) {
-        return fail(409, `A link named "${file.name}" already exists in /root. Use another name.`)
-      }
-      if (!existing.isFile()) {
-        return fail(409, `"${file.name}" already exists in /root and is not a regular file.`)
-      }
-      nextBytes -= existing.size
-    } else {
-      nextEntries += 1
-    }
-    nextBytes += file.size
-    if (nextBytes > WORKSPACE_MAX_BYTES) return fail(413, limitText('size'))
-    if (nextEntries > WORKSPACE_MAX_ENTRIES) return fail(413, limitText('entries'))
-    targets.push({ file, dest })
-  }
-
-  const staged: { temp: string; dest: string }[] = []
-  let uploadedBytes = 0
   try {
-    for (const target of targets) {
-      const buffer = new Uint8Array(await target.file.arrayBuffer())
-      if (buffer.byteLength !== target.file.size) {
-        removeTemp(staged.map((item) => item.temp))
-        return fail(400, `The upload for "${target.file.name}" was incomplete.`)
+    const usage = await target.measure()
+    if (!usage.ok) {
+      if (usage.reason === 'error') {
+        return fail(500, 'Could not check the files in /root. Please try again.')
       }
-      if (buffer.byteLength > WORKSPACE_FILE_MAX_BYTES) {
-        removeTemp(staged.map((item) => item.temp))
-        return fail(
-          413,
-          `The file "${target.file.name}" is larger than the ${WORKSPACE_FILE_MAX_BYTES / MB} MB file limit.`,
-        )
-      }
-      const temp = resolve(home, `.upload-${crypto.randomUUID()}.tmp`)
-      if (!temp.startsWith(home + sep)) throw new Error('Invalid temporary path')
-      const fd = openSync(
-        temp,
-        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-        0o644,
-      )
-      staged.push({ temp, dest: target.dest })
-      try {
-        let written = 0
-        while (written < buffer.byteLength) {
-          const count = writeSync(fd, buffer, written, buffer.byteLength - written)
-          if (count <= 0) throw new Error('Short write')
-          written += count
+      return fail(413, limitText(usage.reason))
+    }
+
+    let nextBytes = usage.bytes
+    let nextEntries = usage.entries
+    for (const file of files) {
+      const existing = await target.lstat(file.name)
+      if (existing) {
+        if (existing.kind === 'dir') {
+          return fail(409, `A folder named "${file.name}" already exists in /root.`)
         }
+        if (existing.kind === 'symlink') {
+          return fail(409, `A link named "${file.name}" already exists in /root. Use another name.`)
+        }
+        if (existing.kind !== 'file') {
+          return fail(409, `"${file.name}" already exists in /root and is not a regular file.`)
+        }
+        nextBytes -= existing.size
+      } else {
+        nextEntries += 1
+      }
+      nextBytes += file.size
+      if (nextBytes > WORKSPACE_MAX_BYTES) return fail(413, limitText('size'))
+      if (nextEntries > WORKSPACE_MAX_ENTRIES) return fail(413, limitText('entries'))
+    }
+
+    const staged: { temp: string; dest: string }[] = []
+    let uploadedBytes = 0
+    try {
+      for (const file of files) {
+        const buffer = new Uint8Array(await file.arrayBuffer())
+        if (buffer.byteLength !== file.size) {
+          await removeStaged(target, staged)
+          return fail(400, `The upload for "${file.name}" was incomplete.`)
+        }
+        const temp = `.upload-${crypto.randomUUID()}.tmp`
+        staged.push({ temp, dest: file.name })
+        await target.writeTemp(temp, buffer)
+        uploadedBytes += buffer.byteLength
+      }
+      for (const item of staged) await target.renameTemp(item.temp, item.dest)
+    } catch {
+      await removeStaged(target, staged)
+      return fail(500, 'Could not store the uploaded files. Please try again.')
+    }
+
+    return { ok: true, files: files.map((file) => file.name), bytes: uploadedBytes }
+  } finally {
+    await target.close()
+  }
+}
+
+/** Writes uploads into a live local container's /root folder. */
+export async function saveUploads(req: Request, homeDir: string): Promise<UploadResult> {
+  let root: PinnedDir | null = null
+  return saveUploadsToTarget(req, {
+    async open() {
+      // Pin /root with O_DIRECTORY | O_NOFOLLOW so a symlink swap cannot
+      // redirect the measurement or writes below.
+      root = PinnedDir.open(homeDir)
+      return root !== null
+    },
+    close() {
+      root?.close()
+      root = null
+    },
+    async measure() {
+      if (!root) return { ok: false, reason: 'error' }
+      return measurePinnedHome(root)
+    },
+    async lstat(name) {
+      if (!root) throw new Error('Root folder is closed')
+      let existing
+      try {
+        existing = root.lstat(name)
+      } catch {
+        return null
+      }
+      if (existing.isDirectory()) return { kind: 'dir', size: existing.size }
+      if (existing.isSymbolicLink()) return { kind: 'symlink', size: existing.size }
+      if (existing.isFile()) return { kind: 'file', size: existing.size }
+      return { kind: 'other', size: existing.size }
+    },
+    async writeTemp(temp, data) {
+      if (!root) throw new Error('Root folder is closed')
+      const fd = root.createFile(temp, 0o644)
+      try {
+        writeAllFd(fd, data)
       } finally {
         closeSync(fd)
       }
-      uploadedBytes += buffer.byteLength
-    }
-    for (const item of staged) renameSync(item.temp, item.dest)
-  } catch {
-    removeTemp(staged.map((item) => item.temp))
-    return fail(500, 'Could not store the uploaded files. Please try again.')
-  }
-
-  return { ok: true, files: targets.map((item) => item.file.name), bytes: uploadedBytes }
+    },
+    async renameTemp(temp, dest) {
+      if (!root) throw new Error('Root folder is closed')
+      root.renameChild(temp, dest)
+    },
+    async removeTemp(temp) {
+      try {
+        root?.unlinkChild(temp)
+      } catch {}
+    },
+  })
 }

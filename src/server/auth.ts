@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypt
 
 export const AUTH_COOKIE = 'ct_user'
 export const AUTH_COOKIE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
+export const LOCAL_DEV_EMAIL = 'local@dev.local'
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const MAX_EMAIL_LENGTH = 254
@@ -56,14 +57,14 @@ export type SignInResult =
   | { ok: false; error: string }
 
 const WRONG_CREDENTIALS = 'Email or sign-in code is not correct.'
-const NOT_CONFIGURED = 'Sign-in is not set up on this server.'
+export const SIGN_IN_NOT_CONFIGURED = 'Sign-in is not set up on this server.'
 
 /**
  * Simple allowlist sign-in. An allowed email and the shared sign-in code
  * create a signed, HttpOnly cookie. No external auth service is needed.
  */
 export class AllowlistAuth {
-  readonly allowedEmails: Set<string>
+  private readonly allowedEmails: Set<string>
   private readonly signInCode: string
   private readonly sessionSecret: string
 
@@ -89,7 +90,7 @@ export class AllowlistAuth {
   }
 
   signIn(emailInput: unknown, codeInput: unknown): SignInResult {
-    if (!this.configured()) return { ok: false, error: NOT_CONFIGURED }
+    if (!this.configured()) return { ok: false, error: SIGN_IN_NOT_CONFIGURED }
     const email = normalizeEmail(emailInput)
     const code = typeof codeInput === 'string' ? codeInput.trim() : ''
     const codeMatches = safeEqual(code, this.signInCode)
@@ -137,9 +138,5 @@ export class AllowlistAuth {
       return null
     }
     return normalized
-  }
-
-  workspaceId(email: string): string {
-    return workspaceIdForEmail(email)
   }
 }

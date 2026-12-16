@@ -1,20 +1,69 @@
+import {
+  createManagedWorkspace,
+  restoreSandboxWorkspace,
+  saveSandboxWorkspace,
+} from './managed-workspace'
 import type {
   ContainerRuntime,
   ContainerSession,
   ContainerStartOptions,
   ContainerStopResult,
 } from './runtime'
+import { pruneWorkspaces, savedWorkspaceRoot } from './workspace'
+import { withWorkspaceLock } from './workspace-lock'
 
-const DEFAULT_TIMEOUT_MS = 15 * 60 * 1000
-const encoder = new TextEncoder()
+const STOP_FAILED =
+  'The managed sandbox could not be stopped cleanly. It will end at its time limit.'
 
 export type ManagedSandboxPtyHandle = {
   readonly pid: number
   wait(): Promise<{ exitCode?: number }>
 }
 
+export type ManagedSandboxInputHandle = {
+  send(data: string | Uint8Array): Promise<void>
+  close(): Promise<void>
+}
+
+export type ManagedSandboxEntry = {
+  name: string
+  type?: string
+  size?: number
+  mode?: number
+  path?: string
+  symlinkTarget?: string
+}
+
+export type ManagedSandboxFiles = {
+  list(path: string, opts?: { user?: string }): Promise<ManagedSandboxEntry[]>
+  read(
+    path: string,
+    opts?: { format?: 'bytes'; user?: string },
+  ): Promise<Uint8Array | ArrayBuffer | string>
+  write(
+    path: string,
+    data: Uint8Array | string,
+    opts?: { user?: string },
+  ): Promise<unknown>
+  makeDir(path: string, opts?: { user?: string }): Promise<unknown>
+  rename(oldPath: string, newPath: string, opts?: { user?: string }): Promise<unknown>
+  remove(path: string, opts?: { user?: string }): Promise<unknown>
+  getInfo?(path: string, opts?: { user?: string }): Promise<ManagedSandboxEntry>
+}
+
+export type ManagedSandboxCommands = {
+  run(
+    cmd: string,
+    opts?: {
+      user?: string
+      cwd?: string
+      shell?: readonly string[]
+      timeoutMs?: number
+    },
+  ): Promise<{ exitCode?: number; stdout?: string }>
+}
+
 export type ManagedSandbox = {
-  readonly sandboxId: string
   readonly pty: {
     create(options: {
       cols: number
@@ -24,10 +73,12 @@ export type ManagedSandbox = {
       cwd?: string
       user?: string
     }): Promise<ManagedSandboxPtyHandle>
-    sendInput(pid: number, data: Uint8Array): Promise<void>
+    streamInput(pid: number): ManagedSandboxInputHandle
     resize(pid: number, size: { cols: number; rows: number }): Promise<void>
     kill(pid: number): Promise<boolean>
   }
+  readonly files?: ManagedSandboxFiles
+  readonly commands?: ManagedSandboxCommands
   kill(): Promise<boolean>
 }
 
@@ -48,15 +99,9 @@ async function createE2BSandbox(
   options: ManagedSandboxCreateOptions,
 ): Promise<ManagedSandbox> {
   const { Sandbox } = await import('e2b')
-  const createOptions = {
-    apiKey: options.apiKey,
-    timeoutMs: options.timeoutMs,
-    allowInternetAccess: false as const,
-    network: { allowPublicTraffic: false as const },
-    metadata: options.metadata,
-  }
-  const sandbox = options.template
-    ? await Sandbox.create(options.template, createOptions)
+  const { template, ...createOptions } = options
+  const sandbox = template
+    ? await Sandbox.create(template, createOptions)
     : await Sandbox.create(createOptions)
   return sandbox as unknown as ManagedSandbox
 }
@@ -73,23 +118,26 @@ export type E2BSandboxRuntimeOptions = {
   apiKey?: string
   template?: string
   createSandbox?: ManagedSandboxFactory
+  workspacesDir?: string
 }
 
 /**
  * Hosted runtime backed by the E2B managed sandbox API. It needs an E2B
  * account sign-in key in E2B_API_KEY. Every sandbox starts with no internet
  * access and no public traffic, and runs an interactive PTY as root in /root.
- * Saved workspaces and file transfers are not connected to this backend yet.
+ * Live files are transferred with the sandbox files API, and /root snapshots
+ * are kept in the server workspace store between sessions.
  */
 export class E2BSandboxRuntime implements ContainerRuntime {
   readonly name = 'managed'
-  readonly savesWorkspace = false
+  readonly savesWorkspace = true
   readonly notReadyMessage =
     'Managed sandboxes need sign-in. Set E2B_API_KEY on the server, then reload.'
 
   private readonly apiKey: string
   private readonly template: string | undefined
   private readonly createSandbox: ManagedSandboxFactory
+  private readonly workspacesDir: string | undefined
 
   constructor(options: E2BSandboxRuntimeOptions = {}) {
     const apiKey = options.apiKey ?? process.env.E2B_API_KEY ?? ''
@@ -97,6 +145,7 @@ export class E2BSandboxRuntime implements ContainerRuntime {
     const template = options.template ?? process.env.E2B_TEMPLATE ?? ''
     this.template = template.trim() || undefined
     this.createSandbox = options.createSandbox ?? createE2BSandbox
+    this.workspacesDir = options.workspacesDir
   }
 
   ready(): boolean {
@@ -104,22 +153,22 @@ export class E2BSandboxRuntime implements ContainerRuntime {
   }
 
   async reset(): Promise<void> {
-    // Managed sandboxes end at their time limit. The server keeps no local
-    // files for them, so there is nothing to clean up on startup.
+    // Managed sandboxes end at their time limit. Saved snapshots stay in the
+    // local workspace store and are pruned by the server cleanup job.
   }
 
-  savedHomeDir(_workspaceId: string): string | null {
-    return null
+  savedHomeDir(workspaceId: string): string | null {
+    return savedWorkspaceRoot(workspaceId, this.workspacesDir)
   }
 
   async start(options: ContainerStartOptions): Promise<ContainerSession> {
     if (!this.ready()) throw new Error('E2B_API_KEY is not set')
 
-    const { sessionId, workspaceId, cols, rows, onData, onExit } = options
+    const { sessionId, workspaceId, cols, rows, timeoutMs, onData, onExit } = options
     const sandbox = await this.createSandbox({
       apiKey: this.apiKey,
       template: this.template,
-      timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      timeoutMs,
       allowInternetAccess: false,
       network: { allowPublicTraffic: false },
       metadata: {
@@ -129,19 +178,33 @@ export class E2BSandboxRuntime implements ContainerRuntime {
       },
     })
 
+    try {
+      await withWorkspaceLock(workspaceId, async () => {
+        if (!savedWorkspaceRoot(workspaceId, this.workspacesDir)) return
+        if (!sandbox.files) throw new Error('Managed sandbox file access is not available')
+        await restoreSandboxWorkspace(sandbox, workspaceId, this.workspacesDir)
+      })
+    } catch (error) {
+      await sandbox.kill().catch(() => {})
+      throw error
+    }
+
     let stopping = false
     let handle: ManagedSandboxPtyHandle
+    let input: ManagedSandboxInputHandle
     try {
       handle = await sandbox.pty.create({
         cols,
         rows,
         cwd: '/root',
         user: 'root',
+        // 0 disables the PTY timeout; the sandbox lifetime limits the session.
         timeoutMs: 0,
         onData: (data) => {
           if (!stopping) onData(data)
         },
       })
+      input = sandbox.pty.streamInput(handle.pid)
     } catch (error) {
       await sandbox.kill().catch(() => {})
       throw error
@@ -159,18 +222,17 @@ export class E2BSandboxRuntime implements ContainerRuntime {
       (error) => reportExit(exitCodeFromError(error)),
     )
 
-    // Send input one chunk at a time so keystrokes arrive in order.
-    let inputQueue: Promise<void> = Promise.resolve()
     let stopPromise: Promise<ContainerStopResult> | null = null
+    const workspace = sandbox.files
+      ? createManagedWorkspace(sandbox, workspaceId)
+      : undefined
 
-    return {
+    const session: ContainerSession = {
       homeDir: null,
+      ...(workspace ? { workspace } : {}),
       write(data: string) {
         if (stopping || data.length === 0) return
-        const bytes = encoder.encode(data)
-        inputQueue = inputQueue
-          .then(() => sandbox.pty.sendInput(handle.pid, bytes))
-          .catch(() => {})
+        void input.send(data).catch(() => {})
       },
       resize(nextCols: number, nextRows: number) {
         if (stopping) return
@@ -180,24 +242,36 @@ export class E2BSandboxRuntime implements ContainerRuntime {
       },
       stop: () => {
         if (stopPromise) return stopPromise
-        stopPromise = (async () => {
+        stopPromise = withWorkspaceLock<ContainerStopResult>(workspaceId, async () => {
           stopping = true
+          void input.close().catch(() => {})
           try {
             await sandbox.pty.kill(handle.pid)
           } catch {}
-          try {
-            await sandbox.kill()
-          } catch {
-            return {
-              ok: false,
-              message:
-                'The managed sandbox could not be stopped cleanly. It will end at its time limit.',
-            }
+          let saved: { ok: true } | { ok: false; message: string } | null = null
+          if (sandbox.files) {
+            saved = await saveSandboxWorkspace(
+              sandbox,
+              workspaceId,
+              this.workspacesDir,
+            )
           }
+          try {
+            if (!(await sandbox.kill())) return { ok: false, message: STOP_FAILED }
+          } catch {
+            return { ok: false, message: STOP_FAILED }
+          }
+          if (saved && !saved.ok) return { ok: false, message: saved.message }
           return { ok: true }
-        })()
+        }).then(async (result) => {
+          // Prune after the workspace lock is free so pruning cannot wait on a
+          // lock that this stop holds.
+          await pruneWorkspaces(this.workspacesDir)
+          return result
+        })
         return stopPromise
       },
     }
+    return session
   }
 }

@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+} from 'react'
 import { createRoot } from 'react-dom/client'
 import { Terminal as XTerm } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
@@ -11,7 +18,72 @@ type Status = 'connecting' | 'ready' | 'ended' | 'error'
 type AuthState =
   | { status: 'checking' }
   | { status: 'signed-out'; configured: boolean }
-  | { status: 'signed-in'; email: string }
+  | { status: 'signed-in'; email: string; local?: boolean }
+
+type WorkspaceUsage = {
+  bytes: number
+  entries: number
+  largestFileBytes: number
+  overBytes: boolean
+  overEntries: boolean
+  overFileSize: boolean
+  maxBytes: number
+  maxEntries: number
+  maxFileBytes: number
+}
+
+type WorkspaceLevel = 'ok' | 'near' | 'over'
+
+const WORKSPACE_WARN_RATIO = 0.8
+const USAGE_POLL_MS = 5_000
+
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  const value = (unit: number) => (bytes / unit).toFixed(1).replace(/\.0$/, '')
+  if (bytes < 1024 * 1024) return `${value(1024)} KB`
+  return `${value(1024 * 1024)} MB`
+}
+
+function formatCount(value: number): string {
+  return value.toLocaleString('en-US')
+}
+
+function workspaceDisplay(usage: WorkspaceUsage): {
+  level: WorkspaceLevel
+  warning: string
+  percent: number
+  overBytes: boolean
+} {
+  const overBytes = usage.overBytes || usage.bytes > usage.maxBytes
+  const overEntries = usage.overEntries || usage.entries > usage.maxEntries
+  const overFileSize = usage.overFileSize || usage.largestFileBytes > usage.maxFileBytes
+  const over = overBytes || overEntries || overFileSize
+  const nearBytes = usage.bytes >= usage.maxBytes * WORKSPACE_WARN_RATIO
+  const nearEntries = usage.entries >= usage.maxEntries * WORKSPACE_WARN_RATIO
+  const nearFileSize = usage.largestFileBytes >= usage.maxFileBytes * WORKSPACE_WARN_RATIO
+  const near = !over && (nearBytes || nearEntries || nearFileSize)
+  const percent =
+    usage.maxBytes > 0
+      ? Math.min(100, Math.round((usage.bytes / usage.maxBytes) * 100))
+      : 0
+
+  let warning = ''
+  if (overBytes) {
+    warning = `Workspace is over ${formatSize(usage.maxBytes)}. This session will not be saved. Delete files in /root.`
+  } else if (overEntries) {
+    warning = `Workspace has more than ${formatCount(usage.maxEntries)} files or folders. This session will not be saved. Delete some in /root.`
+  } else if (overFileSize) {
+    warning = `A file in /root is over ${formatSize(usage.maxFileBytes)}. This session will not be saved. Shrink or delete it.`
+  } else if (nearBytes) {
+    warning = `Workspace is almost full: ${formatSize(usage.bytes)} of ${formatSize(usage.maxBytes)} used. Delete files in /root before the session ends.`
+  } else if (nearEntries) {
+    warning = `Workspace is close to the file limit: ${formatCount(usage.entries)} of ${formatCount(usage.maxEntries)} files or folders. Delete some in /root before the session ends.`
+  } else if (nearFileSize) {
+    warning = `A file in /root is close to the ${formatSize(usage.maxFileBytes)} limit. Shrink or delete it before the session ends.`
+  }
+
+  return { level: over ? 'over' : near ? 'near' : 'ok', warning, percent, overBytes }
+}
 
 const STATUS_LABEL: Record<Status, string> = {
   connecting: 'Starting container',
@@ -149,6 +221,21 @@ function App() {
   const [restarting, setRestarting] = useState(false)
   const [uploading, setUploading] = useState(false)
   const [downloading, setDownloading] = useState(false)
+  const [usage, setUsage] = useState<WorkspaceUsage | null>(null)
+
+  const refreshUsage = useCallback(async () => {
+    const token = tokenRef.current
+    if (!token) return
+    try {
+      const response = await fetch('/api/workspace/usage', {
+        headers: { 'X-Terminal-Token': token },
+        cache: 'no-store',
+      })
+      if (!response.ok) return
+      const body = (await response.json().catch(() => null)) as WorkspaceUsage | null
+      if (body && typeof body.bytes === 'number') setUsage(body)
+    } catch {}
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -159,10 +246,11 @@ function App() {
           configured?: boolean
           signedIn?: boolean
           email?: string
+          local?: boolean
         } | null
         if (cancelled) return
         if (body?.signedIn && body.email) {
-          setAuth({ status: 'signed-in', email: body.email })
+          setAuth({ status: 'signed-in', email: body.email, local: Boolean(body.local) })
         } else {
           setAuth({ status: 'signed-out', configured: body?.configured !== false })
         }
@@ -175,6 +263,25 @@ function App() {
       cancelled = true
     }
   }, [])
+
+  useEffect(() => {
+    if (auth.status !== 'signed-in') {
+      setUsage(null)
+      return
+    }
+    if (status !== 'ready' && status !== 'ended') return
+    void refreshUsage()
+    if (status !== 'ready') return
+    const refreshIfVisible = () => {
+      if (document.visibilityState === 'visible') void refreshUsage()
+    }
+    const timer = window.setInterval(refreshIfVisible, USAGE_POLL_MS)
+    document.addEventListener('visibilitychange', refreshIfVisible)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', refreshIfVisible)
+    }
+  }, [auth.status, status, refreshUsage])
 
   useEffect(() => {
     if (status !== 'ready') return
@@ -402,6 +509,7 @@ function App() {
       const shown = names.slice(0, 3).join(', ')
       const extra = names.length > 3 ? ` and ${names.length - 3} more` : ''
       setNotice(`Uploaded to /root: ${shown}${extra}.`)
+      void refreshUsage()
     } catch {
       setNotice('Could not upload the files. Please try again.')
     } finally {
@@ -471,14 +579,18 @@ function App() {
   }
 
   const remaining = expiresAt !== null ? expiresAt - now : null
+  const workspaceView = usage ? workspaceDisplay(usage) : null
 
   return (
     <main className="app">
       <header className="topbar">
         <Brand />
         <div className="session-info">
-          <span className="account" title="Signed-in account">
-            {auth.email}
+          <span
+            className="account"
+            title={auth.local ? 'Local development account' : 'Signed-in account'}
+          >
+            {auth.local ? 'Local development' : auth.email}
           </span>
           <span className={`status status-${status}`} role="status" aria-live="polite">
             <span className="dot" aria-hidden="true" />
@@ -518,16 +630,66 @@ function App() {
           >
             {restarting ? 'Starting…' : 'New session'}
           </button>
-          <button
-            type="button"
-            className="tool-button"
-            onClick={() => void signOut()}
-            disabled={restarting}
-          >
-            Sign out
-          </button>
+          {!auth.local && (
+            <button
+              type="button"
+              className="tool-button"
+              onClick={() => void signOut()}
+              disabled={restarting}
+            >
+              Sign out
+            </button>
+          )}
         </div>
       </header>
+
+      {usage && workspaceView && (
+        <section
+          className={`workspace-panel workspace-${workspaceView.level}`}
+          aria-label="Workspace size and limits"
+        >
+          <div className="workspace-summary">
+            <span
+              className="workspace-title"
+              title="Files in /root are saved when the session ends."
+            >
+              Workspace
+            </span>
+            <span className="workspace-size">
+              {workspaceView.overBytes
+                ? `Over ${formatSize(usage.maxBytes)}`
+                : `${formatSize(usage.bytes)} / ${formatSize(usage.maxBytes)}`}
+            </span>
+            <span className="workspace-limit">
+              {formatCount(usage.entries)} / {formatCount(usage.maxEntries)} files or folders
+            </span>
+            <span className="workspace-limit">
+              Largest file {formatSize(usage.largestFileBytes)} (limit{' '}
+              {formatSize(usage.maxFileBytes)})
+            </span>
+          </div>
+          <div
+            className="workspace-meter"
+            role="progressbar"
+            aria-label="Workspace storage used"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={workspaceView.percent}
+            aria-valuetext={
+              workspaceView.overBytes
+                ? `Over ${formatSize(usage.maxBytes)} used`
+                : `${formatSize(usage.bytes)} of ${formatSize(usage.maxBytes)} used`
+            }
+          >
+            <span style={{ width: `${workspaceView.percent}%` }} />
+          </div>
+          {workspaceView.warning && (
+            <p className="workspace-warning" role="alert">
+              {workspaceView.warning}
+            </p>
+          )}
+        </section>
+      )}
 
       <section className="terminal-shell" aria-label="Terminal">
         <div className="terminal-titlebar">

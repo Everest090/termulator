@@ -14,10 +14,16 @@ import { MAX_SESSIONS } from './session-config'
 export { DEFAULT_MAX_SESSIONS, MAX_SESSIONS, parseMaxSessions } from './session-config'
 
 export const SESSION_TTL_MS = 15 * 60 * 1000
+export const START_TIMEOUT_MS = 60 * 1000
+export const SHUTDOWN_TIMEOUT_MS = 10 * 1000
 const DISCONNECT_GRACE_MS = 60 * 1000
 const MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 const MAX_INPUT_BYTES = 64 * 1024
 const SWEEP_MS = 5_000
+const OUTPUT_LIMIT_MESSAGE =
+  'This session made too much output and was stopped. Start a new session.'
+const START_TIMEOUT_MESSAGE =
+  'Starting the container took too long and was stopped. Please try again.'
 
 type EndReason = 'expired' | 'stopped' | 'closed' | 'output-limit' | 'limit' | 'shutdown'
 
@@ -49,6 +55,14 @@ type PendingStart = {
   cancelMessage: string | null
   done: Promise<void>
   finish: () => void
+  abort: AbortController
+  timer: ReturnType<typeof setTimeout> | null
+}
+
+export type SessionManagerOptions = {
+  startTimeoutMs?: number
+  shutdownTimeoutMs?: number
+  maxPendingOutputBytes?: number
 }
 
 export class SessionManager {
@@ -57,12 +71,20 @@ export class SessionManager {
   private sweeper: ReturnType<typeof setInterval> | null = null
   private shuttingDown = false
   private shutdownPromise: Promise<void> | null = null
+  private readonly startTimeoutMs: number
+  private readonly shutdownTimeoutMs: number
+  private readonly maxPendingOutputBytes: number
 
   constructor(
     private readonly runtime: ContainerRuntime = createContainerRuntime(),
     private readonly limiter = new SessionLimiter(),
     private readonly maxSessions = MAX_SESSIONS,
-  ) {}
+    options: SessionManagerOptions = {},
+  ) {
+    this.startTimeoutMs = options.startTimeoutMs ?? START_TIMEOUT_MS
+    this.shutdownTimeoutMs = options.shutdownTimeoutMs ?? SHUTDOWN_TIMEOUT_MS
+    this.maxPendingOutputBytes = options.maxPendingOutputBytes ?? MAX_OUTPUT_BYTES
+  }
 
   count(): number {
     return this.sessions.size
@@ -164,9 +186,15 @@ export class SessionManager {
       cancelMessage: null,
       done,
       finish,
+      abort: new AbortController(),
+      timer: null,
     }
     this.starting.set(id, pending)
+    pending.timer = setTimeout(() => {
+      if (!pending.closed) this.cancelPending(pending, START_TIMEOUT_MESSAGE)
+    }, this.startTimeoutMs)
     const pendingOutput: Uint8Array[] = []
+    let pendingOutputBytes = 0
     let session: Session | undefined
     let earlyExit: number | null = null
     let earlyLimit: SandboxLimitKind | null = null
@@ -179,9 +207,19 @@ export class SessionManager {
         cols: 100,
         rows: 30,
         timeoutMs: SESSION_TTL_MS,
+        signal: pending.abort.signal,
         onData: (data) => {
-          if (session) this.onOutput(session, data)
-          else pendingOutput.push(data)
+          if (session) {
+            this.onOutput(session, data)
+          } else if (!pending.closed) {
+            pendingOutputBytes += data.byteLength
+            if (pendingOutputBytes > this.maxPendingOutputBytes) {
+              pendingOutput.length = 0
+              this.cancelPending(pending, OUTPUT_LIMIT_MESSAGE)
+            } else {
+              pendingOutput.push(data)
+            }
+          }
         },
         onExit: (code) => {
           if (session) this.onExit(session, code)
@@ -198,6 +236,13 @@ export class SessionManager {
     } catch {
       this.finishPending(id, pending)
       reservation.release()
+      if (pending.cancelMessage !== null) {
+        this.sendJson(ws, { type: 'ended', message: pending.cancelMessage })
+        try {
+          ws.close(1000, 'stopped')
+        } catch {}
+        return
+      }
       this.sendJson(ws, {
         type: 'error',
         message: 'Could not start a container on the server. Please try again.',
@@ -259,7 +304,7 @@ export class SessionManager {
 
   detach(id: string, ws: ClientSocket): void {
     const pending = this.starting.get(id)
-    if (pending && pending.ws === ws) pending.closed = true
+    if (pending && pending.ws === ws) this.cancelPending(pending, null)
     const session = this.sessions.get(id)
     if (session && session.socket === ws) {
       session.socket = null
@@ -375,22 +420,45 @@ export class SessionManager {
     const pending = [...this.starting.values()].map((start) =>
       this.cancelPending(start, message),
     )
-    this.shutdownPromise = Promise.all([
+    const work = Promise.all([
       ...[...this.sessions.values()].map((session) =>
         this.startEnd(session, 'shutdown', message),
       ),
       ...pending,
-    ]).then(() => undefined)
+    ])
+    this.shutdownPromise = new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, this.shutdownTimeoutMs)
+      void work.then(
+        () => {
+          clearTimeout(timer)
+          resolve()
+        },
+        () => {
+          clearTimeout(timer)
+          resolve()
+        },
+      )
+    })
     return this.shutdownPromise
   }
 
-  private cancelPending(pending: PendingStart, message: string): Promise<void> {
+  private cancelPending(pending: PendingStart, message: string | null): Promise<void> {
+    if (pending.closed) return pending.done
     pending.closed = true
-    pending.cancelMessage = message
+    if (message !== null) pending.cancelMessage = message
+    if (pending.timer !== null) {
+      clearTimeout(pending.timer)
+      pending.timer = null
+    }
+    pending.abort.abort()
     return pending.done
   }
 
   private finishPending(id: string, pending: PendingStart): void {
+    if (pending.timer !== null) {
+      clearTimeout(pending.timer)
+      pending.timer = null
+    }
     if (this.starting.get(id) !== pending) return
     this.starting.delete(id)
     pending.finish()
@@ -400,11 +468,7 @@ export class SessionManager {
     if (session.finished) return
     session.outputBytes += data.byteLength
     if (session.outputBytes > MAX_OUTPUT_BYTES) {
-      void this.startEnd(
-        session,
-        'output-limit',
-        'This session made too much output and was stopped. Start a new session.',
-      )
+      void this.startEnd(session, 'output-limit', OUTPUT_LIMIT_MESSAGE)
       return
     }
     if (session.socket) {

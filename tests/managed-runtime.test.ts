@@ -492,6 +492,30 @@ test('managed runtime requires sign-in and runs a sandbox with no network', asyn
   }
 })
 
+test('managed runtime aborts a pending sandbox create and kills the late sandbox', async () => {
+  const store = tempStore()
+  try {
+    const sandbox = new FakeManagedSandbox()
+    let releaseCreate!: (value: ManagedSandbox) => void
+    const createGate = new Promise<ManagedSandbox>((resolve) => {
+      releaseCreate = resolve
+    })
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      createSandbox: () => createGate,
+    })
+    const controller = new AbortController()
+    const starting = runtime.start(startOptions({ signal: controller.signal }))
+    controller.abort()
+    await expect(starting).rejects.toThrow('aborted')
+    releaseCreate(sandbox)
+    await waitFor('late sandbox cleanup', () => sandbox.sandboxKills === 1)
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
 test('managed runtime kills the sandbox when PTY start fails', async () => {
   const store = tempStore()
   try {

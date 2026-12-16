@@ -22,7 +22,8 @@ bun run test       # end-to-end check of a real terminal session
 
 `bun run test` sets up the image if needed and runs `tests/e2e.test.ts`,
 `tests/workspace.test.ts`, `tests/workspace-store.test.ts`, `tests/files.test.ts`,
-`tests/runtime.test.ts`, `tests/managed-runtime.test.ts` and `tests/auth.test.ts`.
+`tests/runtime.test.ts`, `tests/managed-runtime.test.ts`, `tests/auth.test.ts` and
+`tests/races.test.ts`.
 The tests start their own server on a free port with separate instance and
 workspace folders and their own test allowlist and sign-in code, so they can
 run while the dev server is running. They sign in, start a session, run a
@@ -44,7 +45,9 @@ uploads, zip downloads, usage, saved workspaces and restore without network
 calls.
 The auth test checks the email allowlist, signed cookies, sign-out, sign-in
 failure rate limits, API rate limits, open local development and the closed
-managed runtime.
+managed runtime. The race test checks HTTP pending-start cancellation on
+sign-out, sign-in and session end, plus lock contention for upload, download,
+usage, save, prune and server shutdown.
 
 `bun run dev` runs `scripts/setup-rootfs.sh` first. It downloads a small Alpine
 Linux root filesystem (about 3 MB), installs Python 3, Node.js and npm with
@@ -118,9 +121,13 @@ shared use.
 - `src/server/workspace.ts` — saves and restores the files in `/root` for each
   account workspace, enforces the workspace limits, and deletes old saved
   workspaces.
-- `src/server/workspace-lock.ts` — one lock per workspace ID. Upload, download,
-  usage and stop/save work for the same workspace run one at a time. Work for
-  other workspaces does not wait.
+- `src/server/workspace-lock.ts` — one lock per workspace ID and workspace
+  store folder. It uses an in-process queue plus a lock file inside the store.
+  Upload, download, usage, stop/save, cleanup and prune work for the same
+  workspace run one at a time, across server processes too. Work for other
+  workspaces does not wait.
+- `src/server/workspace-store.ts` — picks the saved workspace folder, shared by
+  server processes that set the same `TERMINAL_WORKSPACES_DIR`.
 - `src/server/container.ts` — low-level local helpers: builds the `unshare`
   command, copies the base image, tracks instance files and stops stale
   launchers.
@@ -157,7 +164,9 @@ The server enforces these limits:
 
 - A session stops 15 minutes after it starts.
 - A session stops 60 seconds after the browser disconnects.
-- A session stops when its total output passes 64 MB.
+- A pending sandbox start stops after 60 seconds if it is not ready.
+- A session stops when its total output passes 64 MB. Output sent before the session is ready counts toward this limit.
+- On server shutdown, the server rejects new terminal connections and waits up to 10 seconds for active and starting sessions to stop.
 - The server allows 10 live sessions at once by default. Set
   `TERMINAL_MAX_SESSIONS` to a positive whole number to change this.
 - One signed-in email can have 1 live session, and one IP address can have 2
@@ -253,13 +262,13 @@ path. Unknown values fail at startup. The local path needs no E2B account.
 The managed path uses the same session manager, limits, cookie handling,
 WebSocket protocol, upload checks, zip checks and workspace limits as the local
 path. Live file upload, zip download and usage use the sandbox files API.
-When a managed session stops, the server copies `/root` into the local
-workspace store with the same snapshot and limit checks as the local path.
+When a managed session stops, the server copies `/root` into the workspace
+store with the same snapshot and limit checks as the local path.
 The next session for that account restores the saved files into the new
 sandbox. A managed workspace with no live session and no saved copy returns a
-message to start a session first. Saved files stay on the server that saved
-them, so multiple servers need shared storage later. Sign-in and limits apply
-to both runtime paths.
+message to start a session first. Set the same `TERMINAL_WORKSPACES_DIR` on
+servers that share a workspace folder. Sign-in and limits apply to both
+runtime paths.
 
 ### Sign-in allowlist
 
@@ -284,6 +293,9 @@ the server environment):
   on the managed runtime.
 - `TERMINAL_MAX_SESSIONS` — maximum live sessions on the whole server. The
   default is `10`. Must be a positive whole number.
+- `TERMINAL_WORKSPACES_DIR` — folder for the shared workspace store. Set the
+  same path on server processes that share saved files. The default is
+  `.runtime/workspaces` under the project.
 
 See `.env.example` for the template. The local workspace `.env` sets
 `dev@local.test` with code `local-preview-code`, `TERMINAL_LOCAL_OPEN=1` and
@@ -414,6 +426,15 @@ that have not been saved for 30 days and leftover temporary save folders.
 Cleanup runs at startup, after each save, and once an hour. To change these
 limits, edit the constants in `src/server/workspace.ts` and the welcome text
 in `scripts/setup-rootfs.sh`.
+
+Set `TERMINAL_WORKSPACES_DIR` to use one workspace store from more than one
+server process. All processes must use the same folder. The lock files live in
+a `.locks` folder inside the store. A process waits for another process that
+holds the same workspace lock. A stale lock from a dead process on the same
+host is removed. A lock on another host expires after 15 minutes without a
+change. Overlapping server processes also keep leftover instance folders that
+belong to another live server process, so a restart does not remove a running
+session or race its saved files.
 
 ## Upload and download files
 

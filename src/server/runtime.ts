@@ -20,6 +20,42 @@ export type ContainerStartOptions = {
   onExit: (code: number) => void
   /** Called when a per-sandbox resource limit stops the sandbox. */
   onLimit?: (kind: SandboxLimitKind) => void
+  /** Aborts an in-progress start and removes any sandbox it created. */
+  signal?: AbortSignal
+}
+
+export function abortError(): Error {
+  const error = new Error('Sandbox start aborted')
+  error.name = 'AbortError'
+  return error
+}
+
+export function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortError()
+}
+
+/** Waits for a promise, but rejects as soon as the signal aborts. */
+export function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(abortError())
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = () => signal.removeEventListener('abort', onAbort)
+    const onAbort = () => {
+      cleanup()
+      reject(abortError())
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        cleanup()
+        resolve(value)
+      },
+      (error) => {
+        cleanup()
+        reject(error)
+      },
+    )
+  })
 }
 
 export type ContainerStopResult =

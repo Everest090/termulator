@@ -9,11 +9,13 @@ import {
   writeInstancePid,
   writeInstanceWorkspace,
 } from './container'
-import type {
-  ContainerRuntime,
-  ContainerSession,
-  ContainerStartOptions,
-  ContainerStopResult,
+import {
+  abortError,
+  throwIfAborted,
+  type ContainerRuntime,
+  type ContainerSession,
+  type ContainerStartOptions,
+  type ContainerStopResult,
 } from './runtime'
 import type { SandboxLimitKind } from './sandbox-limits'
 import { sandboxLimitMonitor } from './sandbox-monitor'
@@ -60,15 +62,19 @@ export class LocalContainerRuntime implements ContainerRuntime {
   }
 
   async start(options: ContainerStartOptions): Promise<ContainerSession> {
-    const { sessionId, workspaceId, cols, rows, onData, onExit } = options
+    const { sessionId, workspaceId, cols, rows, onData, onExit, signal } = options
+    throwIfAborted(signal)
     const root = createInstance(sessionId)
     try {
       await withWorkspaceLock(workspaceId, () => {
+        throwIfAborted(signal)
         restoreWorkspace(workspaceId, root)
+        throwIfAborted(signal)
         // Write the marker after restore so a crash during restore cannot save a
         // partial copy over the complete saved workspace.
         writeInstanceWorkspace(sessionId, workspaceId)
       })
+      throwIfAborted(signal)
     } catch (error) {
       removeInstance(sessionId)
       throw error
@@ -78,6 +84,7 @@ export class LocalContainerRuntime implements ContainerRuntime {
     const pending: Uint8Array[] = []
     let terminal: Bun.Terminal
     try {
+      throwIfAborted(signal)
       terminal = new Bun.Terminal({
         cols,
         rows,
@@ -93,6 +100,7 @@ export class LocalContainerRuntime implements ContainerRuntime {
 
     let proc: Bun.Subprocess
     try {
+      throwIfAborted(signal)
       proc = Bun.spawn(containerCommand(root), { terminal, env: HOST_ENV })
     } catch (error) {
       try {
@@ -100,6 +108,19 @@ export class LocalContainerRuntime implements ContainerRuntime {
       } catch {}
       removeInstance(sessionId)
       throw error
+    }
+    if (signal?.aborted) {
+      try {
+        proc.kill('SIGKILL')
+      } catch {}
+      try {
+        await proc.exited
+      } catch {}
+      try {
+        terminal.close()
+      } catch {}
+      removeInstance(sessionId)
+      throw abortError()
     }
     writeInstancePid(sessionId, proc.pid)
     let exited = false

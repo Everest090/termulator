@@ -86,6 +86,7 @@ class FakeRuntime implements ContainerRuntime {
   failNextStart = false
   nextStopResult: ContainerStopResult | null = null
   startGate: Promise<void> | null = null
+  lastStartOptions: ContainerStartOptions | null = null
   containers = new Map<string, FakeContainer>()
 
   ready(): boolean {
@@ -102,6 +103,7 @@ class FakeRuntime implements ContainerRuntime {
 
   async start(options: ContainerStartOptions): Promise<ContainerSession> {
     this.startCalls += 1
+    this.lastStartOptions = options
     if (this.failNextStart) {
       this.failNextStart = false
       throw new Error('start failed')
@@ -537,6 +539,93 @@ test('endSession cancels a pending start for its workspace and frees the slot', 
     message: 'You signed out. Your files could not be saved.',
   })
   await manager.shutdown()
+})
+
+test('a pending start times out, aborts and stops its container', async () => {
+  const runtime = new FakeRuntime()
+  let releaseStart!: () => void
+  runtime.startGate = new Promise<void>((resolve) => {
+    releaseStart = resolve
+  })
+  const manager = new SessionManager(runtime, new SessionLimiter(), 10, {
+    startTimeoutMs: 20,
+  })
+  const ws = new FakeSocket()
+  const attaching = manager.attach(sid(1), wid(1), '203.0.113.37', ws, 'alice@example.test')
+
+  await waitFor('start timeout abort', () => runtime.lastStartOptions?.signal?.aborted)
+  releaseStart()
+  await attaching
+
+  expect(runtime.containers.get(sid(1))?.stopped).toBe(true)
+  expect(manager.count()).toBe(0)
+  expect(ws.controls()).toContainEqual({
+    type: 'ended',
+    message: expect.stringContaining('took too long'),
+  })
+  expect(ws.closed).toEqual({ code: 1000, reason: 'stopped' })
+
+  // The timed-out start frees its slot for a new session.
+  runtime.startGate = null
+  const next = new FakeSocket()
+  await manager.attach(sid(2), wid(1), '203.0.113.38', next, 'alice@example.test')
+  expect(next.controls()).toContainEqual(expect.objectContaining({ type: 'ready' }))
+  await manager.shutdown()
+})
+
+test('pending output is capped before the session is ready', async () => {
+  const runtime = new FakeRuntime()
+  let releaseStart!: () => void
+  runtime.startGate = new Promise<void>((resolve) => {
+    releaseStart = resolve
+  })
+  const manager = new SessionManager(runtime, new SessionLimiter(), 10, {
+    maxPendingOutputBytes: 8,
+  })
+  const ws = new FakeSocket()
+  const attaching = manager.attach(sid(1), wid(1), '203.0.113.39', ws, 'alice@example.test')
+
+  const options = runtime.lastStartOptions!
+  options.onData(new Uint8Array(5))
+  options.onData(new Uint8Array(5))
+  expect(options.signal?.aborted).toBe(true)
+  releaseStart()
+  await attaching
+
+  expect(runtime.containers.get(sid(1))?.stopped).toBe(true)
+  expect(ws.output()).toBe('')
+  expect(ws.controls()).toContainEqual({
+    type: 'ended',
+    message: expect.stringContaining('too much output'),
+  })
+  expect(manager.count()).toBe(0)
+  await manager.shutdown()
+})
+
+test('shutdown returns at its deadline when a start is hung', async () => {
+  const runtime = new FakeRuntime()
+  let releaseStart!: () => void
+  runtime.startGate = new Promise<void>((resolve) => {
+    releaseStart = resolve
+  })
+  const manager = new SessionManager(runtime, new SessionLimiter(), 10, {
+    shutdownTimeoutMs: 20,
+  })
+  const ws = new FakeSocket()
+  const attaching = manager.attach(sid(1), wid(1), '203.0.113.40', ws, 'alice@example.test')
+
+  const result = await Promise.race([
+    manager.shutdown().then(() => 'done'),
+    sleep(500).then(() => 'timeout'),
+  ])
+  expect(result).toBe('done')
+  expect(runtime.lastStartOptions?.signal?.aborted).toBe(true)
+
+  // The late start result still stops its container and frees the slot.
+  releaseStart()
+  await attaching
+  expect(runtime.containers.get(sid(1))?.stopped).toBe(true)
+  expect(manager.count()).toBe(0)
 })
 
 test('shutdown cancels pending starts and waits for their containers to stop', async () => {

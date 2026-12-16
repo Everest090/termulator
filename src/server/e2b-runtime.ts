@@ -3,11 +3,13 @@ import {
   restoreSandboxWorkspace,
   saveSandboxWorkspace,
 } from './managed-workspace'
-import type {
-  ContainerRuntime,
-  ContainerSession,
-  ContainerStartOptions,
-  ContainerStopResult,
+import {
+  abortable,
+  throwIfAborted,
+  type ContainerRuntime,
+  type ContainerSession,
+  type ContainerStartOptions,
+  type ContainerStopResult,
 } from './runtime'
 import { pruneWorkspaces, savedWorkspaceRoot } from './workspace'
 import { withWorkspaceLock } from './workspace-lock'
@@ -164,8 +166,9 @@ export class E2BSandboxRuntime implements ContainerRuntime {
   async start(options: ContainerStartOptions): Promise<ContainerSession> {
     if (!this.ready()) throw new Error('E2B_API_KEY is not set')
 
-    const { sessionId, workspaceId, cols, rows, timeoutMs, onData, onExit } = options
-    const sandbox = await this.createSandbox({
+    const { sessionId, workspaceId, cols, rows, timeoutMs, onData, onExit, signal } = options
+    throwIfAborted(signal)
+    const createPromise = this.createSandbox({
       apiKey: this.apiKey,
       template: this.template,
       timeoutMs,
@@ -177,13 +180,31 @@ export class E2BSandboxRuntime implements ContainerRuntime {
         workspaceId,
       },
     })
+    let sandbox: ManagedSandbox
+    try {
+      sandbox = await abortable(createPromise, signal)
+    } catch (error) {
+      if (signal?.aborted) {
+        // Kill a sandbox that finishes creating after the start was cancelled.
+        void createPromise.then((late) => late.kill().catch(() => {})).catch(() => {})
+      }
+      throw error
+    }
 
     try {
-      await withWorkspaceLock(workspaceId, async () => {
-        if (!savedWorkspaceRoot(workspaceId, this.workspacesDir)) return
-        if (!sandbox.files) throw new Error('Managed sandbox file access is not available')
-        await restoreSandboxWorkspace(sandbox, workspaceId, this.workspacesDir)
-      })
+      throwIfAborted(signal)
+      await withWorkspaceLock(
+        workspaceId,
+        async () => {
+          throwIfAborted(signal)
+          if (!savedWorkspaceRoot(workspaceId, this.workspacesDir)) return
+          if (!sandbox.files) throw new Error('Managed sandbox file access is not available')
+          await restoreSandboxWorkspace(sandbox, workspaceId, this.workspacesDir)
+          throwIfAborted(signal)
+        },
+        this.workspacesDir,
+      )
+      throwIfAborted(signal)
     } catch (error) {
       await sandbox.kill().catch(() => {})
       throw error
@@ -193,18 +214,24 @@ export class E2BSandboxRuntime implements ContainerRuntime {
     let handle: ManagedSandboxPtyHandle
     let input: ManagedSandboxInputHandle
     try {
-      handle = await sandbox.pty.create({
-        cols,
-        rows,
-        cwd: '/root',
-        user: 'root',
-        // 0 disables the PTY timeout; the sandbox lifetime limits the session.
-        timeoutMs: 0,
-        onData: (data) => {
-          if (!stopping) onData(data)
-        },
-      })
+      throwIfAborted(signal)
+      handle = await abortable(
+        sandbox.pty.create({
+          cols,
+          rows,
+          cwd: '/root',
+          user: 'root',
+          // 0 disables the PTY timeout; the sandbox lifetime limits the session.
+          timeoutMs: 0,
+          onData: (data) => {
+            if (!stopping) onData(data)
+          },
+        }),
+        signal,
+      )
+      throwIfAborted(signal)
       input = sandbox.pty.streamInput(handle.pid)
+      throwIfAborted(signal)
     } catch (error) {
       await sandbox.kill().catch(() => {})
       throw error
@@ -224,7 +251,7 @@ export class E2BSandboxRuntime implements ContainerRuntime {
 
     let stopPromise: Promise<ContainerStopResult> | null = null
     const workspace = sandbox.files
-      ? createManagedWorkspace(sandbox, workspaceId)
+      ? createManagedWorkspace(sandbox, workspaceId, this.workspacesDir)
       : undefined
 
     const session: ContainerSession = {
@@ -242,28 +269,32 @@ export class E2BSandboxRuntime implements ContainerRuntime {
       },
       stop: () => {
         if (stopPromise) return stopPromise
-        stopPromise = withWorkspaceLock<ContainerStopResult>(workspaceId, async () => {
-          stopping = true
-          void input.close().catch(() => {})
-          try {
-            await sandbox.pty.kill(handle.pid)
-          } catch {}
-          let saved: { ok: true } | { ok: false; message: string } | null = null
-          if (sandbox.files) {
-            saved = await saveSandboxWorkspace(
-              sandbox,
-              workspaceId,
-              this.workspacesDir,
-            )
-          }
-          try {
-            if (!(await sandbox.kill())) return { ok: false, message: STOP_FAILED }
-          } catch {
-            return { ok: false, message: STOP_FAILED }
-          }
-          if (saved && !saved.ok) return { ok: false, message: saved.message }
-          return { ok: true }
-        }).then(async (result) => {
+        stopPromise = withWorkspaceLock<ContainerStopResult>(
+          workspaceId,
+          async () => {
+            stopping = true
+            void input.close().catch(() => {})
+            try {
+              await sandbox.pty.kill(handle.pid)
+            } catch {}
+            let saved: { ok: true } | { ok: false; message: string } | null = null
+            if (sandbox.files) {
+              saved = await saveSandboxWorkspace(
+                sandbox,
+                workspaceId,
+                this.workspacesDir,
+              )
+            }
+            try {
+              if (!(await sandbox.kill())) return { ok: false, message: STOP_FAILED }
+            } catch {
+              return { ok: false, message: STOP_FAILED }
+            }
+            if (saved && !saved.ok) return { ok: false, message: saved.message }
+            return { ok: true }
+          },
+          this.workspacesDir,
+        ).then(async (result) => {
           // Prune after the workspace lock is free so pruning cannot wait on a
           // lock that this stop holds.
           await pruneWorkspaces(this.workspacesDir)

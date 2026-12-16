@@ -16,6 +16,7 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs'
+import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { buildWorkspaceZip } from '../src/server/archive'
 import { projectRoot, resetInstances } from '../src/server/container'
@@ -386,10 +387,14 @@ test('prune waits for a workspace lock before it removes files', async () => {
     const running = new Promise<void>((resolve) => {
       started = resolve
     })
-    const held = withWorkspaceLock(WID, async () => {
-      started()
-      await gate
-    })
+    const held = withWorkspaceLock(
+      WID,
+      async () => {
+        started()
+        await gate
+      },
+      store,
+    )
     await running
     const pruning = pruneWorkspaces(store)
     await Bun.sleep(20)
@@ -444,6 +449,134 @@ test('workspace lock serializes one workspace and keeps other workspaces separat
   ).toBe('nested')
 })
 
+test('workspace locks serialize work across server processes', async () => {
+  const temp = makeTempRoot('ws-cross-')
+  const store = join(temp, 'workspaces')
+  const order = join(temp, 'order.txt')
+  const lockModule = join(projectRoot, 'src/server/workspace-lock.ts')
+  try {
+    mkdirSync(store, { recursive: true })
+    const script = `
+import { appendFileSync } from 'node:fs'
+import { withWorkspaceLock } from ${JSON.stringify(lockModule)}
+await withWorkspaceLock(${JSON.stringify(WID)}, async () => {
+  appendFileSync(${JSON.stringify(order)}, 'child-start\\n')
+  await Bun.sleep(300)
+  appendFileSync(${JSON.stringify(order)}, 'child-end\\n')
+}, ${JSON.stringify(store)})
+`
+    const child = Bun.spawn([process.execPath, '-e', script], {
+      cwd: projectRoot,
+      stdout: 'ignore',
+      stderr: 'pipe',
+    })
+    try {
+      let started = false
+      for (let i = 0; i < 200 && !started; i++) {
+        try {
+          started = readFileSync(order, 'utf8').includes('child-start')
+        } catch {}
+        if (!started) await Bun.sleep(10)
+      }
+      expect(started).toBe(true)
+      await withWorkspaceLock(
+        WID,
+        () => {
+          writeFileSync(order, `${readFileSync(order, 'utf8')}parent\n`)
+        },
+        store,
+      )
+      expect(await child.exited).toBe(0)
+      expect(readFileSync(order, 'utf8').trim().split('\n')).toEqual([
+        'child-start',
+        'child-end',
+        'parent',
+      ])
+    } finally {
+      child.kill()
+      rmSync(temp, { recursive: true, force: true })
+    }
+  } catch (error) {
+    rmSync(temp, { recursive: true, force: true })
+    throw error
+  }
+})
+
+test('a stale lock file from a dead process is recovered', async () => {
+  const temp = makeTempRoot('ws-stale-')
+  const store = join(temp, 'workspaces')
+  try {
+    const dead = Bun.spawn([process.execPath, '-e', 'process.exit(0)'], {
+      stdout: 'ignore',
+      stderr: 'ignore',
+    })
+    const deadPid = dead.pid
+    await dead.exited
+    const locks = join(store, '.locks')
+    mkdirSync(locks, { recursive: true })
+    const lockFile = join(locks, `${WID}.lock`)
+    writeFileSync(
+      lockFile,
+      JSON.stringify({
+        pid: deadPid,
+        host: hostname(),
+        token: 'dead-lock',
+        createdAt: Date.now(),
+      }),
+    )
+    let ran = false
+    await withWorkspaceLock(
+      WID,
+      () => {
+        ran = true
+      },
+      store,
+    )
+    expect(ran).toBe(true)
+    expect(existsSync(lockFile)).toBe(false)
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
+})
+
+test('resetInstances leaves instances owned by another live server process', async () => {
+  const temp = makeTempRoot('ws-reset-live-')
+  const instances = join(temp, 'instances')
+  const store = join(temp, 'workspaces')
+  const liveId = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa'
+  const staleId = 'bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb'
+  const owner = Bun.spawn(['sleep', '30'], { stdout: 'ignore', stderr: 'ignore' })
+  try {
+    writeRoot(join(instances, liveId, 'rootfs'), { 'live.txt': 'live\n' })
+    writeFileSync(join(instances, liveId, 'workspace'), WID)
+    writeFileSync(join(instances, liveId, 'server'), String(owner.pid))
+    writeRoot(join(instances, staleId, 'rootfs'), { 'stale.txt': 'stale\n' })
+    writeFileSync(join(instances, staleId, 'workspace'), WID2)
+
+    const saved: string[] = []
+    await resetInstances(
+      async (id, root) => {
+        saved.push(id)
+        saveWorkspace(id, root, store)
+      },
+      instances,
+      store,
+    )
+
+    expect(saved).toEqual([WID2])
+    expect(existsSync(join(instances, liveId))).toBe(true)
+    expect(existsSync(join(instances, staleId))).toBe(false)
+    expect(savedWorkspaceRoot(WID, store)).toBeNull()
+    expect(readFileSync(join(savedWorkspaceRoot(WID2, store)!, 'stale.txt'), 'utf8')).toBe(
+      'stale\n',
+    )
+  } finally {
+    owner.kill()
+    await owner.exited
+    rmSync(temp, { recursive: true, force: true })
+  }
+})
+
 test('resetInstances saves marked leftover instances and drops unmarked ones', async () => {
   const temp = makeTempRoot('ws-reset-')
   const instances = join(temp, 'instances')
@@ -455,10 +588,14 @@ test('resetInstances saves marked leftover instances and drops unmarked ones', a
     writeFileSync(join(instances, first, 'workspace'), WID)
     writeRoot(join(instances, second, 'rootfs'), { 'partial.txt': 'partial\n' })
 
-    await resetInstances(async (id, root) => {
-      await Bun.sleep(1)
-      saveWorkspace(id, root, store)
-    }, instances)
+    await resetInstances(
+      async (id, root) => {
+        await Bun.sleep(1)
+        saveWorkspace(id, root, store)
+      },
+      instances,
+      store,
+    )
 
     expect(readFileSync(join(savedWorkspaceRoot(WID, store)!, 'crash.txt'), 'utf8')).toBe('kept\n')
     expect(savedWorkspaceRoot(WID2, store)).toBeNull()

@@ -488,9 +488,10 @@ export async function restoreSandboxWorkspace(
 export function createManagedWorkspace(
   sandbox: ManagedSandbox,
   workspaceId?: string,
+  workspacesDir?: string,
 ): ContainerWorkspace {
   const run = <T>(task: () => Promise<T>): Promise<T> =>
-    workspaceId ? withWorkspaceLock(workspaceId, task) : task()
+    workspaceId ? withWorkspaceLock(workspaceId, task, workspacesDir) : task()
   return {
     upload: (req) => run(() => uploadSandboxWorkspace(sandbox, req)),
     zip: () => run(() => zipSandboxWorkspace(sandbox)),

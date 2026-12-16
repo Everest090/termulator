@@ -13,9 +13,10 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { PinnedDir, readFdLimited } from './pinned-dir'
 import { withWorkspaceLock } from './workspace-lock'
+import { defaultWorkspacesDir } from './workspace-store'
 
 /** Limits for one browser's saved files in /root. */
 export const WORKSPACE_MAX_BYTES = 32 * 1024 * 1024
@@ -29,14 +30,6 @@ const WORKSPACE_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const TMP_TTL_MS = 60 * 60 * 1000
 
 const ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
-const projectRoot = resolve(import.meta.dir, '../..')
-
-// Tests pass a separate folder so they do not touch live workspaces.
-function defaultWorkspacesDir(): string {
-  return process.env.TERMINAL_WORKSPACES_DIR
-    ? resolve(process.env.TERMINAL_WORKSPACES_DIR)
-    : join(projectRoot, '.runtime', 'workspaces')
-}
 
 export type SaveResult = { ok: true } | { ok: false; message: string }
 
@@ -316,8 +309,12 @@ export function restoreWorkspace(
   return true
 }
 
-async function withCleanupLock(id: string, task: () => void): Promise<void> {
-  if (ID_PATTERN.test(id)) await withWorkspaceLock(id, task)
+async function withCleanupLock(
+  id: string,
+  dir: string,
+  task: () => void,
+): Promise<void> {
+  if (ID_PATTERN.test(id)) await withWorkspaceLock(id, task, dir)
   else task()
 }
 
@@ -334,7 +331,7 @@ export async function pruneWorkspaces(dir = defaultWorkspacesDir()): Promise<voi
       const path = join(dir, name)
       if (name.startsWith('.old-')) {
         const id = name.slice(5, 41)
-        await withCleanupLock(id, () => {
+        await withCleanupLock(id, dir, () => {
           try {
             if (!existsSync(path)) return
             const target = join(dir, id)
@@ -347,7 +344,7 @@ export async function pruneWorkspaces(dir = defaultWorkspacesDir()): Promise<voi
         })
       } else if (name.startsWith('.tmp-')) {
         const id = name.slice(5, 41)
-        await withCleanupLock(id, () => {
+        await withCleanupLock(id, dir, () => {
           try {
             if (existsSync(path) && now - lstatSync(path).mtimeMs > TMP_TTL_MS) {
               rmSync(path, { recursive: true, force: true })
@@ -361,22 +358,26 @@ export async function pruneWorkspaces(dir = defaultWorkspacesDir()): Promise<voi
     for (const name of names) {
       if (name.startsWith('.')) continue
       const path = join(dir, name)
-      await withWorkspaceLock(name, () => {
-        try {
-          if (!existsSync(path)) return
-          const stat = lstatSync(path)
-          if (!stat.isDirectory()) return
-          if (now - stat.mtimeMs > WORKSPACE_TTL_MS) {
-            rmSync(path, { recursive: true, force: true })
-            return
-          }
-          let bytes = 0
+      await withWorkspaceLock(
+        name,
+        () => {
           try {
-            bytes = Number(readFileSync(join(path, 'size'), 'utf8')) || 0
+            if (!existsSync(path)) return
+            const stat = lstatSync(path)
+            if (!stat.isDirectory()) return
+            if (now - stat.mtimeMs > WORKSPACE_TTL_MS) {
+              rmSync(path, { recursive: true, force: true })
+              return
+            }
+            let bytes = 0
+            try {
+              bytes = Number(readFileSync(join(path, 'size'), 'utf8')) || 0
+            } catch {}
+            items.push({ id: name, path, savedAt: stat.mtimeMs, bytes })
           } catch {}
-          items.push({ id: name, path, savedAt: stat.mtimeMs, bytes })
-        } catch {}
-      })
+        },
+        dir,
+      )
     }
 
     let count = items.length
@@ -385,19 +386,23 @@ export async function pruneWorkspaces(dir = defaultWorkspacesDir()): Promise<voi
     for (const item of items) {
       if (count <= STORE_MAX_COUNT && totalBytes <= STORE_MAX_BYTES) break
       let removed = false
-      await withWorkspaceLock(item.id, () => {
-        try {
-          if (!existsSync(item.path)) {
+      await withWorkspaceLock(
+        item.id,
+        () => {
+          try {
+            if (!existsSync(item.path)) {
+              removed = true
+              return
+            }
+            const stat = lstatSync(item.path)
+            // Skip a workspace that changed after the scan.
+            if (!stat.isDirectory() || stat.mtimeMs !== item.savedAt) return
+            rmSync(item.path, { recursive: true, force: true })
             removed = true
-            return
-          }
-          const stat = lstatSync(item.path)
-          // Skip a workspace that changed after the scan.
-          if (!stat.isDirectory() || stat.mtimeMs !== item.savedAt) return
-          rmSync(item.path, { recursive: true, force: true })
-          removed = true
-        } catch {}
-      })
+          } catch {}
+        },
+        dir,
+      )
       if (removed) {
         count -= 1
         totalBytes -= item.bytes

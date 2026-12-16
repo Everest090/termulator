@@ -10,6 +10,7 @@ import {
 import { join, resolve } from 'node:path'
 import { SANDBOX_SHARED_PROCESS_CEILING } from './sandbox-limits'
 import { withWorkspaceLock } from './workspace-lock'
+import { defaultWorkspacesDir } from './workspace-store'
 
 export const projectRoot = resolve(import.meta.dir, '../..')
 const runtimeDir = join(projectRoot, '.runtime')
@@ -47,6 +48,7 @@ export function createInstance(id: string): string {
   const dir = instanceDir(id)
   rmSync(dir, { recursive: true, force: true })
   mkdirSync(dir, { recursive: true })
+  writeInstanceServerPid(id)
   const root = join(dir, 'rootfs')
   cpSync(rootfsDir, root, { recursive: true, verbatimSymlinks: true })
   return root
@@ -66,6 +68,32 @@ export function writeInstanceWorkspace(id: string, workspaceId: string): void {
   } catch {}
 }
 
+/** Records the server process that owns this instance. */
+export function writeInstanceServerPid(id: string): void {
+  try {
+    writeFileSync(join(instanceDir(id), 'server'), String(process.pid))
+  } catch {}
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+function ownedByLiveServer(id: string, dir: string): boolean {
+  try {
+    const owner = Number(readFileSync(join(dir, id, 'server'), 'utf8').trim())
+    return owner > 1 && owner !== process.pid && isProcessAlive(owner)
+  } catch {
+    return false
+  }
+}
+
 export function removeInstance(id: string): void {
   rmSync(instanceDir(id), { recursive: true, force: true })
 }
@@ -77,22 +105,30 @@ export function removeInstance(id: string): void {
 export async function resetInstances(
   save?: (workspaceId: string, instanceRoot: string) => void | Promise<void>,
   dir = instancesDir,
+  workspacesDir = defaultWorkspacesDir(),
 ): Promise<void> {
   if (existsSync(dir)) {
     for (const id of readdirSync(dir)) {
+      // Another live server process still owns this instance and its session.
+      if (ownedByLiveServer(id, dir)) continue
       killStaleLauncher(id, dir)
-      if (!save) continue
+      if (save) {
+        try {
+          const workspaceId = readFileSync(join(dir, id, 'workspace'), 'utf8').trim()
+          if (workspaceId) {
+            await withWorkspaceLock(
+              workspaceId,
+              () => save(workspaceId, join(dir, id, 'rootfs')),
+              workspacesDir,
+            )
+          }
+        } catch {}
+      }
       try {
-        const workspaceId = readFileSync(join(dir, id, 'workspace'), 'utf8').trim()
-        if (workspaceId) {
-          await withWorkspaceLock(workspaceId, () =>
-            save(workspaceId, join(dir, id, 'rootfs')),
-          )
-        }
+        rmSync(join(dir, id), { recursive: true, force: true })
       } catch {}
     }
   }
-  rmSync(dir, { recursive: true, force: true })
   mkdirSync(dir, { recursive: true })
 }
 

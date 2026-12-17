@@ -4,6 +4,8 @@ import { join } from 'node:path'
 import { projectRoot, rootfsReady } from '../src/server/container'
 import { MAX_REQUESTS_PER_USER } from '../src/server/limits'
 import {
+  SANDBOX_MAX_CPU_PERCENT,
+  SANDBOX_MAX_CPU_SECONDS,
   SANDBOX_MAX_DISK_BYTES,
   SANDBOX_MAX_MEMORY_BYTES,
   SANDBOX_MAX_PROCESSES,
@@ -471,7 +473,7 @@ test('per-user and per-IP limits block extra live sessions and release them when
   }
 })
 
-test('per-sandbox process, memory and disk limits are caps and leave another live', async () => {
+test('per-sandbox process, memory, CPU and disk limits are caps and leave another live', async () => {
   if (!rootfsReady()) {
     throw new Error(
       'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
@@ -512,8 +514,11 @@ test('per-sandbox process, memory and disk limits are caps and leave another liv
             containerImageReady: boolean
             sandboxMaxProcesses: number
             sandboxMaxMemoryBytes: number
+            sandboxMaxCpuSeconds: number
+            sandboxMaxCpuPercent: number
             sandboxMaxDiskBytes: number
             sandboxMemoryQuota: 'cgroup' | 'per-process'
+            sandboxCpuQuota: 'cgroup' | 'per-process'
           }
           return data.ok && data.containerImageReady ? data : false
         } catch {
@@ -524,8 +529,11 @@ test('per-sandbox process, memory and disk limits are caps and leave another liv
     )
     expect(health.sandboxMaxProcesses).toBe(SANDBOX_MAX_PROCESSES)
     expect(health.sandboxMaxMemoryBytes).toBe(SANDBOX_MAX_MEMORY_BYTES)
+    expect(health.sandboxMaxCpuSeconds).toBe(SANDBOX_MAX_CPU_SECONDS)
+    expect(health.sandboxMaxCpuPercent).toBe(SANDBOX_MAX_CPU_PERCENT)
     expect(health.sandboxMaxDiskBytes).toBe(SANDBOX_MAX_DISK_BYTES)
     expect(['cgroup', 'per-process']).toContain(health.sandboxMemoryQuota)
+    expect(['cgroup', 'per-process']).toContain(health.sandboxCpuQuota)
 
     const openLive = async (jar: CookieJar): Promise<TerminalSocket> => {
       const socket = await connectSocket(base, port, jar)
@@ -618,6 +626,25 @@ test('per-sandbox process, memory and disk limits are caps and leave another liv
     await closeAlive(aliceMemory)
     const bobAfterMemory = await runCommand(bob, 'echo "BOB-$T-$((6*7))"')
     expect(bobAfterMemory.output).toContain(`BOB-${bobAfterMemory.tag}-42`)
+
+    // CPU cap: four one-CPU-second workers cannot run together at four cores.
+    // A CPU cgroup shares one core. The fallback kills workers past the cap.
+    const aliceCpu = await openLive(aliceJar)
+    const cpuResult = await runCommand(
+      aliceCpu,
+      'start=$(date +%s); for i in 1 2 3 4; do (python3 -c \'import time; s=time.process_time(); exec("while time.process_time()-s<1: pass")\' && echo "CPU-DONE-$i") & done; wait; end=$(date +%s); echo "CPU-WALL-$((end-start))"',
+    )
+    const cpuWall = Number(cpuResult.output.match(/CPU-WALL-(\d+)/)?.[1])
+    if (health.sandboxCpuQuota === 'cgroup') {
+      expect(cpuWall).toBeGreaterThanOrEqual(3)
+      expect(cpuWall).toBeLessThan(10)
+    } else {
+      expect(cpuResult.output).toContain('CPU-WALL-')
+      expect((cpuResult.output.match(/CPU-DONE-[1-4]/g) ?? []).length).toBeLessThan(4)
+    }
+    const bobAfterCpu = await runCommand(bob, 'echo "BOB-$T-$((8*9))"')
+    expect(bobAfterCpu.output).toContain(`BOB-${bobAfterCpu.tag}-72`)
+    await closeAlive(aliceCpu)
 
     // Disk limit: tmpfs returns ENOSPC before the sandbox passes 256 MB.
     const aliceDisk = await openLive(aliceJar)

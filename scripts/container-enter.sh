@@ -11,6 +11,7 @@ PROCESS_LIMIT="$5"
 MEMORY_BYTES="$6"
 DISK_BYTES="$7"
 ENTRY_LIMIT="$8"
+CPU_SECONDS="${9:-60}"
 
 # Do not let bind mounts spread back to the host mount namespace.
 mount --make-rprivate / 2>/dev/null || true
@@ -59,15 +60,17 @@ esac
 #   of the process tree plus sandbox tmpfs passes the cap. RLIMIT_AS stays as
 #   the per-process fallback and keeps single-process allocations bounded. The
 #   shared node wrapper runs Node.js in jitless mode so it fits under this cap.
-# - RLIMIT_FSIZE caps each file at 10 MB, RLIMIT_CPU gives 60 seconds and core
-#   dumps are off.
+# - RLIMIT_FSIZE caps each file at 10 MB and core dumps are off. RLIMIT_CPU
+#   is a per-process backstop. The server also caps the total CPU bandwidth
+#   and total CPU time for the whole sandbox with a cgroup, or with a host
+#   watchdog when the cgroup is not usable.
 status=0
 /usr/bin/unshare --pid --fork --mount-proc="$ROOT/proc" -- \
   /usr/bin/prlimit \
   --nproc="$PROCESS_LIMIT:$PROCESS_LIMIT" \
   --as="$MEMORY_BYTES:$MEMORY_BYTES" \
   --fsize=10485760:10485760 \
-  --cpu=60:60 \
+  --cpu="$CPU_SECONDS:$CPU_SECONDS" \
   --core=0:0 \
   /usr/sbin/chroot "$ROOT" /usr/bin/env -i \
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \

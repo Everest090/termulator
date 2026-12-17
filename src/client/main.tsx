@@ -804,7 +804,7 @@ function App() {
       </p>
       <p className="hint">
         Each account gets its own container with no network access. It stops after 15 minutes,
-        and each process gets 60 seconds of CPU time. It has <code>python3</code>,{' '}
+        and gets one CPU core and 60 seconds of total CPU time. It has <code>python3</code>,{' '}
         <code>node</code> and <code>npm</code>. Sample programs are ready: try{' '}
         <code>python3 hello.py</code> or <code>node hello.js</code>, or edit them with{' '}
         <code>vi hello.py</code>. Files in <code>/root</code> are saved for your next session: up

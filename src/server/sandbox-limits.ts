@@ -6,6 +6,17 @@ export const SANDBOX_MAX_MEMORY_BYTES = 512 * 1024 * 1024
 /** How often the host checks total memory when the memory cgroup is not usable. */
 export const SANDBOX_MEMORY_WATCHDOG_INTERVAL_MS = 50
 export const SANDBOX_MAX_DISK_BYTES = 256 * 1024 * 1024
+/** Total CPU time one local sandbox may use, in seconds. */
+export const SANDBOX_MAX_CPU_SECONDS = 60
+/** Total CPU bandwidth cap for one sandbox: one CPU core (100% of one CPU). */
+export const SANDBOX_MAX_CPU_PERCENT = 100
+export const SANDBOX_CPU_PERIOD_US = 100_000
+/** One full CPU period of quota is one CPU core. */
+export const SANDBOX_CPU_QUOTA_US = SANDBOX_CPU_PERIOD_US
+/** How often the host checks CPU use when the CPU cgroup is not usable. */
+export const SANDBOX_CPU_WATCHDOG_INTERVAL_MS = 50
+/** How much CPU time the fallback may burst before it kills over-limit processes. */
+export const SANDBOX_CPU_FALLBACK_BURST_MS = 100
 
 export type SandboxLimitKind = 'process' | 'memory' | 'disk'
 

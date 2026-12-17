@@ -3,10 +3,15 @@ import {
   mkdirSync,
   readFileSync,
   rmdirSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { SANDBOX_MAX_MEMORY_BYTES } from './sandbox-limits'
+import {
+  SANDBOX_CPU_PERIOD_US,
+  SANDBOX_CPU_QUOTA_US,
+  SANDBOX_MAX_MEMORY_BYTES,
+} from './sandbox-limits'
 
 const CGROUP_ROOT = '/sys/fs/cgroup'
 const MANAGER_NAME = 'coding-terminal'
@@ -15,6 +20,8 @@ export type SandboxMemoryQuotaMode = 'cgroup' | 'per-process'
 
 export type SandboxMemoryQuota = {
   readonly path: string
+  /** True when cpu.max was written and this cgroup caps total CPU bandwidth. */
+  readonly cpu?: boolean
   /** Moves one stopped launcher process into this sandbox's cgroup. */
   attach(pid: number): void
   /** Removes the cgroup folder. Returns false while it still has processes. */
@@ -26,6 +33,11 @@ export type SandboxMemoryQuotaOptions = {
   mountRoot?: string
   /** Empty or delegated cgroup folder where sandbox cgroups are created. */
   managerDir?: string
+}
+
+type ManagerInfo = {
+  path: string
+  cpu: boolean
 }
 
 function readTrim(path: string): string {
@@ -40,12 +52,14 @@ function hasController(value: string, name: string): boolean {
   return value.split(/\s+/).includes(name)
 }
 
-function enableController(dir: string): boolean {
+function enableControllers(dir: string, names: string[]): boolean {
   const path = join(dir, 'cgroup.subtree_control')
   if (!existsSync(path)) return false
-  if (hasController(readTrim(path), 'memory')) return true
+  const current = readTrim(path)
+  const missing = names.filter((name) => !hasController(current, name))
+  if (missing.length === 0) return true
   try {
-    writeFileSync(path, '+memory')
+    writeFileSync(path, missing.map((name) => `+${name}`).join(' '))
     return true
   } catch {
     return false
@@ -65,23 +79,25 @@ function cgroup2Mount(): string | null {
   return existsSync(join(CGROUP_ROOT, 'cgroup.controllers')) ? CGROUP_ROOT : null
 }
 
-function detectManager(options: SandboxMemoryQuotaOptions): string | null {
+function prepareManager(path: string, controllers: string): ManagerInfo | null {
+  if (!hasController(controllers, 'memory')) return null
+  const names = ['memory', ...(hasController(controllers, 'cpu') ? ['cpu'] : [])]
+  if (!enableControllers(path, names)) return null
+  return { path, cpu: names.includes('cpu') }
+}
+
+function detectManager(options: SandboxMemoryQuotaOptions): ManagerInfo | null {
   const configured =
     options.managerDir ?? process.env.TERMINAL_SANDBOX_CGROUP_DIR?.trim()
   if (configured) {
     const manager = resolve(configured)
-    if (!hasController(readTrim(join(manager, 'cgroup.controllers')), 'memory')) {
-      return null
-    }
-    return enableController(manager) ? manager : null
+    return prepareManager(manager, readTrim(join(manager, 'cgroup.controllers')))
   }
 
   const mountRoot = options.mountRoot ?? cgroup2Mount()
   if (!mountRoot) return null
-  if (!hasController(readTrim(join(mountRoot, 'cgroup.controllers')), 'memory')) {
-    return null
-  }
-  if (!enableController(mountRoot)) return null
+  const rootControllers = readTrim(join(mountRoot, 'cgroup.controllers'))
+  if (!prepareManager(mountRoot, rootControllers)) return null
   const manager = join(mountRoot, MANAGER_NAME)
   if (!existsSync(manager)) {
     try {
@@ -90,10 +106,26 @@ function detectManager(options: SandboxMemoryQuotaOptions): string | null {
       return null
     }
   }
-  return enableController(manager) ? manager : null
+  return prepareManager(
+    manager,
+    readTrim(join(manager, 'cgroup.controllers')) || rootControllers,
+  )
 }
 
 function removeCgroup(path: string): boolean {
+  try {
+    rmdirSync(path)
+    return true
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true
+  }
+  // Fake cgroup folders in tests are plain folders with control files.
+  // On a real cgroup mount, unlinking these files fails and is harmless.
+  for (const name of ['memory.max', 'memory.swap.max', 'cpu.max', 'cgroup.procs']) {
+    try {
+      unlinkSync(join(path, name))
+    } catch {}
+  }
   try {
     rmdirSync(path)
     return true
@@ -107,7 +139,7 @@ function cgroupName(id: string): string {
 }
 
 export class SandboxMemoryQuotaManager {
-  private manager: string | null | undefined
+  private resolved: ManagerInfo | null | undefined
 
   constructor(private readonly options: SandboxMemoryQuotaOptions = {}) {}
 
@@ -115,10 +147,14 @@ export class SandboxMemoryQuotaManager {
     return this.resolve() ? 'cgroup' : 'per-process'
   }
 
+  get cpuMode(): SandboxMemoryQuotaMode {
+    return this.resolve()?.cpu ? 'cgroup' : 'per-process'
+  }
+
   create(id: string): SandboxMemoryQuota | null {
-    const manager = this.resolve()
-    if (!manager) return null
-    const path = join(manager, cgroupName(id))
+    const info = this.resolve()
+    if (!info) return null
+    const path = join(info.path, cgroupName(id))
     try {
       mkdirSync(path)
       writeFileSync(
@@ -129,11 +165,26 @@ export class SandboxMemoryQuotaManager {
       if (existsSync(swapMax)) writeFileSync(swapMax, '0')
     } catch {
       removeCgroup(path)
-      this.manager = null
+      this.resolved = null
       return null
+    }
+    let cpu = false
+    if (info.cpu) {
+      try {
+        writeFileSync(
+          join(path, 'cpu.max'),
+          `${SANDBOX_CPU_QUOTA_US} ${SANDBOX_CPU_PERIOD_US}`,
+        )
+        cpu = true
+      } catch {
+        // Keep the memory cgroup. CPU falls back to the host watchdog.
+        cpu = false
+        this.resolved = { ...info, cpu: false }
+      }
     }
     return {
       path,
+      cpu,
       attach(pid: number) {
         writeFileSync(join(path, 'cgroup.procs'), String(pid))
       },
@@ -143,9 +194,9 @@ export class SandboxMemoryQuotaManager {
     }
   }
 
-  private resolve(): string | null {
-    if (this.manager === undefined) this.manager = detectManager(this.options)
-    return this.manager
+  private resolve(): ManagerInfo | null {
+    if (this.resolved === undefined) this.resolved = detectManager(this.options)
+    return this.resolved
   }
 }
 

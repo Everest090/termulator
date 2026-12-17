@@ -8,6 +8,7 @@ import {
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import {
+  SANDBOX_MAX_CPU_SECONDS,
   SANDBOX_MAX_DISK_BYTES,
   SANDBOX_MAX_ENTRIES,
   SANDBOX_MAX_MEMORY_BYTES,
@@ -214,5 +215,6 @@ export function containerCommand(root: string): string[] {
     String(SANDBOX_MAX_MEMORY_BYTES),
     String(SANDBOX_MAX_DISK_BYTES),
     String(SANDBOX_MAX_ENTRIES),
+    String(SANDBOX_MAX_CPU_SECONDS),
   ]
 }

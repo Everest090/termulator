@@ -15,7 +15,11 @@ import {
   gatedCommand,
   SandboxMemoryQuotaManager,
 } from '../src/server/sandbox-cgroup'
-import { SANDBOX_MAX_MEMORY_BYTES } from '../src/server/sandbox-limits'
+import {
+  SANDBOX_CPU_PERIOD_US,
+  SANDBOX_CPU_QUOTA_US,
+  SANDBOX_MAX_MEMORY_BYTES,
+} from '../src/server/sandbox-limits'
 
 function makeCgroupDir(path: string, controllers: string) {
   mkdirSync(path, { recursive: true })
@@ -27,7 +31,7 @@ function makeTempRoot(): string {
   return mkdtempSync(join(projectRoot, '.runtime', 'sandbox-cgroup-test-'))
 }
 
-test('sandbox cgroup manager enables memory and sets one total cap per sandbox', () => {
+test('sandbox cgroup manager enables memory and CPU and sets one total cap per sandbox', () => {
   const temp = makeTempRoot()
   try {
     const root = join(temp, 'cgroup')
@@ -35,21 +39,35 @@ test('sandbox cgroup manager enables memory and sets one total cap per sandbox',
     makeCgroupDir(join(root, 'coding-terminal'), 'cpu memory pids')
     const manager = new SandboxMemoryQuotaManager({ mountRoot: root })
     expect(manager.mode).toBe('cgroup')
+    expect(manager.cpuMode).toBe('cgroup')
     expect(
       readFileSync(join(root, 'cgroup.subtree_control'), 'utf8'),
     ).toContain('+memory')
+    expect(
+      readFileSync(join(root, 'cgroup.subtree_control'), 'utf8'),
+    ).toContain('+cpu')
     expect(
       readFileSync(
         join(root, 'coding-terminal', 'cgroup.subtree_control'),
         'utf8',
       ),
     ).toContain('+memory')
+    expect(
+      readFileSync(
+        join(root, 'coding-terminal', 'cgroup.subtree_control'),
+        'utf8',
+      ),
+    ).toContain('+cpu')
 
     const quota = manager.create('11111111-1111-4111-a111-111111111111')
     expect(quota).not.toBeNull()
     expect(quota!.path).toContain('sandbox-11111111-1111-4111-a111-111111111111')
+    expect(quota!.cpu).toBe(true)
     expect(readFileSync(join(quota!.path, 'memory.max'), 'utf8')).toBe(
       String(SANDBOX_MAX_MEMORY_BYTES),
+    )
+    expect(readFileSync(join(quota!.path, 'cpu.max'), 'utf8')).toBe(
+      `${SANDBOX_CPU_QUOTA_US} ${SANDBOX_CPU_PERIOD_US}`,
     )
     quota!.attach(4242)
     expect(readFileSync(join(quota!.path, 'cgroup.procs'), 'utf8')).toBe('4242')
@@ -70,12 +88,28 @@ test('sandbox cgroup manager uses a delegated folder and falls back cleanly', ()
     makeCgroupDir(delegated, 'cpu memory pids')
     const manager = new SandboxMemoryQuotaManager({ managerDir: delegated })
     expect(manager.mode).toBe('cgroup')
+    expect(manager.cpuMode).toBe('cgroup')
+    expect(
+      readFileSync(join(delegated, 'cgroup.subtree_control'), 'utf8'),
+    ).toContain('+cpu')
 
     const noMemory = join(temp, 'no-memory')
     makeCgroupDir(noMemory, 'cpu pids')
     const fallback = new SandboxMemoryQuotaManager({ managerDir: noMemory })
     expect(fallback.mode).toBe('per-process')
+    expect(fallback.cpuMode).toBe('per-process')
     expect(fallback.create('sandbox-id')).toBeNull()
+
+    const noCpu = join(temp, 'no-cpu')
+    makeCgroupDir(noCpu, 'memory pids')
+    const partial = new SandboxMemoryQuotaManager({ managerDir: noCpu })
+    expect(partial.mode).toBe('cgroup')
+    expect(partial.cpuMode).toBe('per-process')
+    const memoryOnly = partial.create('memory-only')
+    expect(memoryOnly).not.toBeNull()
+    expect(memoryOnly!.cpu).toBe(false)
+    expect(existsSync(join(memoryOnly!.path, 'cpu.max'))).toBe(false)
+    expect(memoryOnly!.remove()).toBe(true)
   } finally {
     rmSync(temp, { recursive: true, force: true })
   }

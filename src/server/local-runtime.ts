@@ -25,6 +25,7 @@ import {
   releaseSandboxMemoryQuota,
   sandboxCgroups,
 } from './sandbox-cgroup'
+import { startSandboxCpuWatch, type SandboxCpuWatch } from './sandbox-cpu'
 import {
   startSandboxMemoryWatch,
   type SandboxMemoryWatch,
@@ -45,9 +46,9 @@ const HOST_ENV = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: '/root' }
  * Local development runtime. Each container is a Linux namespace container
  * started from scripts/container-enter.sh. It shares a read-only base image
  * with a private tmpfs writable layer. Kernel limits cover disk, entries and
- * processes. Memory uses a per-sandbox cgroup cap when available. The
- * fallbacks are an RLIMIT_AS cap per process and a host memory watchdog for
- * total process and tmpfs memory.
+ * processes. Memory and CPU use per-sandbox cgroup caps when available. The
+ * fallbacks are an RLIMIT_AS cap per process, a host memory watchdog for total
+ * process and tmpfs memory, and a host-side CPU watchdog.
  */
 export class LocalContainerRuntime implements ContainerRuntime {
   readonly name = 'local'
@@ -102,11 +103,11 @@ export class LocalContainerRuntime implements ContainerRuntime {
       throw error
     }
 
-    let memoryQuota = sandboxCgroups.create(sessionId)
+    let quota = sandboxCgroups.create(sessionId)
     const releaseQuota = (): Promise<void> => {
-      const current = memoryQuota
+      const current = quota
       if (!current) return Promise.resolve()
-      memoryQuota = null
+      quota = null
       return releaseSandboxMemoryQuota(current)
     }
 
@@ -133,11 +134,11 @@ export class LocalContainerRuntime implements ContainerRuntime {
     try {
       throwIfAborted(signal)
       const command = containerCommand(root)
-      proc = Bun.spawn(memoryQuota ? gatedCommand(command) : command, {
+      proc = Bun.spawn(quota ? gatedCommand(command) : command, {
         terminal,
         env: HOST_ENV,
       })
-      if (memoryQuota && !(await attachGatedProcess(memoryQuota, proc.pid))) {
+      if (quota && !(await attachGatedProcess(quota, proc.pid))) {
         await releaseQuota()
       }
     } catch (error) {
@@ -170,22 +171,18 @@ export class LocalContainerRuntime implements ContainerRuntime {
     } catch {}
     writeInstancePid(sessionId, proc.pid)
     let memoryWatch: SandboxMemoryWatch | null = null
-    const stopMemoryWatch = () => {
+    let cpuWatch: SandboxCpuWatch | null = null
+    const stopWatches = () => {
+      cpuWatch?.stop()
+      cpuWatch = null
       memoryWatch?.stop()
       memoryWatch = null
     }
     let exited = false
-    void proc.exited.then((code) => {
-      exited = true
-      stopMemoryWatch()
-      void releaseQuota()
-      onExit(code)
-    })
-
     let stopPromise: Promise<ContainerStopResult> | null = null
     const stop = (): Promise<ContainerStopResult> => {
       if (stopPromise) return stopPromise
-      stopMemoryWatch()
+      stopWatches()
       stopPromise = withWorkspaceLock<ContainerStopResult>(workspaceId, async () => {
         active = false
         // Save while the sandbox root still belongs to a live container.
@@ -217,12 +214,30 @@ export class LocalContainerRuntime implements ContainerRuntime {
       })
       return stopPromise
     }
-    memoryWatch = memoryQuota
+    memoryWatch = quota
       ? null
       : startSandboxMemoryWatch({
           pid: proc.pid,
           instanceDir: instance,
         })
+    cpuWatch = startSandboxCpuWatch({
+      pid: proc.pid,
+      cgroupPath: quota?.cpu ? quota.path : null,
+      onExceeded: () => {
+        // Stop through the normal path so the workspace is saved first.
+        void stop().catch(() => {
+          try {
+            proc.kill('SIGKILL')
+          } catch {}
+        })
+      },
+    })
+    void proc.exited.then((code) => {
+      exited = true
+      stopWatches()
+      void releaseQuota()
+      onExit(code)
+    })
 
     active = true
     for (const chunk of pending.splice(0)) onData(chunk)

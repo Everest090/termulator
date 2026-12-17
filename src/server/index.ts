@@ -33,6 +33,8 @@ import { operatorMetrics } from './metrics'
 import { createContainerRuntime } from './runtime'
 import { sandboxCgroups } from './sandbox-cgroup'
 import {
+  SANDBOX_MAX_CPU_PERCENT,
+  SANDBOX_MAX_CPU_SECONDS,
   SANDBOX_MAX_DISK_BYTES,
   SANDBOX_MAX_MEMORY_BYTES,
   SANDBOX_MAX_PROCESSES,
@@ -501,6 +503,10 @@ const server = Bun.serve<{
         sandboxMaxMemoryBytes: SANDBOX_MAX_MEMORY_BYTES,
         sandboxMemoryQuota:
           runtime.name === 'local' ? sandboxCgroups.mode : 'managed',
+        sandboxMaxCpuSeconds: SANDBOX_MAX_CPU_SECONDS,
+        sandboxMaxCpuPercent: SANDBOX_MAX_CPU_PERCENT,
+        sandboxCpuQuota:
+          runtime.name === 'local' ? sandboxCgroups.cpuMode : 'managed',
         sandboxMaxDiskBytes: SANDBOX_MAX_DISK_BYTES,
         sessionTtlMs: SESSION_TTL_MS,
       })

@@ -751,6 +751,46 @@ test('HTTP upload, download, usage, save and prune wait on workspace locks', asy
   }
 })
 
+test('normal exit keeps the old workspace when copy-out fails', async () => {
+  requireRootfs()
+  const server = await startServer()
+  let socket: TestSocket | null = null
+  try {
+    const workspaceId = workspaceIdForEmail('alice@example.test')
+    const savedRoot = join(server.workspacesDir, workspaceId, 'root')
+    mkdirSync(savedRoot, { recursive: true })
+    writeFileSync(join(savedRoot, 'keep.txt'), 'old\n')
+    writeFileSync(join(server.workspacesDir, workspaceId, 'size'), String(Buffer.byteLength('old\n')))
+
+    const jar: CookieJar = new Map()
+    expect((await signIn(server.base, jar)).status).toBe(200)
+    socket = await openSocket(server, jar, true)
+    socket.ws.send(
+      JSON.stringify({
+        type: 'input',
+        data: 'cd / && rm -rf /root && echo GONE-$((40+2))\r',
+      }),
+    )
+    await waitFor('root removal', () => socket!.output().includes('GONE-42'), 5_000)
+
+    socket.ws.send(JSON.stringify({ type: 'input', data: 'exit 0\r' }))
+    const exit = await waitFor(
+      'exit message',
+      () =>
+        socket!.controls.find(
+          (m): m is Extract<ServerMessage, { type: 'exit' }> => m.type === 'exit',
+        ),
+    )
+    expect(exit.code).toBe(0)
+    expect(exit.workspaceError).toBe('Your files could not be saved.')
+    expect(readFileSync(join(savedRoot, 'keep.txt'), 'utf8')).toBe('old\n')
+    expect(readdirSync(savedRoot)).toEqual(['keep.txt'])
+  } finally {
+    socket?.close()
+    await stopServer(server)
+  }
+})
+
 test('shutdown waits for an upload and saves the uploaded file', async () => {
   requireRootfs()
   const server = await startServer()

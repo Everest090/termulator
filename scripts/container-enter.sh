@@ -76,8 +76,12 @@ status=0
     exit $?
   ' || status=$?
 
-# Copy /root to the host while the sandbox root is still mounted, so a normal
-# shell exit can save the workspace after the container is gone.
-mkdir -p "$SAVE/root"
-cp -a "$ROOT/root/." "$SAVE/root/" 2>/dev/null || true
+# Copy /root to a staging folder while the sandbox root is still mounted, and
+# move it into place only after the whole copy succeeds. A failed copy leaves
+# no save folder, so the server keeps the previous saved workspace.
+STAGE="$SAVE/root.tmp"
+if mkdir "$STAGE" && cp -a "$ROOT/root/." "$STAGE/" 2>/dev/null; then
+  mv "$STAGE" "$SAVE/root" 2>/dev/null || true
+fi
+rm -rf "$STAGE" 2>/dev/null || true
 exit "$status"

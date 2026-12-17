@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { projectRoot } from '../src/server/container'
 import {
@@ -198,6 +198,57 @@ test('fallback CPU watchdog kills the busiest process when combined CPU use pass
       await sleep(40)
       expect(killed).toEqual([102])
       expect(exceeded).toBe(false)
+    } finally {
+      watch.stop()
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
+})
+
+test('fallback CPU watchdog skips a PID reused by an unrelated process before kill', async () => {
+  const temp = mkdtempSync(join(projectRoot, '.runtime', 'sandbox-cpu-test-'))
+  try {
+    const proc = join(temp, 'proc')
+    const add = (pid: number, ppid: number, ticks: number) => {
+      mkdirSync(join(proc, String(pid)), { recursive: true })
+      writeFileSync(join(proc, String(pid), 'stat'), procStat(pid, ppid, ticks))
+    }
+    add(100, 1, 0)
+    add(101, 100, 0)
+    add(102, 100, 0)
+    const killed: number[] = []
+    let reused = false
+    const watch = startSandboxCpuWatch({
+      pid: 100,
+      procRoot: proc,
+      intervalMs: 10,
+      burstCpuMs: 100,
+      onExceeded: () => {},
+      beforeKill: () => {
+        if (reused) return
+        reused = true
+        // PID 102 now belongs to an unrelated process, not this sandbox.
+        rmSync(join(proc, '102'), { recursive: true, force: true })
+        add(102, 1, 15)
+      },
+      kill: (pid) => {
+        killed.push(pid)
+        rmSync(join(proc, String(pid)), { recursive: true, force: true })
+      },
+    })
+    try {
+      // Let the first sample set the CPU baseline.
+      await sleep(60)
+      // 200 ms of CPU in one tick: 150 ms for 102 and 50 ms for 101.
+      // The watchdog sees 102 in the tree, then skips it as reused and kills 101.
+      add(101, 100, 5)
+      add(102, 100, 15)
+      const deadline = Date.now() + 2_000
+      while (killed.length === 0 && Date.now() < deadline) await sleep(10)
+      await sleep(40)
+      expect(killed).toEqual([101])
+      expect(existsSync(join(proc, '102'))).toBe(true)
     } finally {
       watch.stop()
     }

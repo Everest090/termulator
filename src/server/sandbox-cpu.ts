@@ -33,6 +33,7 @@ export type SandboxCpuWatchOptions = {
   maxCpuMs?: number
   burstCpuMs?: number
   procRoot?: string
+  kill?: (pid: number, signal?: NodeJS.Signals | number) => unknown
 }
 
 export type SandboxCpuWatch = {
@@ -151,6 +152,11 @@ export function startSandboxCpuWatch(
   let totalCpuMs = 0
   let budgetMs = burstCpuMs
   const previousSelf = new Map<number, number>()
+  const kill =
+    options.kill ??
+    ((pid: number, signal?: NodeJS.Signals | number) => {
+      process.kill(pid, signal)
+    })
 
   const clearTimer = () => {
     if (timer !== null) clearTimeout(timer)
@@ -237,7 +243,7 @@ export function startSandboxCpuWatch(
         for (const item of usage) {
           if (removedMs >= overage) break
           try {
-            process.kill(item.pid, 'SIGKILL')
+            kill(item.pid, 'SIGKILL')
             removedMs += item.deltaMs
           } catch {}
         }

@@ -129,6 +129,52 @@ test('fallback CPU watchdog ignores CPU used before the first sample', async () 
   }
 })
 
+test('fallback CPU watchdog kills the busiest process when combined CPU use passes one core', async () => {
+  const temp = mkdtempSync(join(projectRoot, '.runtime', 'sandbox-cpu-test-'))
+  try {
+    const proc = join(temp, 'proc')
+    const add = (pid: number, ppid: number, ticks: number) => {
+      mkdirSync(join(proc, String(pid)), { recursive: true })
+      writeFileSync(join(proc, String(pid), 'stat'), procStat(pid, ppid, ticks))
+    }
+    add(100, 1, 0)
+    add(101, 100, 0)
+    add(102, 100, 0)
+    const killed: number[] = []
+    let exceeded = false
+    const watch = startSandboxCpuWatch({
+      pid: 100,
+      procRoot: proc,
+      intervalMs: 10,
+      burstCpuMs: 100,
+      onExceeded: () => {
+        exceeded = true
+      },
+      kill: (pid) => {
+        killed.push(pid)
+        rmSync(join(proc, String(pid)), { recursive: true, force: true })
+      },
+    })
+    try {
+      // Let the first sample set the CPU baseline.
+      await sleep(60)
+      // 200 ms of CPU in one tick passes one core: 50 ms for 101 and 150 ms
+      // for 102. The watchdog should kill only the busiest process.
+      add(101, 100, 5)
+      add(102, 100, 15)
+      const deadline = Date.now() + 2_000
+      while (killed.length === 0 && Date.now() < deadline) await sleep(10)
+      await sleep(40)
+      expect(killed).toEqual([102])
+      expect(exceeded).toBe(false)
+    } finally {
+      watch.stop()
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
+})
+
 test('cgroup CPU watchdog uses cpu.stat and skips process scanning', async () => {
   const temp = mkdtempSync(join(projectRoot, '.runtime', 'sandbox-cpu-test-'))
   try {

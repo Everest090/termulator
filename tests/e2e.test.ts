@@ -471,7 +471,7 @@ test('per-user and per-IP limits block extra live sessions and release them when
   }
 })
 
-test('per-sandbox process, memory and disk limits are kernel caps and leave another live', async () => {
+test('per-sandbox process, memory and disk limits are caps and leave another live', async () => {
   if (!rootfsReady()) {
     throw new Error(
       'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
@@ -594,18 +594,27 @@ test('per-sandbox process, memory and disk limits are kernel caps and leave anot
     expect(afterMemory.output).toContain(`STILL-${afterMemory.tag}-4`)
     const nodeResult = await runCommand(aliceMemory, 'node hello.js')
     expect(nodeResult.output).toContain('hello from Node.js 3')
-    if (health.sandboxMemoryQuota === 'cgroup') {
-      // Four children each stay below the per-process cap but pass the total
-      // cgroup cap together, so at least one is stopped before it reports in.
-      const aggregate = await runCommand(
-        aliceMemory,
-        "rm -f /tmp/agg-ok-*; for i in 1 2 3 4; do python3 -c 'import sys,time; x=bytearray(150*1024*1024); x[::4096]=b\"X\"*((len(x)+4095)//4096); open(\"/tmp/agg-ok-\"+sys.argv[1],\"w\").write(\"ok\"); time.sleep(4)' $i & done; sleep 2; echo \"AGG-OK-$(ls /tmp/agg-ok-* 2>/dev/null | wc -l)\"; wait",
-      )
-      const aggregateCount = Number(
-        aggregate.output.match(/AGG-OK-(\d+)/)?.[1],
-      )
-      expect(aggregateCount).toBeLessThan(4)
-    }
+    // Four children each stay below the per-process cap but pass the total
+    // memory cap together, so at least one is stopped before it reports in.
+    // Each worker writes its marker only after a delay, so a killed worker
+    // cannot leave a marker behind.
+    const aggregate = await runCommand(
+      aliceMemory,
+      "rm -f /tmp/agg-ok-*; for i in 1 2 3 4; do python3 -c 'import sys,time; x=bytearray(150*1024*1024); x[::4096]=b\"X\"*((len(x)+4095)//4096); time.sleep(2); open(\"/tmp/agg-ok-\"+sys.argv[1],\"w\").write(\"ok\")' $i & done; sleep 3; echo \"AGG-OK-$(ls /tmp/agg-ok-* 2>/dev/null | wc -l)\"; wait",
+    )
+    expect(aggregate.output).toContain('AGG-OK-')
+    const aggregateCount = Number(
+      aggregate.output.match(/AGG-OK-(\d+)/)?.[1],
+    )
+    expect(aggregateCount).toBeLessThan(4)
+
+    // The total cap also counts writable tmpfs memory. A file plus a process
+    // below the per-process cap pass the total cap together.
+    const tmpfsMemory = await runCommand(
+      aliceMemory,
+      "rm -f /tmp/memfill* /tmp/tmpmem-done; i=1; while [ $i -le 12 ]; do dd if=/dev/zero of=/tmp/memfill$i bs=1M count=9 2>/dev/null; i=$((i+1)); done; python3 -c 'import time; x=bytearray(430*1024*1024); x[::4096]=b\"X\"*((len(x)+4095)//4096); time.sleep(1); open(\"/tmp/tmpmem-done\",\"w\").write(\"ok\")'; rm -f /tmp/memfill*; echo \"TMP-MEM-$T-$(test -e /tmp/tmpmem-done && echo DONE || echo KILLED)\"",
+    )
+    expect(tmpfsMemory.output).toContain(`TMP-MEM-${tmpfsMemory.tag}-KILLED`)
     await closeAlive(aliceMemory)
     const bobAfterMemory = await runCommand(bob, 'echo "BOB-$T-$((6*7))"')
     expect(bobAfterMemory.output).toContain(`BOB-${bobAfterMemory.tag}-42`)

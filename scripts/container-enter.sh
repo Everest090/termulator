@@ -54,9 +54,11 @@ esac
 #   sandbox at its own process limit.
 # - RLIMIT_AS caps each process's virtual address space at the memory limit.
 #   The server also puts the sandbox in its own cgroup v2 memory.max cap when
-#   the host allows it; that cap covers all processes together. RLIMIT_AS stays
-#   as the per-process fallback and keeps single-process allocations bounded.
-#   The shared node wrapper runs Node.js in jitless mode so it fits under this cap.
+#   the host allows it; that cap covers all processes and tmpfs pages together.
+#   Without that cgroup, a host watchdog kills processes when the total memory
+#   of the process tree plus sandbox tmpfs passes the cap. RLIMIT_AS stays as
+#   the per-process fallback and keeps single-process allocations bounded. The
+#   shared node wrapper runs Node.js in jitless mode so it fits under this cap.
 # - RLIMIT_FSIZE caps each file at 10 MB, RLIMIT_CPU gives 60 seconds and core
 #   dumps are off.
 status=0

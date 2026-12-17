@@ -26,6 +26,10 @@ import {
   sandboxCgroups,
 } from './sandbox-cgroup'
 import {
+  startSandboxMemoryWatch,
+  type SandboxMemoryWatch,
+} from './sandbox-memory'
+import {
   pruneWorkspaces,
   restoreWorkspace,
   saveWorkspace,
@@ -41,8 +45,9 @@ const HOST_ENV = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: '/root' }
  * Local development runtime. Each container is a Linux namespace container
  * started from scripts/container-enter.sh. It shares a read-only base image
  * with a private tmpfs writable layer. Kernel limits cover disk, entries and
- * processes. Memory uses a per-sandbox cgroup cap when available and an
- * RLIMIT_AS cap per process as a fallback.
+ * processes. Memory uses a per-sandbox cgroup cap when available. The
+ * fallbacks are an RLIMIT_AS cap per process and a host memory watchdog for
+ * total process and tmpfs memory.
  */
 export class LocalContainerRuntime implements ContainerRuntime {
   readonly name = 'local'
@@ -164,9 +169,15 @@ export class LocalContainerRuntime implements ContainerRuntime {
       symlinkSync(join(liveRoot, 'root'), join(root, 'root'))
     } catch {}
     writeInstancePid(sessionId, proc.pid)
+    let memoryWatch: SandboxMemoryWatch | null = null
+    const stopMemoryWatch = () => {
+      memoryWatch?.stop()
+      memoryWatch = null
+    }
     let exited = false
     void proc.exited.then((code) => {
       exited = true
+      stopMemoryWatch()
       void releaseQuota()
       onExit(code)
     })
@@ -174,6 +185,7 @@ export class LocalContainerRuntime implements ContainerRuntime {
     let stopPromise: Promise<ContainerStopResult> | null = null
     const stop = (): Promise<ContainerStopResult> => {
       if (stopPromise) return stopPromise
+      stopMemoryWatch()
       stopPromise = withWorkspaceLock<ContainerStopResult>(workspaceId, async () => {
         active = false
         // Save while the sandbox root still belongs to a live container.
@@ -205,6 +217,12 @@ export class LocalContainerRuntime implements ContainerRuntime {
       })
       return stopPromise
     }
+    memoryWatch = memoryQuota
+      ? null
+      : startSandboxMemoryWatch({
+          pid: proc.pid,
+          instanceDir: instance,
+        })
 
     active = true
     for (const chunk of pending.splice(0)) onData(chunk)

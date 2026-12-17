@@ -23,16 +23,17 @@ bun run test       # end-to-end check of a real terminal session
 `bun run test` sets up the image if needed and runs `tests/e2e.test.ts`,
 `tests/workspace.test.ts`, `tests/workspace-store.test.ts`, `tests/files.test.ts`,
 `tests/runtime.test.ts`, `tests/managed-runtime.test.ts`, `tests/auth.test.ts`,
-`tests/races.test.ts`, `tests/observability.test.ts` and `tests/e2b-smoke.test.ts`.
-The E2B smoke test is skipped unless `E2B_SMOKE=1`. Set `E2B_API_KEY` too
-so the test can run.
+`tests/races.test.ts`, `tests/observability.test.ts`, `tests/sandbox-memory.test.ts`
+and `tests/e2b-smoke.test.ts`. The E2B smoke test is skipped unless
+`E2B_SMOKE=1`. Set `E2B_API_KEY` too so the test can run.
 The tests start their own server on a free port with separate instance and
 workspace folders and their own test allowlist and sign-in code, so they can
 run while the dev server is running. They sign in, start a session, run a
 command, check that host files and the network are hidden, and check that the
 container is stopped and its folder is removed on exit. They also check that
 per-sandbox process, memory and disk limits leave another session live, that
-memory uses a total cgroup cap when the host allows it, and that
+memory uses a total cgroup cap when the host allows it or a host watchdog
+when it does not, and that
 files in `/root` are saved for the same account, come back in the next
 session, stay separate for another account, recover after a server crash, and
 follow the workspace size limits. The workspace store test checks backup
@@ -56,7 +57,9 @@ session limit, API request limits and sign-in failure limits. The race test
 checks HTTP pending-start cancellation on
 sign-out, sign-in and session end, plus lock contention for upload, download,
 usage, save, prune and server shutdown. The sandbox-cgroup test checks cgroup
-setup, the fallback mode and the pre-attach process gate. The observability
+setup for memory, the fallback mode and the pre-attach process gate. The
+sandbox-memory test checks process-tree memory accounting, sandbox tmpfs
+accounting and the fallback memory watchdog. The observability
 test checks session and limit-stop audit events and counters, prune-removal
 events and counters, and HTTP sign-in failure logs and metrics.
 
@@ -115,10 +118,14 @@ shared use.
   stops the local shell process.
 - `src/server/sandbox-limits.ts` — the process, memory, disk and entry limits
   for one local sandbox. `scripts/container-enter.sh` applies them with kernel
-  limits and a tmpfs mount.
+  limits and a tmpfs mount, and a host watchdog adds a total memory cap when
+  cgroups are not usable.
 - `src/server/sandbox-cgroup.ts` — creates one cgroup v2 child per local
   sandbox with a total `memory.max` cap when the host lets the server write
   cgroups, and reports whether the fallback per-process limit is active.
+- `src/server/sandbox-memory.ts` — reads total host RSS for the sandbox process
+  tree and the used space of its tmpfs mounts. Without a memory cgroup, it
+  kills the largest processes when the total passes the memory cap.
 - `src/server/session-config.ts` — the global live session limit from
   `TERMINAL_MAX_SESSIONS`.
 - `src/server/e2b-runtime.ts` — the managed sandbox runtime. It uses the E2B
@@ -208,35 +215,37 @@ The server enforces these limits:
   anonymous access. Local development on the local runtime can run open. See
   "Sign-in allowlist" below.
 
-Each local sandbox also has its own resource limits. The kernel enforces them
-as hard caps instead of polling with a monitor:
+Each local sandbox also has its own resource limits. Kernel limits and tmpfs
+caps are hard caps. Memory uses one cgroup v2 cap per sandbox when available,
+or a host memory watchdog when not:
 
 - Processes and threads: 64 per sandbox. `RLIMIT_NPROC` is counted for each
   sandbox user namespace, so one sandbox cannot block forks in another. A fork
   past the limit fails with a resource error, and the shell can exit.
-- Memory: 512 MB total for one sandbox when cgroup v2 is available. The
-  server creates one cgroup per sandbox with `memory.max=512M` and
-  `memory.swap.max=0`, so all processes together cannot pass 512 MB. The tmpfs
-  files in `/root` and `/tmp` count toward this total. When the total reaches
-  the cap, the kernel OOM killer stops a process in the sandbox; the session
-  can continue if the shell survives.
+- Memory: 512 MB total for one sandbox, including writable tmpfs pages. With
+  cgroup v2, the server creates one cgroup per sandbox with `memory.max=512M`
+  and `memory.swap.max=0`, so all processes and tmpfs pages together cannot
+  pass 512 MB. When the total reaches the cap, the kernel OOM killer stops a
+  process in the sandbox; the session can continue if the shell survives.
+  Without a usable memory cgroup, a host watchdog every 50 ms sums host RSS
+  for the sandbox process tree and the used space of its tmpfs mounts. When
+  the total passes 512 MB, it kills the largest processes until the total is
+  under the cap. If the tmpfs alone passes the cap, it kills every sandbox
+  process. Like any polling fallback, memory can pass the cap briefly between
+  checks.
 - Each process also has `RLIMIT_AS=512M`, which caps its virtual address space.
   A large allocation fails with `MemoryError` or `ENOMEM` and the session can
   continue. The Node.js wrapper runs Node in jitless mode so it fits under
-  this cap. On hosts where the server cannot create a cgroup (for example, a
-  non-root server with a read-only or not-delegated cgroup folder), this
-  per-process cap is the only memory limit. Multiple processes can then use
-  more than 512 MB together.
+  this cap. The watchdog counts process memory across all processes together,
+  so many small processes cannot pass the total cap.
 - Disk: 256 MB and 20,000 entries for files added or changed in one sandbox.
   The writable layer is a tmpfs with `size=256M,nr_inodes=20000`, so writes
   fail with `ENOSPC` when it is full. The shared base image is mounted
   read-only below this layer, so it does not use each sandbox's 256 MB or
   20,000 entries. The limit covers all writable files in the sandbox,
   including `/root` and `/tmp`. The tmpfs uses memory while the sandbox runs,
-  and its pages count toward the 512 MB cgroup total when that quota is active.
-  Without the cgroup quota, the writable tmpfs is outside `RLIMIT_AS`, so a
-  full 256 MB writable layer can add up to 256 MB of RAM per sandbox on top of
-  process memory.
+  and its pages count toward the 512 MB total in both the cgroup cap and the
+  fallback watchdog.
 - Each process gets 60 seconds of CPU time and each file can be at most
   10 MB. Core dumps are off.
 
@@ -532,8 +541,10 @@ in `scripts/setup-rootfs.sh`.
 On a host where the server can write cgroup v2, it creates a `coding-terminal`
 folder in the cgroup mount and a child cgroup for each sandbox. Set
 `TERMINAL_SANDBOX_CGROUP_DIR` to an empty delegated cgroup folder to use a
-different location. `/api/health` reports `sandboxMemoryQuota` as `cgroup` or
-`per-process` so operators can see which limit is active.
+different location. When the server cannot write cgroups, local sandboxes use
+`RLIMIT_AS` plus the host memory watchdog for memory. `/api/health` reports
+`sandboxMemoryQuota` as `cgroup` or `per-process` so operators can see which
+limit is active.
 
 Set `TERMINAL_WORKSPACES_DIR` to use one workspace store from more than one
 server process. All processes must use the same folder. Lock entries live in a

@@ -33,9 +33,9 @@ run while the dev server is running. They sign in, start a session, run a
 command, check that host files and the network are hidden, and check that the
 container is stopped and its folder is removed on exit. They also check that
 per-sandbox process, memory, CPU and disk limits leave another session live,
-that memory and CPU use total cgroup caps when the host allows them or host
-watchdogs when they do not, that the watchdogs also work with cgroups turned
-off, and that
+that the clear stop messages work when a limit ends a session, that memory and
+CPU use total cgroup caps when the host allows them or host watchdogs when
+they do not, that the watchdogs also work with cgroups turned off, and that
 files in `/root` are saved for the same account, come back in the next
 session, stay separate for another account, recover after a server crash, and
 follow the workspace size limits. The workspace store test checks backup
@@ -274,10 +274,12 @@ sandbox tmpfs, which uses about 115 MB of RAM per session (about 1.15 GB at
 the default 10-session limit).
 
 When the kernel rejects an operation, the command gets the error and the
-session keeps running unless the shell exits. The server still tries to save
-`/root` if it is within the saved workspace limits. The writable tmpfs layer
-is removed when the sandbox stops; the container copies `/root` to the host before a
-normal exit, and a forced stop saves `/root` while the sandbox is alive.
+session keeps running unless the shell exits. When a limit ends the shell, the
+client shows the clear stop message for that limit. The server still tries to
+save `/root` if it is within the saved workspace limits. The writable tmpfs
+layer is removed when the sandbox stops; the container copies `/root` to the
+host before a normal exit, and a forced stop saves `/root` while the sandbox
+is alive.
 These limits guard against mistakes and simple abuse. They do not make a
 hardened sandbox.
 

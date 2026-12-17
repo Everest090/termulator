@@ -42,6 +42,8 @@ export type SandboxMemoryWatchOptions = {
   procRoot?: string
   statfs?: SandboxMemoryStatfs
   kill?: (pid: number, signal?: NodeJS.Signals | number) => unknown
+  /** Called after the watchdog kills a process to bring memory under the cap. */
+  onKill?: (pid: number) => void
 }
 
 export type SandboxMemoryWatch = {
@@ -239,6 +241,7 @@ export function startSandboxMemoryWatch(
           try {
             kill(proc.pid, 'SIGKILL')
             remaining -= proc.rssBytes
+            options.onKill?.(proc.pid)
           } catch {}
         }
       }

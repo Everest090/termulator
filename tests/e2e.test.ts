@@ -929,3 +929,64 @@ test('a sandbox session stops with a clear message at the CPU time cap', async (
     rmSync(tempRoot, { recursive: true, force: true })
   }
 })
+
+test('sessions stopped by process, memory and disk limits show clear messages', async () => {
+  if (!rootfsReady()) {
+    throw new Error(
+      'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
+    )
+  }
+
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-limit-messages-'))
+  const workspacesDir = join(tempRoot, 'workspaces')
+  const servers: SharedServer[] = []
+  const sockets: TerminalSocket[] = []
+  try {
+    const server = await startSharedStoreServer(tempRoot, workspacesDir, 'limit-messages', servers)
+    const cases = [
+      {
+        kind: 'process',
+        command:
+          "exec /bin/sh -c 'i=0; while [ $i -lt 90 ]; do sleep 30 & i=$((i+1)); done; wait'\r",
+        message:
+          'This session reached its process limit and was stopped. Your files in /root are saved.',
+      },
+      {
+        kind: 'memory',
+        command:
+          `i=1; while [ $i -le 12 ]; do dd if=/dev/zero of=/tmp/memfill$i bs=1M count=9 2>/dev/null; i=$((i+1)); done; exec python3 -c 'import time; x=bytearray(430*1024*1024); x[::4096]=b"X"*((len(x)+4095)//4096); time.sleep(30)'\r`,
+        message:
+          'This session reached its memory limit and was stopped. Your files in /root are saved.',
+      },
+      {
+        kind: 'disk',
+        command:
+          `i=1; while [ $i -le 30 ]; do dd if=/dev/zero of=/tmp/diskfill$i bs=1M count=9 2>/dev/null || break; i=$((i+1)); done; exec dd if=/dev/zero of=/root/next bs=1M count=9\r`,
+        message:
+          'This session reached its disk limit and was stopped. Your files in /root are saved.',
+      },
+    ]
+    for (const item of cases) {
+      const jar: CookieJar = new Map()
+      expect((await signIn(server.base, jar, 'alice@example.test')).status).toBe(200)
+      const socket = await openLiveSession(server, jar, sockets)
+      socket.ws.send(JSON.stringify({ type: 'input', data: item.command }))
+      const ended = await waitFor(
+        `${item.kind} limit stop message`,
+        () => socket.controls.find((m) => m.type === 'ended'),
+        25_000,
+      )
+      expect(ended).toEqual({ type: 'ended', message: item.message })
+      expect(await socket.closed).toEqual({ code: 1000, reason: 'limit' })
+    }
+  } finally {
+    for (const socket of sockets) socket.close()
+    for (const server of servers) {
+      try {
+        server.proc.kill('SIGKILL')
+      } catch {}
+      await server.proc.exited
+    }
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
+})

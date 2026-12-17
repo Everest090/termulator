@@ -1,4 +1,4 @@
-import { symlinkSync } from 'node:fs'
+import { readFileSync, symlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
   baseHomeDir,
@@ -26,6 +26,7 @@ import {
   sandboxCgroups,
 } from './sandbox-cgroup'
 import { startSandboxCpuWatch, type SandboxCpuWatch } from './sandbox-cpu'
+import type { SandboxLimitKind } from './sandbox-limits'
 import {
   startSandboxMemoryWatch,
   type SandboxMemoryWatch,
@@ -41,6 +42,16 @@ import { defaultWorkspacesDir } from './workspace-store'
 
 /** Minimal environment for the host-side launcher, not for the container shell. */
 const HOST_ENV = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: '/root' }
+const LIMIT_EXIT_WINDOW_MS = 3_000
+
+function cgroupOomKilled(path: string): boolean {
+  try {
+    const raw = readFileSync(join(path, 'memory.events'), 'utf8')
+    return /^oom_kill\s+[1-9]\d*\s*$/m.test(raw)
+  } catch {
+    return false
+  }
+}
 
 /**
  * Local development runtime. Each container is a Linux namespace container
@@ -112,6 +123,21 @@ export class LocalContainerRuntime implements ContainerRuntime {
     }
 
     let active = false
+    let processLimitSeenAt = 0
+    let memoryLimitSeenAt = 0
+    let diskLimitSeenAt = 0
+    let limitOutputTail = ''
+    const observeLimitOutput = (data: Uint8Array) => {
+      if (data.byteLength === 0) return
+      const text = Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString(
+        'latin1',
+      )
+      const window = limitOutputTail + text
+      const now = Date.now()
+      if (window.includes("can't fork")) processLimitSeenAt = now
+      if (window.includes('No space left on device')) diskLimitSeenAt = now
+      limitOutputTail = window.slice(-128)
+    }
     const pending: Uint8Array[] = []
     let terminal: Bun.Terminal
     try {
@@ -120,6 +146,7 @@ export class LocalContainerRuntime implements ContainerRuntime {
         cols,
         rows,
         data: (_term, data) => {
+          observeLimitOutput(data)
           if (active) onData(data)
           else pending.push(data)
         },
@@ -219,6 +246,9 @@ export class LocalContainerRuntime implements ContainerRuntime {
       : startSandboxMemoryWatch({
           pid: proc.pid,
           instanceDir: instance,
+          onKill: () => {
+            memoryLimitSeenAt = Date.now()
+          },
         })
     cpuWatch = startSandboxCpuWatch({
       pid: proc.pid,
@@ -236,10 +266,33 @@ export class LocalContainerRuntime implements ContainerRuntime {
         })
       },
     })
-    void proc.exited.then((code) => {
+    void proc.exited.then(async (code) => {
       exited = true
       stopWatches()
+      const oomKilled = code === 137 && quota ? cgroupOomKilled(quota.path) : false
       void releaseQuota()
+      const recent = (at: number, now: number) =>
+        at > 0 && now - at < LIMIT_EXIT_WINDOW_MS
+      const classify = (): SandboxLimitKind | null => {
+        const now = Date.now()
+        if (code === 153) return 'disk'
+        if (code === 137 && (oomKilled || recent(memoryLimitSeenAt, now))) {
+          return 'memory'
+        }
+        if (code === 2 && recent(processLimitSeenAt, now)) return 'process'
+        if (code !== 0 && recent(diskLimitSeenAt, now)) return 'disk'
+        return null
+      }
+      let limit = classify()
+      if (!limit && code !== 0) {
+        // Give the last terminal output a moment to arrive before classifying.
+        await Bun.sleep(10)
+        limit = classify()
+      }
+      if (limit && onLimit) {
+        onLimit(limit)
+        return
+      }
       onExit(code)
     })
 

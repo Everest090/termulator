@@ -96,6 +96,7 @@ test('fallback memory watchdog kills the largest process when total memory passe
       `61 48 0:36 / ${instanceDir}/upper rw - tmpfs tmpfs rw\n`,
     )
     const killed: number[] = []
+    const notified: number[] = []
     const watch = startSandboxMemoryWatch({
       pid: 100,
       instanceDir,
@@ -107,12 +108,16 @@ test('fallback memory watchdog kills the largest process when total memory passe
         killed.push(pid)
         rmSync(join(proc, String(pid)), { recursive: true, force: true })
       },
+      onKill: (pid) => {
+        notified.push(pid)
+      },
     })
     try {
       const deadline = Date.now() + 2_000
       while (killed.length === 0 && Date.now() < deadline) await sleep(10)
       await sleep(40)
       expect(killed).toEqual([102])
+      expect(notified).toEqual([102])
     } finally {
       watch.stop()
     }

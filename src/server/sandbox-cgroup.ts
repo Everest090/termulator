@@ -87,6 +87,13 @@ function prepareManager(path: string, controllers: string): ManagerInfo | null {
 }
 
 function detectManager(options: SandboxMemoryQuotaOptions): ManagerInfo | null {
+  if (
+    options.managerDir === undefined &&
+    options.mountRoot === undefined &&
+    process.env.TERMINAL_DISABLE_SANDBOX_CGROUPS === '1'
+  ) {
+    return null
+  }
   const configured =
     options.managerDir ?? process.env.TERMINAL_SANDBOX_CGROUP_DIR?.trim()
   if (configured) {

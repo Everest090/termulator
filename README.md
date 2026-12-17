@@ -34,7 +34,8 @@ command, check that host files and the network are hidden, and check that the
 container is stopped and its folder is removed on exit. They also check that
 per-sandbox process, memory, CPU and disk limits leave another session live,
 that memory and CPU use total cgroup caps when the host allows them or host
-watchdogs when they do not, and that
+watchdogs when they do not, that the watchdogs also work with cgroups turned
+off, and that
 files in `/root` are saved for the same account, come back in the next
 session, stay separate for another account, recover after a server crash, and
 follow the workspace size limits. The workspace store test checks backup
@@ -559,7 +560,9 @@ different location. When the server cannot write cgroups, local sandboxes use
 watchdog for CPU. `/api/health` reports `sandboxMemoryQuota` and
 `sandboxCpuQuota` as `cgroup` or `per-process`, and reports
 `sandboxMaxCpuSeconds` and `sandboxMaxCpuPercent`, so operators can see which
-limits are active.
+limits are active. Set `TERMINAL_DISABLE_SANDBOX_CGROUPS=1` to make the server
+ignore cgroups and use the host watchdogs. The end-to-end test uses this
+switch to test the fallback paths.
 
 Set `TERMINAL_WORKSPACES_DIR` to use one workspace store from more than one
 server process. All processes must use the same folder. Lock entries live in a

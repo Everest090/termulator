@@ -115,6 +115,20 @@ test('sandbox cgroup manager uses a delegated folder and falls back cleanly', ()
   }
 })
 
+test('sandbox cgroup manager uses the per-process fallback when cgroups are disabled', () => {
+  const previous = process.env.TERMINAL_DISABLE_SANDBOX_CGROUPS
+  process.env.TERMINAL_DISABLE_SANDBOX_CGROUPS = '1'
+  try {
+    const manager = new SandboxMemoryQuotaManager()
+    expect(manager.mode).toBe('per-process')
+    expect(manager.cpuMode).toBe('per-process')
+    expect(manager.create('disabled-id')).toBeNull()
+  } finally {
+    if (previous === undefined) delete process.env.TERMINAL_DISABLE_SANDBOX_CGROUPS
+    else process.env.TERMINAL_DISABLE_SANDBOX_CGROUPS = previous
+  }
+})
+
 test('gated command waits for the server to attach its process', async () => {
   const proc = Bun.spawn(gatedCommand(['/bin/echo', 'ready']), {
     stdout: 'pipe',

@@ -473,7 +473,7 @@ test('per-user and per-IP limits block extra live sessions and release them when
   }
 })
 
-test('per-sandbox process, memory, CPU and disk limits are caps and leave another live', async () => {
+async function runSandboxLimits(disableCgroups: boolean): Promise<void> {
   if (!rootfsReady()) {
     throw new Error(
       'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
@@ -496,6 +496,7 @@ test('per-sandbox process, memory, CPU and disk limits are caps and leave anothe
       PORT: String(port),
       TERMINAL_INSTANCES_DIR: instancesDir,
       TERMINAL_WORKSPACES_DIR: workspacesDir,
+      TERMINAL_DISABLE_SANDBOX_CGROUPS: disableCgroups ? '1' : '0',
     },
     stdout: 'ignore',
     stderr: 'ignore',
@@ -532,8 +533,13 @@ test('per-sandbox process, memory, CPU and disk limits are caps and leave anothe
     expect(health.sandboxMaxCpuSeconds).toBe(SANDBOX_MAX_CPU_SECONDS)
     expect(health.sandboxMaxCpuPercent).toBe(SANDBOX_MAX_CPU_PERCENT)
     expect(health.sandboxMaxDiskBytes).toBe(SANDBOX_MAX_DISK_BYTES)
-    expect(['cgroup', 'per-process']).toContain(health.sandboxMemoryQuota)
-    expect(['cgroup', 'per-process']).toContain(health.sandboxCpuQuota)
+    if (disableCgroups) {
+      expect(health.sandboxMemoryQuota).toBe('per-process')
+      expect(health.sandboxCpuQuota).toBe('per-process')
+    } else {
+      expect(['cgroup', 'per-process']).toContain(health.sandboxMemoryQuota)
+      expect(['cgroup', 'per-process']).toContain(health.sandboxCpuQuota)
+    }
 
     const openLive = async (jar: CookieJar): Promise<TerminalSocket> => {
       const socket = await connectSocket(base, port, jar)
@@ -671,6 +677,14 @@ test('per-sandbox process, memory, CPU and disk limits are caps and leave anothe
     await serverProc.exited
     rmSync(tempRoot, { recursive: true, force: true })
   }
+}
+
+test('per-sandbox process, memory, CPU and disk limits are caps and leave another live', async () => {
+  await runSandboxLimits(false)
+})
+
+test('per-sandbox limits use memory and CPU watchdog fallbacks and leave another live', async () => {
+  await runSandboxLimits(true)
 })
 
 type SharedServer = {

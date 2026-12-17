@@ -18,10 +18,11 @@ export const SANDBOX_CPU_WATCHDOG_INTERVAL_MS = 50
 /** How much CPU time the fallback may burst before it kills over-limit processes. */
 export const SANDBOX_CPU_FALLBACK_BURST_MS = 100
 
-export type SandboxLimitKind = 'process' | 'memory' | 'disk'
+export type SandboxLimitKind = 'process' | 'memory' | 'cpu' | 'disk'
 
 export const SANDBOX_LIMIT_MESSAGES: Record<SandboxLimitKind, string> = {
   process: 'This session reached its process limit and was stopped.',
   memory: 'This session reached its memory limit and was stopped.',
+  cpu: 'This session reached its CPU limit and was stopped.',
   disk: 'This session reached its disk limit and was stopped.',
 }

@@ -235,6 +235,27 @@ test('SessionManager starts, writes to, resizes and stops containers through the
   expect(manager.count()).toBe(0)
 })
 
+test('a sandbox CPU limit stop sends a clear message and ends the session', async () => {
+  const runtime = new FakeRuntime()
+  const manager = new SessionManager(runtime)
+  const ws = new FakeSocket()
+  await manager.attach(sid(1), wid(1), '203.0.113.10', ws, 'alice@example.test')
+  expect(ws.controls()).toContainEqual(expect.objectContaining({ type: 'ready' }))
+
+  runtime.lastStartOptions!.onLimit!('cpu')
+  const ended = await waitFor('CPU limit ended message', () =>
+    ws.controls().find((m) => m.type === 'ended'),
+  )
+  expect(ended).toEqual({
+    type: 'ended',
+    message:
+      'This session reached its CPU limit and was stopped. Your files in /root are saved.',
+  })
+  expect(ws.closed).toEqual({ code: 1000, reason: 'limit' })
+  await waitFor('session removal after CPU limit', () => manager.count() === 0)
+  await manager.shutdown()
+})
+
 test('live session limits apply per browser workspace and per IP address', async () => {
   const runtime = new FakeRuntime()
   const manager = new SessionManager(runtime)

@@ -33,6 +33,7 @@ const SESSION_REJECTED_REASONS: SessionRejectedReason[] = [
 const LIMIT_STOP_KINDS: LimitStopKind[] = [
   'process',
   'memory',
+  'cpu',
   'disk',
   'output',
   'pending-output',

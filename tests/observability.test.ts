@@ -149,6 +149,7 @@ test('session logs and counters cover starts, ends, limit stops and rejections',
     byKind: {
       process: 0,
       memory: 1,
+      cpu: 0,
       disk: 0,
       output: 0,
       'pending-output': 0,

@@ -14,6 +14,7 @@ export type SessionEndReason =
 export type LimitStopKind =
   | 'process'
   | 'memory'
+  | 'cpu'
   | 'disk'
   | 'output'
   | 'pending-output'

@@ -478,9 +478,10 @@ Operators can diagnose abuse and capacity from audit events and counters:
   folder when it is missing.
 - `/api/metrics` returns JSON counters for one server process. It reports
   active and starting sessions, the session limit, starts and ends by reason,
-  rejected starts by reason, limit stops by kind (`process`, `memory`, `disk`,
-  `output`, `pending-output`, `start-timeout` and `session-time`), workspace
-  prune removals by reason with bytes removed, and sign-in failures by reason.
+  rejected starts by reason, limit stops by kind (`process`, `memory`, `cpu`,
+  `disk`, `output`, `pending-output`, `start-timeout` and `session-time`),
+  workspace prune removals by reason with bytes removed, and sign-in failures
+  by reason.
   Counters have fixed labels and do not include emails or IPs. Like
   `/api/health`, this route needs no cookie; restrict it at a reverse proxy if
   needed.

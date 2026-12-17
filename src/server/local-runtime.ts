@@ -77,7 +77,7 @@ export class LocalContainerRuntime implements ContainerRuntime {
   }
 
   async start(options: ContainerStartOptions): Promise<ContainerSession> {
-    const { sessionId, workspaceId, cols, rows, onData, onExit, signal } = options
+    const { sessionId, workspaceId, cols, rows, onData, onExit, onLimit, signal } = options
     throwIfAborted(signal)
     const root = createInstance(sessionId)
     const instance = dirname(root)
@@ -224,6 +224,10 @@ export class LocalContainerRuntime implements ContainerRuntime {
       pid: proc.pid,
       cgroupPath: quota?.cpu ? quota.path : null,
       onExceeded: () => {
+        if (onLimit) {
+          onLimit('cpu')
+          return
+        }
         // Stop through the normal path so the workspace is saved first.
         void stop().catch(() => {
           try {

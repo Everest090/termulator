@@ -1,14 +1,13 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { workspaceIdForEmail } from '../src/server/auth'
 import { projectRoot, rootfsReady } from '../src/server/container'
+import { MAX_REQUESTS_PER_USER } from '../src/server/limits'
 import {
   SANDBOX_MAX_DISK_BYTES,
   SANDBOX_MAX_MEMORY_BYTES,
   SANDBOX_MAX_PROCESSES,
 } from '../src/server/sandbox-limits'
-import { withWorkspaceLock } from '../src/server/workspace-lock'
 import type { ServerMessage } from '../src/shared/types'
 import {
   absorbCookies,
@@ -638,166 +637,182 @@ test('per-sandbox process, memory and disk limits are kernel caps and leave anot
   }
 })
 
-test('two servers share a workspace store and save the same account at once', async () => {
+type SharedServer = {
+  base: string
+  port: number
+  proc: ReturnType<typeof Bun.spawn>
+  instancesDir: string
+}
+
+async function startSharedStoreServer(
+  tempRoot: string,
+  workspacesDir: string,
+  name: string,
+  servers: SharedServer[],
+  envOverrides: Record<string, string> = {},
+): Promise<SharedServer> {
+  const port = await freePort()
+  const instancesDir = join(tempRoot, `instances-${name}`)
+  const base = `http://127.0.0.1:${port}`
+  const proc = Bun.spawn([process.execPath, 'src/server/index.ts'], {
+    cwd: projectRoot,
+    env: {
+      ...process.env,
+      ...authTestEnv(),
+      ...envOverrides,
+      PORT: String(port),
+      TERMINAL_INSTANCES_DIR: instancesDir,
+      TERMINAL_WORKSPACES_DIR: workspacesDir,
+    },
+    stdout: 'ignore',
+    stderr: 'ignore',
+  })
+  await waitFor(
+    `${name} server health`,
+    async () => {
+      try {
+        const response = await fetch(`${base}/api/health`)
+        if (!response.ok) return false
+        const data = (await response.json()) as {
+          ok?: boolean
+          containerImageReady?: boolean
+        }
+        return Boolean(data.ok && data.containerImageReady)
+      } catch {
+        return false
+      }
+    },
+    10_000,
+  )
+  const server = { base, port, proc, instancesDir }
+  servers.push(server)
+  return server
+}
+
+async function openLiveSession(
+  server: SharedServer,
+  jar: CookieJar,
+  sockets: TerminalSocket[],
+): Promise<TerminalSocket> {
+  const socket = await connectSocket(server.base, server.port, jar)
+  sockets.push(socket)
+  const started = await waitForStart(socket)
+  if (!started.ok) throw new Error(`Session did not start: ${started.message}`)
+  await waitFor('shell prompt', () => socket.output().includes('dev@box:'), 15_000)
+  return socket
+}
+
+test('two servers share live session limits and rate limits', async () => {
   if (!rootfsReady()) {
     throw new Error(
       'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
     )
   }
 
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-shared-store-'))
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-shared-limits-'))
   const workspacesDir = join(tempRoot, 'workspaces')
-  const servers: {
-    base: string
-    port: number
-    proc: ReturnType<typeof Bun.spawn>
-    instancesDir: string
-  }[] = []
+  const servers: SharedServer[] = []
   const sockets: TerminalSocket[] = []
-  let releaseExternalLock: (() => void) | null = null
-  let externalLock: Promise<void> | null = null
-
-  const startServer = async (name: string) => {
-    const port = await freePort()
-    const instancesDir = join(tempRoot, `instances-${name}`)
-    const base = `http://127.0.0.1:${port}`
-    const proc = Bun.spawn([process.execPath, 'src/server/index.ts'], {
-      cwd: projectRoot,
-      env: {
-        ...process.env,
-        ...authTestEnv(),
-        PORT: String(port),
-        TERMINAL_INSTANCES_DIR: instancesDir,
-        TERMINAL_WORKSPACES_DIR: workspacesDir,
-      },
-      stdout: 'ignore',
-      stderr: 'ignore',
-    })
-    await waitFor(
-      `${name} server health`,
-      async () => {
-        try {
-          const response = await fetch(`${base}/api/health`)
-          if (!response.ok) return false
-          const data = (await response.json()) as {
-            ok?: boolean
-            containerImageReady?: boolean
-          }
-          return Boolean(data.ok && data.containerImageReady)
-        } catch {
-          return false
-        }
-      },
-      10_000,
-    )
-    const server = { base, port, proc, instancesDir }
-    servers.push(server)
-    return server
-  }
-
   try {
-    const first = await startServer('first')
-    const second = await startServer('second')
+    const first = await startSharedStoreServer(tempRoot, workspacesDir, 'first', servers)
+    const second = await startSharedStoreServer(tempRoot, workspacesDir, 'second', servers)
 
-    const openLive = async (server: { base: string; port: number }) => {
-      const jar: CookieJar = new Map()
-      expect((await signIn(server.base, jar, 'alice@example.test')).status).toBe(200)
-      const socket = await connectSocket(server.base, server.port, jar)
-      sockets.push(socket)
-      const started = await waitForStart(socket)
-      if (!started.ok) throw new Error(`Session did not start: ${started.message}`)
-      await waitFor('shell prompt', () => socket.output().includes('dev@box:'), 15_000)
-      return socket
-    }
-    const firstSession = await openLive(first)
-    const secondSession = await openLive(second)
+    const aliceJar: CookieJar = new Map()
+    expect((await signIn(first.base, aliceJar, 'alice@example.test')).status).toBe(200)
+    const firstSession = await openLiveSession(first, aliceJar, sockets)
 
-    const writeMarker = async (
-      socket: TerminalSocket,
-      marker: 'A' | 'B',
-      filename: string,
-    ) => {
-      socket.ws.send(
-        JSON.stringify({
-          type: 'input',
-          data: `printf '${marker}\\n' > owner.txt; printf '${marker}\\n' > ${filename}; echo READY-${marker}\r`,
-        }),
-      )
-      await waitFor(`marker ${marker}`, () => socket.output().includes(`READY-${marker}`), 10_000)
-    }
-    await Promise.all([
-      writeMarker(firstSession, 'A', 'from-first.txt'),
-      writeMarker(secondSession, 'B', 'from-second.txt'),
-    ])
-
-    // Hold the shared lock from a third process, then let both servers reach
-    // their save path and wait. Releasing it makes both saves race for the lock.
-    const workspaceId = workspaceIdForEmail('alice@example.test')
-    const lockStarted = Promise.withResolvers<void>()
-    const lockGate = Promise.withResolvers<void>()
-    releaseExternalLock = lockGate.resolve
-    externalLock = withWorkspaceLock(
-      workspaceId,
-      async () => {
-        lockStarted.resolve()
-        await lockGate.promise
-      },
-      workspacesDir,
-    )
-    await lockStarted.promise
+    // The same account cannot start a second live session on the other server.
+    const rejected = await connectSocket(second.base, second.port, aliceJar)
+    sockets.push(rejected)
+    const rejectedStart = await waitForStart(rejected)
+    expect(rejectedStart.ok).toBe(false)
+    if (!rejectedStart.ok) expect(rejectedStart.message).toContain('already has a live session')
 
     firstSession.ws.send(JSON.stringify({ type: 'input', data: 'exit 0\r' }))
-    secondSession.ws.send(JSON.stringify({ type: 'input', data: 'exit 0\r' }))
-    await waitFor(
-      'both shells to save locally',
-      () =>
-        existsSync(join(first.instancesDir, firstSession.sessionId, 'save', 'root', 'owner.txt')) &&
-        existsSync(join(second.instancesDir, secondSession.sessionId, 'save', 'root', 'owner.txt')),
-      10_000,
-    )
-    await sleep(150)
-    expect(firstSession.controls.some((m) => m.type === 'exit')).toBe(false)
-    expect(secondSession.controls.some((m) => m.type === 'exit')).toBe(false)
+    await waitFor('first exit', () => firstSession.controls.find((m) => m.type === 'exit'), 15_000)
+    const onSecond = await openLiveSession(second, aliceJar, sockets)
+    onSecond.close()
 
-    releaseExternalLock()
-    releaseExternalLock = null
-    const exits = await Promise.all([firstSession, secondSession].map((socket) =>
-      waitFor('exit message', () =>
-        socket.controls.find(
-          (m): m is Extract<ServerMessage, { type: 'exit' }> => m.type === 'exit',
-        ),
-        15_000,
-      ),
-    ))
-    for (const exit of exits) {
-      expect(exit.code).toBe(0)
-      expect(exit.workspaceError).toBeUndefined()
+    // API request limits are shared by both servers.
+    const bobJar: CookieJar = new Map()
+    expect((await signIn(first.base, bobJar, 'bob@example.test')).status).toBe(200)
+    for (let i = 0; i < MAX_REQUESTS_PER_USER; i++) {
+      const server = i % 2 === 0 ? first : second
+      const response = await fetch(`${server.base}/api/session`, {
+        headers: { Cookie: cookieHeader(bobJar) },
+      })
+      expect(response.status).toBe(200)
+      await response.arrayBuffer()
     }
-    await externalLock
-    externalLock = null
+    const limited = await fetch(`${second.base}/api/session`, {
+      headers: { Cookie: cookieHeader(bobJar) },
+    })
+    expect(limited.status).toBe(429)
+    expect(limited.headers.get('Retry-After')).toBeTruthy()
+    await limited.arrayBuffer()
 
-    const savedRoot = join(workspacesDir, workspaceId, 'root')
-    expect(readFileSync(join(savedRoot, 'hello.py'), 'utf8')).toContain('hello')
-    const owner = readFileSync(join(savedRoot, 'owner.txt'), 'utf8').trim()
-    expect(['A', 'B']).toContain(owner)
-    const hasFirst = existsSync(join(savedRoot, 'from-first.txt'))
-    const hasSecond = existsSync(join(savedRoot, 'from-second.txt'))
-    expect(hasFirst !== hasSecond).toBe(true)
-    if (owner === 'A') {
-      expect(hasFirst).toBe(true)
-      expect(readFileSync(join(savedRoot, 'from-first.txt'), 'utf8')).toBe('A\n')
-    } else {
-      expect(hasSecond).toBe(true)
-      expect(readFileSync(join(savedRoot, 'from-second.txt'), 'utf8')).toBe('B\n')
+    // Sign-in failure limits are shared by both servers.
+    for (let i = 0; i < 3; i++) {
+      const failed = await signIn(first.base, new Map(), 'bob@example.test', `wrong-a-${i}`)
+      expect(failed.status).toBe(401)
+      await failed.arrayBuffer()
     }
-    expect(
-      readdirSync(workspacesDir).filter(
-        (name) => name.startsWith('.tmp-') || name.startsWith('.old-'),
-      ),
-    ).toEqual([])
+    for (let i = 0; i < 2; i++) {
+      const failed = await signIn(second.base, new Map(), 'bob@example.test', `wrong-b-${i}`)
+      expect(failed.status).toBe(401)
+      await failed.arrayBuffer()
+    }
+    const blocked = await signIn(second.base, new Map(), 'bob@example.test')
+    expect(blocked.status).toBe(429)
+    await blocked.arrayBuffer()
   } finally {
-    releaseExternalLock?.()
-    await externalLock?.catch(() => {})
+    for (const socket of sockets) socket.close()
+    for (const server of servers) {
+      try {
+        server.proc.kill('SIGKILL')
+      } catch {}
+      await server.proc.exited
+    }
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
+})
+
+test('two servers share the global live session limit', async () => {
+  if (!rootfsReady()) {
+    throw new Error(
+      'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
+    )
+  }
+
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-shared-capacity-'))
+  const workspacesDir = join(tempRoot, 'workspaces')
+  const servers: SharedServer[] = []
+  const sockets: TerminalSocket[] = []
+  try {
+    const first = await startSharedStoreServer(tempRoot, workspacesDir, 'first', servers, {
+      TERMINAL_MAX_SESSIONS: '1',
+    })
+    const second = await startSharedStoreServer(tempRoot, workspacesDir, 'second', servers, {
+      TERMINAL_MAX_SESSIONS: '1',
+    })
+
+    const aliceJar: CookieJar = new Map()
+    expect((await signIn(first.base, aliceJar, 'alice@example.test')).status).toBe(200)
+    const firstSession = await openLiveSession(first, aliceJar, sockets)
+
+    const bobJar: CookieJar = new Map()
+    expect((await signIn(second.base, bobJar, 'bob@example.test')).status).toBe(200)
+    const rejected = await connectSocket(second.base, second.port, bobJar)
+    sockets.push(rejected)
+    const rejectedStart = await waitForStart(rejected)
+    expect(rejectedStart.ok).toBe(false)
+    if (!rejectedStart.ok) expect(rejectedStart.message).toContain('All terminal slots are busy')
+
+    firstSession.ws.send(JSON.stringify({ type: 'input', data: 'exit 0\r' }))
+    await waitFor('first exit', () => firstSession.controls.find((m) => m.type === 'exit'), 15_000)
+    const onSecond = await openLiveSession(second, bobJar, sockets)
+    onSecond.close()
+  } finally {
     for (const socket of sockets) socket.close()
     for (const server of servers) {
       try {

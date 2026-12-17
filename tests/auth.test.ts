@@ -1,5 +1,6 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   AllowlistAuth,
@@ -13,6 +14,7 @@ import {
   MAX_REQUESTS_PER_USER,
   MAX_SIGN_IN_FAILURES_PER_EMAIL,
   RateLimiter,
+  SharedLimitStore,
 } from '../src/server/limits'
 import { isLoopbackHost, resolveListenHost } from '../src/server/listen'
 import {
@@ -151,39 +153,71 @@ test('AllowlistAuth checks allowlist emails, code and signed tokens', () => {
   )
 })
 
-test('RateLimiter enforces sliding windows, records and resets', () => {
+test('RateLimiter enforces sliding windows, records and resets', async () => {
   let now = 1_000
   const limiter = new RateLimiter(2, 1_000, () => now)
-  expect(limiter.take('a')).toBe(true)
-  expect(limiter.take('a')).toBe(true)
-  expect(limiter.take('a')).toBe(false)
-  expect(limiter.canUse('a')).toBe(false)
-  expect(limiter.retryAfterSeconds('a')).toBe(1)
-  limiter.reset('a')
-  expect(limiter.canUse('a')).toBe(true)
+  expect(await limiter.take('a')).toBe(true)
+  expect(await limiter.take('a')).toBe(true)
+  expect(await limiter.take('a')).toBe(false)
+  expect(await limiter.canUse('a')).toBe(false)
+  expect(await limiter.retryAfterSeconds('a')).toBe(1)
+  await limiter.reset('a')
+  expect(await limiter.canUse('a')).toBe(true)
 
-  limiter.record('b')
-  limiter.record('b')
-  expect(limiter.canUse('b')).toBe(false)
+  await limiter.record('b')
+  await limiter.record('b')
+  expect(await limiter.canUse('b')).toBe(false)
   now += 1_000
-  expect(limiter.canUse('b')).toBe(true)
-  expect(limiter.retryAfterSeconds('b')).toBe(0)
+  expect(await limiter.canUse('b')).toBe(true)
+  expect(await limiter.retryAfterSeconds('b')).toBe(0)
 
-  expect(limiter.take('c')).toBe(true)
+  expect(await limiter.take('c')).toBe(true)
   now += 500
-  expect(limiter.take('c')).toBe(true)
-  expect(limiter.retryAfterSeconds('c')).toBe(1)
-  limiter.prune(now + 1_000)
-  expect(limiter.canUse('c')).toBe(true)
+  expect(await limiter.take('c')).toBe(true)
+  expect(await limiter.retryAfterSeconds('c')).toBe(1)
+  await limiter.prune(now + 1_000)
+  expect(await limiter.canUse('c')).toBe(true)
 
   // Extra recorded hits wait for enough old hits to expire to get under the limit.
   const over = new RateLimiter(2, 4_000, () => now)
-  over.record('d')
+  await over.record('d')
   now += 1_000
-  over.record('d')
+  await over.record('d')
   now += 1_000
-  over.record('d')
-  expect(over.retryAfterSeconds('d')).toBe(3)
+  await over.record('d')
+  expect(await over.retryAfterSeconds('d')).toBe(3)
+})
+
+test('shared RateLimiter enforces sliding windows across stores', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'coding-terminal-rate-limits-'))
+  try {
+    let now = 1_000
+    const firstStore = new SharedLimitStore(dir)
+    const secondStore = new SharedLimitStore(dir)
+    const first = new RateLimiter(2, 1_000, () => now, {
+      store: firstStore,
+      name: 'api-user',
+    })
+    const second = new RateLimiter(2, 1_000, () => now, {
+      store: secondStore,
+      name: 'api-user',
+    })
+    expect(await first.take('key')).toBe(true)
+    expect(await second.take('key')).toBe(true)
+    expect(await first.take('key')).toBe(false)
+    expect(await second.canUse('key')).toBe(false)
+    expect(await second.retryAfterSeconds('key')).toBe(1)
+    now += 1_000
+    expect(await second.canUse('key')).toBe(true)
+
+    await first.record('other')
+    await second.record('other')
+    expect(await first.canUse('other')).toBe(false)
+    await second.reset('other')
+    expect(await first.canUse('other')).toBe(true)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('open local development listens on loopback unless TERMINAL_HOST overrides it', () => {

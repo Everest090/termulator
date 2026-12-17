@@ -1,4 +1,9 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { projectRoot } from '../src/server/container'
 import {
   MAX_LIVE_SESSIONS_PER_IP,
   MAX_LIVE_SESSIONS_PER_USER,
@@ -6,7 +11,9 @@ import {
   MAX_STARTS_PER_USER,
   normalizeClientIp,
   SessionLimiter,
+  SharedLimitStore,
   START_WINDOW_MS,
+  type LimitResult,
 } from '../src/server/limits'
 import type {
   ContainerRuntime,
@@ -578,6 +585,32 @@ test('a pending start times out, aborts and stops its container', async () => {
   await manager.shutdown()
 })
 
+test('cancelling a start while a shared limit check waits releases its slot', async () => {
+  const runtime = new FakeRuntime()
+  let resolveReserve!: (result: LimitResult) => void
+  let released = 0
+  const limiter = {
+    reserve: () =>
+      new Promise<LimitResult>((resolve) => {
+        resolveReserve = resolve
+      }),
+    prune: () => {},
+  } as unknown as SessionLimiter
+  const manager = new SessionManager(runtime, limiter)
+  const ws = new FakeSocket()
+  const attaching = manager.attach(sid(1), wid(1), '203.0.113.41', ws, 'alice@example.test')
+
+  await manager.endSession(sid(1), 'stopped', 'You signed out.', wid(1))
+  resolveReserve({ ok: true, release: () => { released++ } })
+  await attaching
+
+  expect(released).toBe(1)
+  expect(runtime.startCalls).toBe(0)
+  expect(ws.controls()).toContainEqual({ type: 'ended', message: 'You signed out.' })
+  expect(ws.closed).toEqual({ code: 1000, reason: 'stopped' })
+  await manager.shutdown()
+})
+
 test('pending output is capped before the session is ready', async () => {
   const runtime = new FakeRuntime()
   let releaseStart!: () => void
@@ -669,64 +702,182 @@ test('shutdown cancels pending starts and waits for their containers to stop', a
   expect(late.closed).toEqual({ code: 1013, reason: 'Shutdown' })
 })
 
-test('SessionLimiter enforces live slots and start windows', () => {
+test('SessionLimiter enforces live slots and start windows', async () => {
   let now = 1_000_000
   const limiter = new SessionLimiter(() => now)
 
-  const first = limiter.reserve('user-a', '198.51.100.1')
+  const first = await limiter.reserve('user-a', '198.51.100.1')
   expect(first.ok).toBe(true)
   if (first.ok) {
-    const second = limiter.reserve('user-a', '198.51.100.2')
+    const second = await limiter.reserve('user-a', '198.51.100.2')
     expect(second.ok).toBe(false)
-    first.release()
-    first.release() // repeated release is safe
+    await first.release()
+    await first.release() // repeated release is safe
   }
-  const again = limiter.reserve('user-a', '198.51.100.1')
+  const again = await limiter.reserve('user-a', '198.51.100.1')
   expect(again.ok).toBe(true)
-  if (again.ok) again.release()
+  if (again.ok) await again.release()
 
   // Live limit per IP.
-  const a = limiter.reserve('ip-user-a', '198.51.100.9')
-  const b = limiter.reserve('ip-user-b', '198.51.100.9')
-  const c = limiter.reserve('ip-user-c', '198.51.100.9')
+  const a = await limiter.reserve('ip-user-a', '198.51.100.9')
+  const b = await limiter.reserve('ip-user-b', '198.51.100.9')
+  const c = await limiter.reserve('ip-user-c', '198.51.100.9')
   expect(a.ok).toBe(true)
   expect(b.ok).toBe(true)
   expect(c.ok).toBe(false)
-  if (a.ok) a.release()
-  const d = limiter.reserve('ip-user-c', '198.51.100.9')
+  if (a.ok) await a.release()
+  const d = await limiter.reserve('ip-user-c', '198.51.100.9')
   expect(d.ok).toBe(true)
-  if (b.ok) b.release()
-  if (d.ok) d.release()
+  if (b.ok) await b.release()
+  if (d.ok) await d.release()
 
   // Start rate per user.
   let userLimiter = new SessionLimiter(() => now)
   for (let i = 0; i < MAX_STARTS_PER_USER; i++) {
-    const result = userLimiter.reserve('rate-user', `198.51.100.${100 + i}`)
+    const result = await userLimiter.reserve('rate-user', `198.51.100.${100 + i}`)
     expect(result.ok).toBe(true)
-    if (result.ok) result.release()
+    if (result.ok) await result.release()
   }
-  const overUser = userLimiter.reserve('rate-user', '198.51.100.200')
+  const overUser = await userLimiter.reserve('rate-user', '198.51.100.200')
   expect(overUser.ok).toBe(false)
   if (!overUser.ok) expect(overUser.message).toContain('This account started too many sessions')
   now += START_WINDOW_MS
-  const afterWindow = userLimiter.reserve('rate-user', '198.51.100.200')
+  const afterWindow = await userLimiter.reserve('rate-user', '198.51.100.200')
   expect(afterWindow.ok).toBe(true)
-  if (afterWindow.ok) afterWindow.release()
+  if (afterWindow.ok) await afterWindow.release()
 
   // Start rate per IP across different users.
   userLimiter = new SessionLimiter(() => now)
   for (let i = 0; i < MAX_STARTS_PER_IP; i++) {
-    const result = userLimiter.reserve(`many-users-${i}`, '198.51.100.55')
+    const result = await userLimiter.reserve(`many-users-${i}`, '198.51.100.55')
     expect(result.ok).toBe(true)
-    if (result.ok) result.release()
+    if (result.ok) await result.release()
   }
-  const overIp = userLimiter.reserve('many-users-last', '198.51.100.55')
+  const overIp = await userLimiter.reserve('many-users-last', '198.51.100.55')
   expect(overIp.ok).toBe(false)
   if (!overIp.ok) expect(overIp.message).toContain('This network address started too many sessions')
-  userLimiter.prune(now + START_WINDOW_MS)
-  const afterPrune = userLimiter.reserve('many-users-last', '198.51.100.55')
+  await userLimiter.prune(now + START_WINDOW_MS)
+  const afterPrune = await userLimiter.reserve('many-users-last', '198.51.100.55')
   expect(afterPrune.ok).toBe(true)
-  if (afterPrune.ok) afterPrune.release()
+  if (afterPrune.ok) await afterPrune.release()
+})
+
+test('shared SessionLimiter enforces live slots and start windows across stores', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'coding-terminal-limits-'))
+  try {
+    let now = 1_000_000
+    const first = new SessionLimiter(() => now, new SharedLimitStore(dir))
+    const second = new SessionLimiter(() => now, new SharedLimitStore(dir))
+
+    const live = await first.reserve('shared-user', '198.51.100.1')
+    expect(live.ok).toBe(true)
+    const sameUser = await second.reserve('shared-user', '198.51.100.2')
+    expect(sameUser.ok).toBe(false)
+    if (!sameUser.ok) expect(sameUser.reason).toBe('user-live')
+
+    const ipA = await second.reserve('ip-user-a', '198.51.100.9')
+    const ipB = await second.reserve('ip-user-b', '198.51.100.9')
+    const ipC = await first.reserve('ip-user-c', '198.51.100.9')
+    expect(ipA.ok).toBe(true)
+    expect(ipB.ok).toBe(true)
+    expect(ipC.ok).toBe(false)
+    if (!ipC.ok) expect(ipC.reason).toBe('ip-live')
+
+    const global = await first.reserve('global-user', '198.51.100.3', 3)
+    expect(global.ok).toBe(false)
+    if (!global.ok) expect(global.reason).toBe('global-capacity')
+
+    if (live.ok) await live.release()
+    if (ipA.ok) await ipA.release()
+    if (ipB.ok) await ipB.release()
+    const again = await second.reserve('shared-user', '198.51.100.1')
+    expect(again.ok).toBe(true)
+    if (again.ok) await again.release()
+
+    for (let i = 0; i < MAX_STARTS_PER_USER; i++) {
+      const limiter = i % 2 === 0 ? first : second
+      const result = await limiter.reserve('rate-user', `198.51.101.${i}`)
+      expect(result.ok).toBe(true)
+      if (result.ok) await result.release()
+    }
+    const overUser = await second.reserve('rate-user', '198.51.102.1')
+    expect(overUser.ok).toBe(false)
+    if (!overUser.ok) expect(overUser.reason).toBe('user-start-rate')
+    now += START_WINDOW_MS
+    const afterWindow = await first.reserve('rate-user', '198.51.102.1')
+    expect(afterWindow.ok).toBe(true)
+    if (afterWindow.ok) await afterWindow.release()
+
+    await Promise.all([first.prune(now), second.prune(now)])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('shared SessionLimiter keeps a live lease after a long session', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'coding-terminal-long-lease-'))
+  try {
+    let now = 1_000_000
+    const first = new SessionLimiter(() => now, new SharedLimitStore(dir))
+    const second = new SessionLimiter(() => now, new SharedLimitStore(dir))
+    const live = await first.reserve('long-user', '198.51.100.20')
+    expect(live.ok).toBe(true)
+
+    now += 24 * 60 * 60 * 1000
+    await first.prune(now)
+    const blocked = await second.reserve('long-user', '198.51.100.21')
+    expect(blocked.ok).toBe(false)
+    if (!blocked.ok) expect(blocked.reason).toBe('user-live')
+
+    if (live.ok) await live.release()
+    const next = await second.reserve('long-user', '198.51.100.21')
+    expect(next.ok).toBe(true)
+    if (next.ok) await next.release()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('shared SessionLimiter keeps a lease from another running server process', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'coding-terminal-process-lease-'))
+  const readyFile = join(dir, 'ready')
+  const script = join(dir, 'holder.ts')
+  writeFileSync(
+    script,
+    `import { writeFileSync } from 'node:fs'
+import { SessionLimiter, SharedLimitStore } from ${JSON.stringify(pathToFileURL(join(projectRoot, 'src/server/limits.ts')).href)}
+const limiter = new SessionLimiter(() => Date.now(), new SharedLimitStore(process.env.LIMITS_DIR))
+const result = await limiter.reserve('process-user', '198.51.100.30')
+if (!result.ok) process.exit(2)
+writeFileSync(process.env.READY_FILE, 'ready')
+setInterval(() => {}, 1000)
+`,
+  )
+  const child = Bun.spawn([process.execPath, script], {
+    env: { ...process.env, LIMITS_DIR: dir, READY_FILE: readyFile },
+    stdout: 'ignore',
+    stderr: 'ignore',
+  })
+  try {
+    await waitFor('child server lease', () => existsSync(readyFile), 5_000)
+    const now = Date.now() + 60 * 60 * 1000
+    const limiter = new SessionLimiter(() => now, new SharedLimitStore(dir))
+    const blocked = await limiter.reserve('process-user', '198.51.100.31')
+    expect(blocked.ok).toBe(false)
+    if (!blocked.ok) expect(blocked.reason).toBe('user-live')
+
+    child.kill('SIGKILL')
+    await child.exited
+    const next = await limiter.reserve('process-user', '198.51.100.31')
+    expect(next.ok).toBe(true)
+    if (next.ok) await next.release()
+  } finally {
+    try {
+      child.kill('SIGKILL')
+    } catch {}
+    await child.exited.catch(() => {})
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('normalizeClientIp uses the socket address unless proxy trust is enabled', () => {

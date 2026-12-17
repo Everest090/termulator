@@ -432,6 +432,191 @@ test('HTTP sign-out, sign-in and session end cancel pending starts', async () =>
   }
 })
 
+test('HTTP reconnect cancels a pending start and replaces a live socket', async () => {
+  requireRootfs()
+  const server = await startServer()
+  const sockets: TestSocket[] = []
+  let held: ReturnType<typeof holdWorkspaceLock> | null = null
+  try {
+    const workspaceId = workspaceIdForEmail('alice@example.test')
+    const jar: CookieJar = new Map()
+    expect((await signIn(server.base, jar)).status).toBe(200)
+
+    // A socket close while the start is pending cancels that start.
+    held = holdWorkspaceLock(workspaceId, server.workspacesDir)
+    await held.started
+    const pendingSocket = await openSocket(server, jar, false)
+    sockets.push(pendingSocket)
+    await waitFor('pending instance folder', () =>
+      existsSync(join(server.instancesDir, pendingSocket.sessionId)),
+    )
+    pendingSocket.close()
+    await pendingSocket.closed
+
+    // While the old start is still cancelling, a reconnect is rejected.
+    const during = await openSocket(server, jar, false)
+    sockets.push(during)
+    const startingError = await waitFor('starting error', () =>
+      during.controls.find(
+        (m): m is Extract<ServerMessage, { type: 'error' }> => m.type === 'error',
+      ),
+    )
+    expect(startingError.message).toContain('already starting')
+    expect(await during.closed).toEqual({ code: 1013, reason: 'Starting' })
+    during.close()
+
+    held.release()
+    await held.done
+    held = null
+    await waitFor('pending instance cleanup', () =>
+      !existsSync(join(server.instancesDir, pendingSocket.sessionId)),
+    )
+
+    // A reconnect after cleanup starts a fresh container.
+    const live = await openSocket(server, jar, true)
+    sockets.push(live)
+    const tag = Math.random().toString(36).slice(2, 8)
+    live.ws.send(
+      JSON.stringify({
+        type: 'input',
+        data: `T=${tag}; echo "LIVE-$T-$((3+4))"; echo "DONE-$T"\r`,
+      }),
+    )
+    await waitFor('live command', () => live.output().includes(`DONE-${tag}`))
+    expect(live.output()).toContain(`LIVE-${tag}-7`)
+
+    // A newer connection for the same session replaces the old socket.
+    const replacement = await openSocket(server, jar, false)
+    sockets.push(replacement)
+    await waitFor('replacement ready', () =>
+      replacement.controls.find((m) => m.type === 'ready'),
+    )
+    expect(await live.closed).toEqual({
+      code: 4001,
+      reason: 'Replaced by a newer connection',
+    })
+    const tag2 = Math.random().toString(36).slice(2, 8)
+    replacement.ws.send(
+      JSON.stringify({
+        type: 'input',
+        data: `T=${tag2}; echo "SAME-$T-$((5+6))"; echo "DONE-$T"\r`,
+      }),
+    )
+    await waitFor('replacement command', () => replacement.output().includes(`DONE-${tag2}`))
+    expect(replacement.output()).toContain(`SAME-${tag2}-11`)
+    await sleep(100)
+    const tag3 = Math.random().toString(36).slice(2, 8)
+    replacement.ws.send(
+      JSON.stringify({
+        type: 'input',
+        data: `T=${tag3}; echo "STILL-$T-$((7+8))"; echo "DONE-$T"\r`,
+      }),
+    )
+    await waitFor('replacement still live', () =>
+      replacement.output().includes(`STILL-${tag3}-15`),
+    )
+    await waitFor('one live session', async () => {
+      try {
+        const response = await fetch(`${server.base}/api/health`)
+        if (!response.ok) return false
+        const data = (await response.json()) as { sessions: number }
+        return data.sessions === 1
+      } catch {
+        return false
+      }
+    })
+    replacement.ws.send(JSON.stringify({ type: 'input', data: 'exit 0\r' }))
+    await waitFor('replacement exit', () =>
+      replacement.controls.find((m) => m.type === 'exit'),
+    )
+    await waitFor('instance folder removal', () =>
+      !existsSync(join(server.instancesDir, live.sessionId)),
+    )
+  } finally {
+    if (held) {
+      held.release()
+      await held.done.catch(() => {})
+    }
+    for (const socket of sockets) socket.close()
+    await stopServer(server)
+  }
+})
+
+test('HTTP cancelled pending start frees its slot while the old start is still blocked', async () => {
+  requireRootfs()
+  const server = await startServer()
+  const sockets: TestSocket[] = []
+  let held: ReturnType<typeof holdWorkspaceLock> | null = null
+  try {
+    const workspaceId = workspaceIdForEmail('alice@example.test')
+    const firstJar: CookieJar = new Map()
+    expect((await signIn(server.base, firstJar)).status).toBe(200)
+    held = holdWorkspaceLock(workspaceId, server.workspacesDir)
+    await held.started
+    const oldSocket = await openSocket(server, firstJar, false)
+    sockets.push(oldSocket)
+    await waitFor('old pending instance folder', () =>
+      existsSync(join(server.instancesDir, oldSocket.sessionId)),
+    )
+
+    // Sign-out cancels the pending start and ends its socket at once.
+    const signOut = await fetch(`${server.base}/api/auth/sign-out`, {
+      method: 'POST',
+      headers: { Cookie: cookieHeader(firstJar) },
+    })
+    expect(signOut.status).toBe(200)
+    await signOut.arrayBuffer()
+    const ended = await waitForEndedMessage(oldSocket)
+    expect(ended.message).toBe('You signed out. Start a new session after you sign in.')
+    expect(await oldSocket.closed).toEqual({ code: 1000, reason: 'stopped' })
+
+    // The old runtime start still waits on the workspace lock, but the slot is free.
+    expect(existsSync(join(server.instancesDir, oldSocket.sessionId))).toBe(true)
+    const nextJar: CookieJar = new Map()
+    expect((await signIn(server.base, nextJar)).status).toBe(200)
+    const nextSocket = await openSocket(server, nextJar, false)
+    sockets.push(nextSocket)
+    expect(nextSocket.sessionId).not.toBe(oldSocket.sessionId)
+    await waitFor('new pending instance folder', () =>
+      existsSync(join(server.instancesDir, nextSocket.sessionId)),
+    )
+    expect(nextSocket.controls.some((m) => m.type === 'ready')).toBe(false)
+
+    // The late result of the old start cleans up; the new start then runs.
+    held.release()
+    await held.done
+    held = null
+    await waitFor('old start cleanup', () =>
+      !existsSync(join(server.instancesDir, oldSocket.sessionId)),
+    )
+    await waitFor('new ready message', () =>
+      nextSocket.controls.find((m) => m.type === 'ready'),
+    )
+    await waitFor('new shell prompt', () => nextSocket.output().includes('dev@box:'))
+    const tag = Math.random().toString(36).slice(2, 8)
+    nextSocket.ws.send(
+      JSON.stringify({
+        type: 'input',
+        data: `T=${tag}; echo "NEXT-$T-$((8+9))"; echo "DONE-$T"\r`,
+      }),
+    )
+    await waitFor('new command', () => nextSocket.output().includes(`DONE-${tag}`))
+    expect(nextSocket.output()).toContain(`NEXT-${tag}-17`)
+    nextSocket.ws.send(JSON.stringify({ type: 'input', data: 'exit 0\r' }))
+    await waitFor('new exit', () => nextSocket.controls.find((m) => m.type === 'exit'))
+    await waitFor('new instance cleanup', () =>
+      !existsSync(join(server.instancesDir, nextSocket.sessionId)),
+    )
+  } finally {
+    if (held) {
+      held.release()
+      await held.done.catch(() => {})
+    }
+    for (const socket of sockets) socket.close()
+    await stopServer(server)
+  }
+})
+
 test('HTTP upload, download, usage, save and prune wait on workspace locks', async () => {
   requireRootfs()
   const server = await startServer()
@@ -486,8 +671,15 @@ test('HTTP upload, download, usage, save and prune wait on workspace locks', asy
     const downloadResponse = await downloadPromise
     expect(downloadResponse.status).toBe(200)
     const zip = Buffer.from(await downloadResponse.arrayBuffer())
-    expect(zip.includes(Buffer.from('locked.txt'))).toBe(true)
+    // The waiting download may get the lock before the waiting upload.
     expect(zip.includes(Buffer.from('old.txt'))).toBe(true)
+    const zipAfterUploadResponse = await fetch(`${server.base}/api/workspace/download`, {
+      headers: headers(),
+    })
+    expect(zipAfterUploadResponse.status).toBe(200)
+    const zipAfterUpload = Buffer.from(await zipAfterUploadResponse.arrayBuffer())
+    expect(zipAfterUpload.includes(Buffer.from('locked.txt'))).toBe(true)
+    expect(zipAfterUpload.includes(Buffer.from('old.txt'))).toBe(true)
     const usageResponse = await usagePromise
     expect(usageResponse.status).toBe(200)
     const usage = (await usageResponse.json()) as { ok: boolean; bytes: number }

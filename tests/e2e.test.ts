@@ -470,7 +470,7 @@ test('per-user and per-IP limits block extra live sessions and release them when
   }
 })
 
-test('per-sandbox process, memory and disk limits stop one session and leave another live', async () => {
+test('per-sandbox process, memory and disk limits are kernel caps and leave another live', async () => {
   if (!rootfsReady()) {
     throw new Error(
       'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
@@ -543,16 +543,13 @@ test('per-sandbox process, memory and disk limits stop one session and leave ano
       await waitFor(`command ${tag}`, () => socket.output().includes(`DONE-${tag}-END`), 15_000)
       return { tag, output: socket.output() }
     }
-    const expectLimitStops = async (socket: TerminalSocket, text: string) => {
-      const ended = await waitFor(
-        `ended message with "${text}"`,
-        () =>
-          socket.controls.find(
-            (m): m is Extract<ServerMessage, { type: 'ended' }> => m.type === 'ended',
-          ),
-        20_000,
+    const closeAlive = async (socket: TerminalSocket) => {
+      socket.ws.send(JSON.stringify({ type: 'input', data: 'exit 0\r' }))
+      await waitFor(
+        'exit message',
+        () => socket.controls.find((m) => m.type === 'exit'),
+        15_000,
       )
-      expect(ended.message).toContain(text)
       await waitFor('instance folder removal', () =>
         !existsSync(join(instancesDir, socket.sessionId)),
       )
@@ -568,39 +565,48 @@ test('per-sandbox process, memory and disk limits stop one session and leave ano
     const aliceJar: CookieJar = new Map()
     expect((await signIn(base, aliceJar, 'alice@example.test')).status).toBe(200)
 
-    // Process limit: one sandbox cannot use the shared process ceiling.
+    // Process limit: forks fail inside this sandbox only.
     const aliceProcess = await openLive(aliceJar)
-    aliceProcess.ws.send(
-      JSON.stringify({
-        type: 'input',
-        data: 'i=0; while [ $i -lt 90 ]; do sleep 30 & i=$((i+1)); done; wait\r',
-      }),
+    const processResult = await runCommand(
+      aliceProcess,
+      "/bin/sh -c 'i=0; while [ $i -lt 90 ]; do sleep 1 & i=$((i+1)); done; wait; echo CHILD-DONE'; echo \"NPROC-STATUS-$?\"",
     )
-    await expectLimitStops(aliceProcess, 'process limit')
+    expect(processResult.output).toContain(`NPROC-STATUS-2`)
+    await sleep(1_500)
+    const afterProcess = await runCommand(aliceProcess, 'echo "STILL-$T-$((1+1))"')
+    expect(afterProcess.output).toContain(`STILL-${afterProcess.tag}-2`)
+    await closeAlive(aliceProcess)
     const bobAfterProcess = await runCommand(bob, 'echo "BOB-$T-$((4*5))"')
     expect(bobAfterProcess.output).toContain(`BOB-${bobAfterProcess.tag}-20`)
 
-    // Memory limit: stop a sandbox whose total resident memory passes 512 MB.
+    // Memory limit: the kernel rejects an allocation above 512 MB.
     const aliceMemory = await openLive(aliceJar)
-    aliceMemory.ws.send(
-      JSON.stringify({
-        type: 'input',
-        data: "python3 -c 'x=\"A\"*(600*1024*1024); import time; time.sleep(30)'\r",
-      }),
+    const memoryResult = await runCommand(
+      aliceMemory,
+      "python3 -c 'x=bytearray(600*1024*1024); print(len(x))'",
     )
-    await expectLimitStops(aliceMemory, 'memory limit')
+    expect(memoryResult.output).toContain('MemoryError')
+    expect(memoryResult.output).not.toContain('629145600')
+    const afterMemory = await runCommand(aliceMemory, 'echo "STILL-$T-$((2+2))"')
+    expect(afterMemory.output).toContain(`STILL-${afterMemory.tag}-4`)
+    const nodeResult = await runCommand(aliceMemory, 'node hello.js')
+    expect(nodeResult.output).toContain('hello from Node.js 3')
+    await closeAlive(aliceMemory)
     const bobAfterMemory = await runCommand(bob, 'echo "BOB-$T-$((6*7))"')
     expect(bobAfterMemory.output).toContain(`BOB-${bobAfterMemory.tag}-42`)
 
-    // Disk limit: stop a sandbox that fills its instance folder past 256 MB.
+    // Disk limit: tmpfs returns ENOSPC before the sandbox passes 256 MB.
     const aliceDisk = await openLive(aliceJar)
-    aliceDisk.ws.send(
-      JSON.stringify({
-        type: 'input',
-        data: 'i=1; while [ $i -le 60 ]; do dd if=/dev/zero of=big$i bs=1M count=9 2>/dev/null; i=$((i+1)); done; echo DISK-DONE\r',
-      }),
+    const diskResult = await runCommand(
+      aliceDisk,
+      'i=1; while [ $i -le 60 ]; do dd if=/dev/zero of=big$i bs=1M count=9 2>/dev/null || break; i=$((i+1)); done; echo "DISK-FILES-$((i-1))"; dd if=/dev/zero of=too-big bs=1M count=20 2>&1; echo "DISK-WRITE-$?"',
     )
-    await expectLimitStops(aliceDisk, 'disk limit')
+    expect(diskResult.output).toContain('No space left on device')
+    expect(diskResult.output).toContain('DISK-WRITE-1')
+    const diskFiles = Number(diskResult.output.match(/DISK-FILES-(\d+)/)?.[1])
+    expect(diskFiles).toBeGreaterThan(0)
+    expect(diskFiles).toBeLessThan(60)
+    await closeAlive(aliceDisk)
     const bobAfterDisk = await runCommand(bob, 'echo "BOB-$T-$((7*8))"')
     expect(bobAfterDisk.output).toContain(`BOB-${bobAfterDisk.tag}-56`)
 

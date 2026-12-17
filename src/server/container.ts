@@ -1,5 +1,4 @@
 import {
-  cpSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -7,8 +6,13 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
-import { join, resolve } from 'node:path'
-import { SANDBOX_SHARED_PROCESS_CEILING } from './sandbox-limits'
+import { dirname, join, resolve } from 'node:path'
+import {
+  SANDBOX_MAX_DISK_BYTES,
+  SANDBOX_MAX_ENTRIES,
+  SANDBOX_MAX_MEMORY_BYTES,
+  SANDBOX_MAX_PROCESSES,
+} from './sandbox-limits'
 import { withWorkspaceLock } from './workspace-lock'
 import { defaultWorkspacesDir } from './workspace-store'
 
@@ -43,15 +47,22 @@ export function rootfsReady(): boolean {
   )
 }
 
-/** Makes a private, writable copy of the base image for one session. */
+/** Makes the host folders for one session. The container mounts its tmpfs root here. */
 export function createInstance(id: string): string {
   const dir = instanceDir(id)
   rmSync(dir, { recursive: true, force: true })
   mkdirSync(dir, { recursive: true })
   writeInstanceServerPid(id)
   const root = join(dir, 'rootfs')
-  cpSync(rootfsDir, root, { recursive: true, verbatimSymlinks: true })
+  mkdirSync(root, { recursive: true })
+  mkdirSync(join(dir, 'seed'), { recursive: true })
+  mkdirSync(join(dir, 'save'), { recursive: true })
   return root
+}
+
+/** Host path to one session's private tmpfs root for a live launcher process. */
+export function liveInstanceRoot(pid: number, root: string): string {
+  return `/proc/${pid}/root${root}`
 }
 
 /** Records the launcher PID so a later server run can stop a leftover container. */
@@ -111,19 +122,27 @@ export async function resetInstances(
     for (const id of readdirSync(dir)) {
       // Another live server process still owns this instance and its session.
       if (ownedByLiveServer(id, dir)) continue
-      killStaleLauncher(id, dir)
+      const root = join(dir, id, 'rootfs')
+      const saveDir = join(dir, id, 'save')
+      const launcherPid = staleLauncherPid(id, dir)
+      let sourceRoot = existsSync(join(saveDir, 'root')) ? saveDir : root
+      if (launcherPid) {
+        const live = liveInstanceRoot(launcherPid, root)
+        if (existsSync(join(live, 'root'))) sourceRoot = live
+      }
       if (save) {
         try {
           const workspaceId = readFileSync(join(dir, id, 'workspace'), 'utf8').trim()
           if (workspaceId) {
             await withWorkspaceLock(
               workspaceId,
-              () => save(workspaceId, join(dir, id, 'rootfs')),
+              () => save(workspaceId, sourceRoot),
               workspacesDir,
             )
           }
         } catch {}
       }
+      killStaleLauncher(id, dir)
       try {
         rmSync(join(dir, id), { recursive: true, force: true })
       } catch {}
@@ -132,15 +151,22 @@ export async function resetInstances(
   mkdirSync(dir, { recursive: true })
 }
 
-function killStaleLauncher(id: string, dir: string): void {
+function staleLauncherPid(id: string, dir: string): number | null {
   try {
     const pid = Number(readFileSync(join(dir, id, 'pid'), 'utf8')) || 0
-    if (pid <= 1) return
+    if (pid <= 1) return null
     const cmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf8')
-    // Only kill a process that is still this session's unshare launcher.
-    if (cmdline.includes('unshare') && cmdline.includes(join(dir, id))) {
-      process.kill(pid, 'SIGKILL')
-    }
+    // Only return a process that is still this session's unshare launcher.
+    if (cmdline.includes('unshare') && cmdline.includes(join(dir, id))) return pid
+  } catch {}
+  return null
+}
+
+function killStaleLauncher(id: string, dir: string): void {
+  const pid = staleLauncherPid(id, dir)
+  if (pid === null) return
+  try {
+    process.kill(pid, 'SIGKILL')
   } catch {}
 }
 
@@ -152,6 +178,7 @@ function killStaleLauncher(id: string, dir: string): void {
  * scripts/container-enter.sh.
  */
 export function containerCommand(root: string): string[] {
+  const instance = dirname(root)
   return [
     '/usr/bin/unshare',
     '--user',
@@ -159,7 +186,6 @@ export function containerCommand(root: string): string[] {
     '--mount',
     '--uts',
     '--ipc',
-    '--pid',
     '--net',
     '--fork',
     '--kill-child=SIGKILL',
@@ -167,6 +193,12 @@ export function containerCommand(root: string): string[] {
     '/bin/sh',
     enterScript,
     root,
-    String(SANDBOX_SHARED_PROCESS_CEILING),
+    rootfsDir,
+    join(instance, 'seed'),
+    join(instance, 'save'),
+    String(SANDBOX_MAX_PROCESSES),
+    String(SANDBOX_MAX_MEMORY_BYTES),
+    String(SANDBOX_MAX_DISK_BYTES),
+    String(SANDBOX_MAX_ENTRIES),
   ]
 }

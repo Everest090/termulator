@@ -1,0 +1,426 @@
+import { expect, setDefaultTimeout, test } from 'bun:test'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { AuditLog, type AuditEvent } from '../src/server/audit'
+import { projectRoot } from '../src/server/container'
+import { Metrics } from '../src/server/metrics'
+import type {
+  ContainerRuntime,
+  ContainerSession,
+  ContainerStartOptions,
+  ContainerStopResult,
+} from '../src/server/runtime'
+import { SessionLimiter } from '../src/server/limits'
+import { SessionManager } from '../src/server/session'
+import { pruneWorkspaces } from '../src/server/workspace'
+import { authTestEnv, signIn, TEST_SIGN_IN_CODE } from './test-helpers'
+
+setDefaultTimeout(20_000)
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+async function waitFor<T>(
+  label: string,
+  check: () => T | undefined | false | Promise<T | undefined | false>,
+  timeoutMs = 5_000,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const value = await check()
+    if (value) return value
+    await sleep(10)
+  }
+  throw new Error(`Timed out waiting for ${label}`)
+}
+
+class FakeContainer implements ContainerSession {
+  homeDir: string | null = null
+  stopped = false
+
+  async stop(): Promise<ContainerStopResult> {
+    this.stopped = true
+    return { ok: true }
+  }
+
+  write(): void {}
+  resize(): void {}
+}
+
+class FakeRuntime implements ContainerRuntime {
+  readonly name = 'fake'
+  readonly savesWorkspace = true
+  readonly notReadyMessage = 'The fake runtime is not ready.'
+  startGate: Promise<void> | null = null
+  lastStartOptions: ContainerStartOptions | null = null
+  containers = new Map<string, FakeContainer>()
+
+  ready(): boolean {
+    return true
+  }
+
+  async reset(): Promise<void> {}
+
+  savedHomeDir(): string | null {
+    return null
+  }
+
+  async start(options: ContainerStartOptions): Promise<ContainerSession> {
+    this.lastStartOptions = options
+    if (this.startGate) await this.startGate
+    const container = new FakeContainer()
+    this.containers.set(options.sessionId, container)
+    return container
+  }
+}
+
+class FakeSocket {
+  sent: (string | Uint8Array)[] = []
+  closed: { code?: number; reason?: string } | null = null
+
+  send(data: string | Uint8Array): void {
+    this.sent.push(data)
+  }
+
+  close(code?: number, reason?: string): void {
+    this.closed = { code, reason }
+  }
+}
+
+const sid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
+const wid = (n: number) => `10000000-0000-4000-8000-${String(n).padStart(12, '0')}`
+
+function collectAudit(): { audit: AuditLog; events: AuditEvent[] } {
+  const events: AuditEvent[] = []
+  const audit = new AuditLog((line) => {
+    events.push(JSON.parse(line) as AuditEvent)
+  })
+  return { audit, events }
+}
+
+test('session logs and counters cover starts, ends, limit stops and rejections', async () => {
+  const runtime = new FakeRuntime()
+  const { audit, events } = collectAudit()
+  const metrics = new Metrics()
+  const manager = new SessionManager(runtime, new SessionLimiter(), 10, {
+    audit,
+    metrics,
+  })
+
+  const ws = new FakeSocket()
+  await manager.attach(sid(1), wid(1), '203.0.113.10', ws, 'alice@example.test')
+  expect(manager.count()).toBe(1)
+  expect(manager.startingCount()).toBe(0)
+
+  // The same account cannot start a second live session.
+  const blocked = new FakeSocket()
+  await manager.attach(sid(2), wid(1), '203.0.113.11', blocked, 'alice@example.test')
+  expect(manager.count()).toBe(1)
+
+  // A resource limit stops the running session and records both events.
+  runtime.lastStartOptions!.onLimit!('memory')
+  await waitFor('memory limit session end', () => manager.count() === 0)
+
+  const snapshot = metrics.snapshot({
+    activeSessions: manager.count(),
+    startingSessions: manager.startingCount(),
+    maxSessions: 10,
+  })
+  expect(snapshot.sessions).toMatchObject({
+    active: 0,
+    starting: 0,
+    max: 10,
+    started: 1,
+    ended: 1,
+    startRejected: 1,
+  })
+  expect(snapshot.sessions.endedByReason.limit).toBe(1)
+  expect(snapshot.sessions.startRejectedByReason['user-live']).toBe(1)
+  expect(snapshot.limitStops).toEqual({
+    total: 1,
+    byKind: {
+      process: 0,
+      memory: 1,
+      disk: 0,
+      output: 0,
+      'pending-output': 0,
+      'start-timeout': 0,
+      'session-time': 0,
+    },
+  })
+
+  expect(events).toContainEqual(
+    expect.objectContaining({
+      event: 'session.started',
+      sessionId: sid(1),
+      workspaceId: wid(1),
+      account: 'alice@example.test',
+      ip: '203.0.113.10',
+      runtime: 'fake',
+    }),
+  )
+  expect(events).toContainEqual(
+    expect.objectContaining({
+      event: 'session.start_rejected',
+      sessionId: sid(2),
+      reason: 'user-live',
+    }),
+  )
+  expect(events).toContainEqual(
+    expect.objectContaining({
+      event: 'session.ended',
+      sessionId: sid(1),
+      reason: 'limit',
+      limit: 'memory',
+      saved: true,
+    }),
+  )
+  expect(events).toContainEqual(
+    expect.objectContaining({
+      event: 'limit.stopped',
+      sessionId: sid(1),
+      limit: 'memory',
+      phase: 'running',
+    }),
+  )
+  await manager.shutdown()
+
+  // A start timeout is a pending limit stop and does not count as a session.
+  const slowRuntime = new FakeRuntime()
+  let releaseStart!: () => void
+  slowRuntime.startGate = new Promise<void>((resolve) => {
+    releaseStart = resolve
+  })
+  const timeoutCollector = collectAudit()
+  const timeoutMetrics = new Metrics()
+  const timeoutManager = new SessionManager(slowRuntime, new SessionLimiter(), 10, {
+    startTimeoutMs: 20,
+    audit: timeoutCollector.audit,
+    metrics: timeoutMetrics,
+  })
+  const pendingWs = new FakeSocket()
+  const attaching = timeoutManager.attach(
+    sid(3),
+    wid(2),
+    '203.0.113.12',
+    pendingWs,
+    'bob@example.test',
+  )
+  await waitFor('pending limit stop event', () =>
+    timeoutCollector.events.find((event) => event.event === 'limit.stopped'),
+  )
+  releaseStart()
+  await attaching
+  expect(timeoutManager.count()).toBe(0)
+  expect(timeoutCollector.events).toContainEqual(
+    expect.objectContaining({
+      event: 'limit.stopped',
+      sessionId: sid(3),
+      limit: 'start-timeout',
+      phase: 'pending',
+    }),
+  )
+  expect(timeoutCollector.events.some((event) => event.event === 'session.started')).toBe(
+    false,
+  )
+  const timeoutSnapshot = timeoutMetrics.snapshot()
+  expect(timeoutSnapshot.sessions.started).toBe(0)
+  expect(timeoutSnapshot.limitStops.byKind['start-timeout']).toBe(1)
+  await timeoutManager.shutdown()
+})
+
+test('prune removals write audit events and add metrics by reason', async () => {
+  const store = mkdtempSync(join(tmpdir(), 'terminal-observability-prune-'))
+  const expiredId = '11111111-1111-4111-a111-111111111111'
+  const tempId = '22222222-2222-4222-a222-222222222222'
+  const backupId = '33333333-3333-4333-a333-333333333333'
+  const keptId = '44444444-4444-4444-a444-444444444444'
+  try {
+    mkdirSync(store, { recursive: true })
+    const now = Date.now()
+    const expired = join(store, expiredId)
+    mkdirSync(join(expired, 'root'), { recursive: true })
+    writeFileSync(join(expired, 'size'), '1234')
+    const old = new Date(now - 31 * 24 * 60 * 60 * 1000)
+    utimesSync(expired, old, old)
+
+    const oldTemp = join(store, `.tmp-${tempId}`)
+    mkdirSync(join(oldTemp, 'root'), { recursive: true })
+    const oldTempTime = new Date(now - 2 * 60 * 60 * 1000)
+    utimesSync(oldTemp, oldTempTime, oldTempTime)
+
+    const kept = join(store, keptId)
+    mkdirSync(join(kept, 'root'), { recursive: true })
+    writeFileSync(join(kept, 'size'), '10')
+    const backup = join(store, `.old-${backupId}-${crypto.randomUUID()}`)
+    mkdirSync(join(backup, 'root'), { recursive: true })
+    writeFileSync(join(backup, 'size'), '567')
+    const target = join(store, backupId)
+    mkdirSync(join(target, 'root'), { recursive: true })
+    writeFileSync(join(target, 'size'), '567')
+
+    const { audit, events } = collectAudit()
+    const metrics = new Metrics()
+    await pruneWorkspaces(store, { audit, metrics })
+
+    expect(existsSync(expired)).toBe(false)
+    expect(existsSync(oldTemp)).toBe(false)
+    expect(existsSync(backup)).toBe(false)
+    expect(existsSync(kept)).toBe(true)
+
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        event: 'workspace.pruned',
+        workspaceId: expiredId,
+        reason: 'expired',
+        bytes: 1234,
+      }),
+    )
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        event: 'workspace.pruned',
+        workspaceId: tempId,
+        reason: 'temporary',
+      }),
+    )
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        event: 'workspace.pruned',
+        workspaceId: backupId,
+        reason: 'backup',
+        bytes: 567,
+      }),
+    )
+    expect(metrics.snapshot().pruneRemovals).toEqual({
+      total: 3,
+      bytesRemoved: 1801,
+      byReason: {
+        expired: 1,
+        count: 0,
+        bytes: 0,
+        temporary: 1,
+        backup: 1,
+      },
+    })
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+async function freePort(): Promise<number> {
+  const probe = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch: () => new Response(''),
+  })
+  const port = probe.port
+  await probe.stop(true)
+  if (!port) throw new Error('Could not find a free port for the test server')
+  return port
+}
+
+test('sign-in failures use audit logs and the metrics endpoint', async () => {
+  const port = await freePort()
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'observability-auth-'))
+  const auditFile = join(tempRoot, 'audit.jsonl')
+  const base = `http://127.0.0.1:${port}`
+  const proc = Bun.spawn([process.execPath, 'src/server/index.ts'], {
+    cwd: projectRoot,
+    env: {
+      ...process.env,
+      ...authTestEnv(),
+      PORT: String(port),
+      TERMINAL_AUDIT_LOG: auditFile,
+      TERMINAL_INSTANCES_DIR: join(tempRoot, 'instances'),
+      TERMINAL_WORKSPACES_DIR: join(tempRoot, 'workspaces'),
+    },
+    stdout: 'ignore',
+    stderr: 'ignore',
+  })
+  try {
+    await waitFor('server health', async () => {
+      try {
+        const response = await fetch(`${base}/api/health`)
+        if (!response.ok) return false
+        return Boolean(((await response.json()) as { ok?: boolean }).ok)
+      } catch {
+        return false
+      }
+    })
+
+    const badJson = await fetch(`${base}/api/auth/sign-in`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{',
+    })
+    expect(badJson.status).toBe(400)
+
+    for (let i = 0; i < 5; i++) {
+      const failed = await signIn(base, new Map(), 'alice@example.test', `wrong-${i}`)
+      expect(failed.status).toBe(401)
+    }
+    const blocked = await signIn(
+      base,
+      new Map<string, string>(),
+      'alice@example.test',
+      TEST_SIGN_IN_CODE,
+    )
+    expect(blocked.status).toBe(429)
+
+    const metricsResponse = await fetch(`${base}/api/metrics`)
+    expect(metricsResponse.status).toBe(200)
+    const metrics = (await metricsResponse.json()) as {
+      ok: boolean
+      signInFailures: { total: number; byReason: Record<string, number> }
+      sessions: { active: number; max: number }
+    }
+    expect(metrics.ok).toBe(true)
+    expect(metrics.signInFailures.total).toBe(7)
+    expect(metrics.signInFailures.byReason).toMatchObject({
+      'wrong-credentials': 5,
+      'rate-limited': 1,
+      'bad-request': 1,
+      'body-too-large': 0,
+      'not-configured': 0,
+    })
+    expect(metrics.sessions).toMatchObject({ active: 0 })
+
+    const rawAudit = readFileSync(auditFile, 'utf8')
+    expect(rawAudit).not.toContain(TEST_SIGN_IN_CODE)
+    expect(rawAudit).not.toContain('wrong-0')
+    const events = rawAudit
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as AuditEvent)
+    const failures = events.filter(
+      (event): event is Extract<AuditEvent, { event: 'sign_in.failed' }> =>
+        event.event === 'sign_in.failed',
+    )
+    expect(failures).toHaveLength(7)
+    expect(failures.filter((event) => event.reason === 'wrong-credentials')).toHaveLength(5)
+    expect(
+      failures.find((event) => event.reason === 'wrong-credentials'),
+    ).toMatchObject({ email: 'alice@example.test' })
+    expect(failures.find((event) => event.reason === 'rate-limited')).toMatchObject({
+      email: 'alice@example.test',
+      retryAfterSeconds: expect.any(Number),
+    })
+    expect(failures.find((event) => event.reason === 'bad-request')).toMatchObject({
+      email: null,
+    })
+  } finally {
+    try {
+      proc.kill('SIGKILL')
+    } catch {}
+    await proc.exited
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
+})

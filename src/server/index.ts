@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { extname, join, normalize, sep } from 'node:path'
 import { buildWorkspaceZip } from './archive'
+import { auditLog, type SignInFailureReason } from './audit'
 import {
   AllowlistAuth,
   AUTH_COOKIE,
@@ -26,6 +27,7 @@ import {
   SIGN_IN_WINDOW_MS,
 } from './limits'
 import { resolveListenHost } from './listen'
+import { operatorMetrics } from './metrics'
 import { createContainerRuntime } from './runtime'
 import {
   SANDBOX_MAX_DISK_BYTES,
@@ -220,6 +222,22 @@ async function discardBody(req: Request): Promise<void> {
   }
 }
 
+function recordSignInFailure(
+  reason: SignInFailureReason,
+  ip: string,
+  email: string | null,
+  retryAfterSeconds?: number,
+): void {
+  auditLog.record({
+    event: 'sign_in.failed',
+    email,
+    ip,
+    reason,
+    ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+  })
+  operatorMetrics.recordSignInFailure(reason)
+}
+
 function checkApiRateLimit(email: string, ip: string): Response | null {
   const retry = blockedRetrySeconds(apiLimitsByUser, email, apiLimitsByIp, ip)
   if (retry !== null) {
@@ -297,12 +315,14 @@ const server = Bun.serve<{
     if (url.pathname === '/api/auth/sign-in') {
       if (req.method !== 'POST') return json({ error: 'Method not allowed.' }, 405)
       if (localOpen) return json({ ok: true, email: LOCAL_DEV_EMAIL })
+      const ip = normalizeClientIp(req, srv.requestIP(req)?.address)
       if (!auth.configured()) {
+        recordSignInFailure('not-configured', ip, null)
         return json({ error: SIGN_IN_NOT_CONFIGURED }, 503)
       }
-      const ip = normalizeClientIp(req, srv.requestIP(req)?.address)
       const bodyBytes = await readBodyLimited(req, MAX_SIGN_IN_BODY_BYTES)
       if (!bodyBytes) {
+        recordSignInFailure('body-too-large', ip, null)
         return json({ error: 'Request body is too large.' }, 413)
       }
       const rawBody = decoder.decode(bodyBytes)
@@ -312,10 +332,13 @@ const server = Bun.serve<{
         if (!parsed || typeof parsed !== 'object') throw new Error('bad body')
         body = parsed as Record<string, unknown>
       } catch {
+        recordSignInFailure('bad-request', ip, null)
         return json({ error: 'Send JSON with email and code.' }, 400)
       }
       const emailInput = typeof body.email === 'string' ? body.email : ''
       const normalizedEmail = normalizeEmail(emailInput)
+      const attemptedEmail =
+        normalizedEmail ?? (emailInput.trim().toLowerCase().slice(0, 254) || null)
       const emailKey =
         normalizedEmail ?? `invalid:${emailInput.trim().toLowerCase().slice(0, 80)}`
       const retry = blockedRetrySeconds(
@@ -325,17 +348,20 @@ const server = Bun.serve<{
         ip,
       )
       if (retry !== null) {
+        const retryAfterSeconds = Math.max(1, retry)
+        recordSignInFailure('rate-limited', ip, attemptedEmail, retryAfterSeconds)
         return json(
           { error: 'Too many sign-in attempts. Wait a few minutes and try again.' },
           429,
           [],
-          { 'Retry-After': String(Math.max(1, retry)) },
+          { 'Retry-After': String(retryAfterSeconds) },
         )
       }
       const result = auth.signIn(emailInput, body.code)
       if (!result.ok) {
         signInFailuresByIp.record(ip)
         signInFailuresByEmail.record(emailKey)
+        recordSignInFailure('wrong-credentials', ip, attemptedEmail)
         return json({ error: result.error }, 401)
       }
       signInFailuresByIp.reset(ip)
@@ -436,6 +462,21 @@ const server = Bun.serve<{
         sandboxMaxMemoryBytes: SANDBOX_MAX_MEMORY_BYTES,
         sandboxMaxDiskBytes: SANDBOX_MAX_DISK_BYTES,
         sessionTtlMs: SESSION_TTL_MS,
+      })
+    }
+
+    if (url.pathname === '/api/metrics') {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return json({ error: 'Method not allowed.' }, 405)
+      }
+      return json({
+        ok: true,
+        runtime: runtime.name,
+        ...operatorMetrics.snapshot({
+          activeSessions: manager.count(),
+          startingSessions: manager.startingCount(),
+          maxSessions: MAX_SESSIONS,
+        }),
       })
     }
 

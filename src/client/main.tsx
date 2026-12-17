@@ -13,7 +13,7 @@ import '@xterm/xterm/css/xterm.css'
 import type { ClientMessage, ServerMessage } from '../shared/types'
 import './style.css'
 
-type Status = 'connecting' | 'ready' | 'ended' | 'error'
+type Status = 'connecting' | 'reconnecting' | 'ready' | 'ended' | 'error'
 
 type AuthState =
   | { status: 'checking' }
@@ -36,6 +36,8 @@ type WorkspaceLevel = 'ok' | 'near' | 'over'
 
 const WORKSPACE_WARN_RATIO = 0.8
 const USAGE_POLL_MS = 5_000
+const RECONNECT_WINDOW_MS = 60_000
+const RECONNECT_DELAYS_MS = [250, 500, 1_000, 2_000, 4_000, 8_000, 15_000]
 
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
@@ -87,6 +89,7 @@ function workspaceDisplay(usage: WorkspaceUsage): {
 
 const STATUS_LABEL: Record<Status, string> = {
   connecting: 'Starting container',
+  reconnecting: 'Reconnecting',
   ready: 'Connected',
   ended: 'Session ended',
   error: 'Unavailable',
@@ -346,14 +349,59 @@ function App() {
     observer.observe(host)
 
     let disposed = false
+    let connecting = false
+    let reconnectAttempt = 0
+    let reconnectDeadline = 0
+    let reconnectTimer: number | null = null
 
-    const connect = async () => {
+    const clearReconnectTimer = () => {
+      if (reconnectTimer === null) return
+      window.clearTimeout(reconnectTimer)
+      reconnectTimer = null
+    }
+
+    const scheduleReconnect = () => {
+      if (disposed || terminalEndedRef.current) return
+      if (reconnectDeadline === 0) reconnectDeadline = Date.now() + RECONNECT_WINDOW_MS
+      const remaining = reconnectDeadline - Date.now()
+      if (remaining <= 0) {
+        terminalEndedRef.current = true
+        clearReconnectTimer()
+        setStatus((current) =>
+          current === 'ready' || current === 'connecting' || current === 'reconnecting'
+            ? 'ended'
+            : current,
+        )
+        setNotice('The live connection closed. Reload the page to start a new session.')
+        return
+      }
+      if (reconnectTimer !== null) return
+      setStatus((current) =>
+        current === 'ready' || current === 'connecting' || current === 'reconnecting'
+          ? 'reconnecting'
+          : current,
+      )
+      setNotice('Reconnecting to your session…')
+      const delay =
+        RECONNECT_DELAYS_MS[Math.min(reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)]!
+      reconnectAttempt += 1
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null
+        void connect()
+      }, Math.min(delay, remaining))
+    }
+
+    async function connect() {
+      if (disposed || connecting || terminalEndedRef.current) return
+      connecting = true
       let token: string
       try {
         const response = await fetch('/api/session', { cache: 'no-store' })
         if (response.status === 401) {
+          connecting = false
           if (!disposed) {
             terminalEndedRef.current = true
+            clearReconnectTimer()
             setStatus('error')
             setNotice('Your sign-in has expired. Reload the page to sign in again.')
           }
@@ -363,20 +411,28 @@ function App() {
         if (!response.ok || !body.token) throw new Error('No session token')
         token = body.token
       } catch {
-        if (!disposed) {
-          terminalEndedRef.current = true
-          setStatus('error')
-          setNotice('Could not reach the terminal server. Reload the page to try again.')
-        }
+        connecting = false
+        scheduleReconnect()
         return
       }
-      if (disposed) return
+      if (disposed || terminalEndedRef.current) {
+        connecting = false
+        return
+      }
       tokenRef.current = token
 
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-      const ws = new WebSocket(
-        `${protocol}//${window.location.host}/ws?token=${encodeURIComponent(token)}`,
-      )
+      let ws: WebSocket
+      try {
+        ws = new WebSocket(
+          `${protocol}//${window.location.host}/ws?token=${encodeURIComponent(token)}`,
+        )
+      } catch {
+        connecting = false
+        scheduleReconnect()
+        return
+      }
+      connecting = false
       ws.binaryType = 'arraybuffer'
       wsRef.current = ws
 
@@ -405,6 +461,9 @@ function App() {
           return
         }
         if (message.type === 'ready') {
+          reconnectAttempt = 0
+          reconnectDeadline = 0
+          clearReconnectTimer()
           setStatus('ready')
           setExpiresAt(message.expiresAt)
           setNow(Date.now())
@@ -412,6 +471,7 @@ function App() {
           terminal.focus()
         } else if (message.type === 'exit') {
           terminalEndedRef.current = true
+          clearReconnectTimer()
           setStatus('ended')
           if (message.workspaceError) {
             setNotice(`The shell exited with code ${message.code}. ${message.workspaceError}`)
@@ -424,33 +484,37 @@ function App() {
           }
         } else if (message.type === 'ended') {
           terminalEndedRef.current = true
+          clearReconnectTimer()
           setStatus('ended')
           setNotice(message.message)
           terminal.write(`\r\n\x1b[33m[${message.message}]\x1b[0m\r\n`)
         } else if (message.type === 'error') {
           terminalEndedRef.current = true
+          clearReconnectTimer()
           setStatus('error')
           setNotice(message.message)
         }
       }
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         if (disposed) return
         if (wsRef.current === ws) wsRef.current = null
-        if (!terminalEndedRef.current) {
-          setStatus((current) =>
-            current === 'ready' || current === 'connecting' ? 'ended' : current,
-          )
-          setNotice(
-            'The live connection closed. Reload the page to reconnect, or start a new session.',
-          )
+        if (terminalEndedRef.current) return
+        if (event.code === 4001) {
+          terminalEndedRef.current = true
+          clearReconnectTimer()
+          setStatus('ended')
+          setNotice('This session opened in another window. Reload the page to take over.')
+          return
         }
+        scheduleReconnect()
       }
     }
     void connect()
 
     return () => {
       disposed = true
+      clearReconnectTimer()
       observer.disconnect()
       wsRef.current?.close()
       wsRef.current = null
@@ -618,7 +682,13 @@ function App() {
             type="button"
             className="tool-button"
             onClick={() => void downloadWorkspace()}
-            disabled={downloading || restarting || status === 'connecting' || status === 'error'}
+            disabled={
+              downloading ||
+              restarting ||
+              status === 'connecting' ||
+              status === 'reconnecting' ||
+              status === 'error'
+            }
           >
             {downloading ? 'Preparing zip…' : 'Download zip'}
           </button>
@@ -626,7 +696,7 @@ function App() {
             type="button"
             className="new-session"
             onClick={() => void startNewSession()}
-            disabled={restarting || status === 'connecting'}
+            disabled={restarting || status === 'connecting' || status === 'reconnecting'}
           >
             {restarting ? 'Starting…' : 'New session'}
           </button>

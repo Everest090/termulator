@@ -1,8 +1,10 @@
-import { join } from 'node:path'
+import { symlinkSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import {
   baseHomeDir,
   containerCommand,
   createInstance,
+  liveInstanceRoot,
   removeInstance,
   resetInstances,
   rootfsReady,
@@ -17,8 +19,6 @@ import {
   type ContainerStartOptions,
   type ContainerStopResult,
 } from './runtime'
-import type { SandboxLimitKind } from './sandbox-limits'
-import { sandboxLimitMonitor } from './sandbox-monitor'
 import {
   pruneWorkspaces,
   restoreWorkspace,
@@ -32,8 +32,8 @@ const HOST_ENV = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: '/root' }
 
 /**
  * Local development runtime. Each container is a Linux namespace container
- * started from scripts/container-enter.sh, with a private copy of the base
- * image on disk.
+ * started from scripts/container-enter.sh. Its root filesystem is a private
+ * tmpfs with kernel limits for disk, entries, processes and memory.
  */
 export class LocalContainerRuntime implements ContainerRuntime {
   readonly name = 'local'
@@ -65,10 +65,13 @@ export class LocalContainerRuntime implements ContainerRuntime {
     const { sessionId, workspaceId, cols, rows, onData, onExit, signal } = options
     throwIfAborted(signal)
     const root = createInstance(sessionId)
+    const instance = dirname(root)
+    const seed = join(instance, 'seed')
+    const saveDir = join(instance, 'save')
     try {
       await withWorkspaceLock(workspaceId, () => {
         throwIfAborted(signal)
-        restoreWorkspace(workspaceId, root)
+        restoreWorkspace(workspaceId, seed)
         throwIfAborted(signal)
         // Write the marker after restore so a crash during restore cannot save a
         // partial copy over the complete saved workspace.
@@ -122,24 +125,17 @@ export class LocalContainerRuntime implements ContainerRuntime {
       removeInstance(sessionId)
       throw abortError()
     }
+    const liveRoot = liveInstanceRoot(proc.pid, root)
+    try {
+      // Host file APIs use the path through /proc directly; this link keeps the
+      // old host instance path readable for tools and tests.
+      symlinkSync(join(liveRoot, 'root'), join(root, 'root'))
+    } catch {}
     writeInstancePid(sessionId, proc.pid)
     let exited = false
-    let limitKind: SandboxLimitKind | null = null
-    const reportLimit = (kind: SandboxLimitKind) => {
-      if (limitKind) return
-      limitKind = kind
-      sandboxLimitMonitor.remove(proc.pid)
-      try {
-        proc.kill('SIGKILL')
-      } catch {}
-      if (options.onLimit) options.onLimit(kind)
-      else onExit(137)
-    }
-    sandboxLimitMonitor.add(proc.pid, root, reportLimit)
     void proc.exited.then((code) => {
       exited = true
-      sandboxLimitMonitor.remove(proc.pid)
-      if (limitKind === null) onExit(code)
+      onExit(code)
     })
 
     let stopPromise: Promise<ContainerStopResult> | null = null
@@ -147,7 +143,9 @@ export class LocalContainerRuntime implements ContainerRuntime {
       if (stopPromise) return stopPromise
       stopPromise = withWorkspaceLock<ContainerStopResult>(workspaceId, async () => {
         active = false
-        sandboxLimitMonitor.remove(proc.pid)
+        // Save while the tmpfs root still belongs to a live container.
+        let saved: ReturnType<typeof saveWorkspace> | null = null
+        if (!exited) saved = saveWorkspace(workspaceId, liveRoot)
         if (!exited) {
           try {
             proc.kill('SIGKILL')
@@ -159,7 +157,8 @@ export class LocalContainerRuntime implements ContainerRuntime {
         try {
           terminal.close()
         } catch {}
-        const saved = saveWorkspace(workspaceId, root)
+        // The container script copies /root to saveDir before a normal exit.
+        if (!saved) saved = saveWorkspace(workspaceId, saveDir)
         try {
           removeInstance(sessionId)
         } catch {}
@@ -177,7 +176,7 @@ export class LocalContainerRuntime implements ContainerRuntime {
     for (const chunk of pending.splice(0)) onData(chunk)
 
     return {
-      homeDir: join(root, 'root'),
+      homeDir: join(liveRoot, 'root'),
       write(data: string) {
         try {
           terminal.write(data)

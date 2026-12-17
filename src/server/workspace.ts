@@ -14,6 +14,8 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import { auditLog, type AuditLog, type PruneRemovalReason } from './audit'
+import { operatorMetrics, type Metrics } from './metrics'
 import { PinnedDir, readFdLimited } from './pinned-dir'
 import { withWorkspaceLock } from './workspace-lock'
 import { defaultWorkspacesDir } from './workspace-store'
@@ -318,8 +320,40 @@ async function withCleanupLock(
   else task()
 }
 
+export type WorkspaceObservers = {
+  audit?: AuditLog
+  metrics?: Metrics
+}
+
+function savedBytes(path: string): number | undefined {
+  try {
+    const value = Number(readFileSync(join(path, 'size'), 'utf8'))
+    return Number.isFinite(value) && value >= 0 ? value : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /** Removes old, temporary and over-limit saved workspaces. */
-export async function pruneWorkspaces(dir = defaultWorkspacesDir()): Promise<void> {
+export async function pruneWorkspaces(
+  dir = defaultWorkspacesDir(),
+  observers: WorkspaceObservers = {},
+): Promise<void> {
+  const audit = observers.audit ?? auditLog
+  const metrics = observers.metrics ?? operatorMetrics
+  const recordRemoval = (
+    reason: PruneRemovalReason,
+    workspaceId: string,
+    bytes?: number,
+  ): void => {
+    audit.record({
+      event: 'workspace.pruned',
+      workspaceId: ID_PATTERN.test(workspaceId) ? workspaceId : null,
+      reason,
+      ...(bytes !== undefined ? { bytes } : {}),
+    })
+    metrics.recordPruneRemoval(reason, bytes ?? 0)
+  }
   try {
     if (!existsSync(dir)) return
     const now = Date.now()
@@ -338,7 +372,9 @@ export async function pruneWorkspaces(dir = defaultWorkspacesDir()): Promise<voi
             if (!existsSync(target)) {
               renameSync(path, target)
             } else {
+              const bytes = savedBytes(path)
               rmSync(path, { recursive: true, force: true })
+              recordRemoval('backup', id, bytes)
             }
           } catch {}
         })
@@ -348,6 +384,7 @@ export async function pruneWorkspaces(dir = defaultWorkspacesDir()): Promise<voi
           try {
             if (existsSync(path) && now - lstatSync(path).mtimeMs > TMP_TTL_MS) {
               rmSync(path, { recursive: true, force: true })
+              recordRemoval('temporary', id)
             }
           } catch {}
         })
@@ -366,7 +403,9 @@ export async function pruneWorkspaces(dir = defaultWorkspacesDir()): Promise<voi
             const stat = lstatSync(path)
             if (!stat.isDirectory()) return
             if (now - stat.mtimeMs > WORKSPACE_TTL_MS) {
+              const bytes = savedBytes(path)
               rmSync(path, { recursive: true, force: true })
+              recordRemoval('expired', name, bytes)
               return
             }
             let bytes = 0
@@ -385,7 +424,9 @@ export async function pruneWorkspaces(dir = defaultWorkspacesDir()): Promise<voi
     items.sort((a, b) => a.savedAt - b.savedAt)
     for (const item of items) {
       if (count <= STORE_MAX_COUNT && totalBytes <= STORE_MAX_BYTES) break
+      const reason: PruneRemovalReason = count > STORE_MAX_COUNT ? 'count' : 'bytes'
       let removed = false
+      let didRemove = false
       await withWorkspaceLock(
         item.id,
         () => {
@@ -399,6 +440,7 @@ export async function pruneWorkspaces(dir = defaultWorkspacesDir()): Promise<voi
             if (!stat.isDirectory() || stat.mtimeMs !== item.savedAt) return
             rmSync(item.path, { recursive: true, force: true })
             removed = true
+            didRemove = true
           } catch {}
         },
         dir,
@@ -407,6 +449,7 @@ export async function pruneWorkspaces(dir = defaultWorkspacesDir()): Promise<voi
         count -= 1
         totalBytes -= item.bytes
       }
+      if (didRemove) recordRemoval(reason, item.id, item.bytes)
     }
   } catch {}
 }

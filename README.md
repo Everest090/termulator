@@ -22,15 +22,15 @@ bun run test       # end-to-end check of a real terminal session
 
 `bun run test` sets up the image if needed and runs `tests/e2e.test.ts`,
 `tests/workspace.test.ts`, `tests/workspace-store.test.ts`, `tests/files.test.ts`,
-`tests/runtime.test.ts`, `tests/managed-runtime.test.ts`, `tests/auth.test.ts` and
-`tests/races.test.ts`.
+`tests/runtime.test.ts`, `tests/managed-runtime.test.ts`, `tests/auth.test.ts`,
+`tests/races.test.ts` and `tests/observability.test.ts`.
 The tests start their own server on a free port with separate instance and
 workspace folders and their own test allowlist and sign-in code, so they can
 run while the dev server is running. They sign in, start a session, run a
 command, check that host files and the network are hidden, and check that the
 container is stopped and its folder is removed on exit. They also check that
-per-sandbox process, memory and disk limits stop only the session that passes
-them, and that
+per-sandbox process, memory and disk limits are hard kernel caps that leave
+another session live, and that
 files in `/root` are saved for the same account, come back in the next
 session, stay separate for another account, recover after a server crash, and
 follow the workspace size limits. The workspace store test checks backup
@@ -47,7 +47,9 @@ The auth test checks the email allowlist, signed cookies, sign-out, sign-in
 failure rate limits, API rate limits, open local development and the closed
 managed runtime. The race test checks HTTP pending-start cancellation on
 sign-out, sign-in and session end, plus lock contention for upload, download,
-usage, save, prune and server shutdown.
+usage, save, prune and server shutdown. The observability test checks session
+and limit-stop audit events and counters, prune-removal events and counters,
+and HTTP sign-in failure logs and metrics.
 
 `bun run dev` runs `scripts/setup-rootfs.sh` first. It downloads a small Alpine
 Linux root filesystem (about 3 MB), installs Python 3, Node.js and npm with
@@ -99,11 +101,11 @@ shared use.
   `createContainerRuntime()` picker. `CONTAINER_RUNTIME` selects the backend and
   defaults to `local`.
 - `src/server/local-runtime.ts` — the local development runtime. It uses
-  Linux namespaces, copies the base image per session, saves and restores
+  Linux namespaces, gives each session a private tmpfs root, saves and restores
   workspaces, and starts and stops the local shell process.
-- `src/server/sandbox-limits.ts` and `src/server/sandbox-monitor.ts` — limits
-  for one local sandbox and the host-side monitor that stops a sandbox that
-  passes its process, memory or disk limit.
+- `src/server/sandbox-limits.ts` — the process, memory, disk and entry limits
+  for one local sandbox. `scripts/container-enter.sh` applies them with kernel
+  limits and a tmpfs mount.
 - `src/server/session-config.ts` — the global live session limit from
   `TERMINAL_MAX_SESSIONS`.
 - `src/server/e2b-runtime.ts` — the managed sandbox runtime. It uses the E2B
@@ -118,6 +120,10 @@ shared use.
 - `src/server/limits.ts` — per-account and per-IP live session limits, start
   rate limits, sign-in failure limits, HTTP API rate limits, plus client IP
   selection.
+- `src/server/audit.ts` — JSON-line audit events for sessions, limit stops,
+  workspace prune removals and sign-in failures.
+- `src/server/metrics.ts` — in-memory counters for the same events, served at
+  `/api/metrics`.
 - `src/server/workspace.ts` — saves and restores the files in `/root` for each
   account workspace, enforces the workspace limits, and deletes old saved
   workspaces.
@@ -129,18 +135,18 @@ shared use.
 - `src/server/workspace-store.ts` — picks the saved workspace folder, shared by
   server processes that set the same `TERMINAL_WORKSPACES_DIR`.
 - `src/server/container.ts` — low-level local helpers: builds the `unshare`
-  command, copies the base image, tracks instance files and stops stale
-  launchers.
+  command, tracks instance folders, and stops stale launchers.
 - `scripts/setup-rootfs.sh` — downloads the base image, installs `python3`,
   `nodejs` and `npm` into it, and writes the sample programs `hello.py` and
   `hello.js`. The install runs in a user namespace, so it needs no root access
   on the host.
 - `scripts/container-enter.sh` — runs inside the new namespaces. It mounts a
-  private `/proc`, `/dev` entries and `/dev/pts`, sets resource limits, enters
-  the chroot, and starts the shell in its own session with a controlling
-  terminal while PID 1 stays inside the chroot.
-- Each session gets its own full copy of the image, about 115 MB of disk. Its
-  disk limit includes that copy.
+  limited tmpfs root, copies the base image into it, applies the kernel
+  limits, mounts a private `/proc`, `/dev` entries and `/dev/pts`, enters the
+  chroot, and starts the shell in its own session with a controlling terminal.
+  It copies `/root` back out when the shell exits.
+- Each session gets its own full copy of the image, about 115 MB, inside its
+  tmpfs root. Its disk limit includes that copy.
 
 ### Why namespaces instead of Docker
 
@@ -182,33 +188,32 @@ The server enforces these limits:
   anonymous access. Local development on the local runtime can run open. See
   "Sign-in allowlist" below.
 
-Each local sandbox also has its own resource limits. A host-side monitor
-checks all active sandboxes and stops the one that passes a limit:
+Each local sandbox also has its own resource limits. The kernel enforces them
+as hard caps instead of polling with a monitor:
 
-- Processes and threads: 64 per sandbox. The monitor checks every 100 ms.
-  Sandbox shells share one `prlimit` process ceiling with the server user
-  because all sandboxes run as the same user. That ceiling is
-  `TERMINAL_MAX_SESSIONS * 64 + 256` (about 900 for ten sessions), so normal
-  sessions stay under it and a runaway session is stopped well below it.
-- Memory: 512 MB of resident memory in total across all processes in one
-  sandbox. The monitor checks every 100 ms. Each process also gets 2 GB of
-  virtual address space so Node.js can reserve memory at startup; that
-  per-process limit does not cap the whole sandbox.
-- Disk: 256 MB of allocated disk blocks and 20,000 entries for one sandbox.
-  This includes the private copy of the base image, about 115 MB, so there is
-  room for about 140 MB of new files. The limit covers all files in the
-  sandbox, including `/root` and `/tmp`. The monitor checks disk every 250 ms.
-  Ten sessions have a worst-case disk total of about 2.5 GB, plus the 256 MB
-  saved workspace store.
+- Processes and threads: 64 per sandbox. `RLIMIT_NPROC` is counted for each
+  sandbox user namespace, so one sandbox cannot block forks in another. A fork
+  past the limit fails with a resource error, and the shell can exit.
+- Memory: 512 MB of virtual address space per process with `RLIMIT_AS`. A
+  large allocation fails with `MemoryError` or `ENOMEM` and the session can
+  continue. The Node.js wrapper runs Node in jitless mode so it fits under
+  this hard cap.
+- Disk: 256 MB and 20,000 entries for one sandbox. The container mounts a
+  tmpfs root with `size=256M,nr_inodes=20000`, so writes fail with `ENOSPC`
+  when it is full. This includes the private copy of the base image, about
+  115 MB, leaving room for about 140 MB of new files. The limit covers all
+  files in the sandbox, including `/root` and `/tmp`. The tmpfs uses memory
+  while the sandbox runs.
 - Each process gets 60 seconds of CPU time and each file can be at most
   10 MB. Core dumps are off.
 
-When a limit stops a session, the page shows a message that says which limit
-was passed. The server still tries to save `/root` if it is within the saved
-workspace limits. The monitor is not a kernel quota: a fast process can pass a
-limit briefly before the next check, and a user can try to undo mounts inside
-its own namespace. These limits guard against mistakes and simple abuse. They
-do not make a hardened sandbox.
+When the kernel rejects an operation, the command gets the error and the
+session keeps running unless the shell exits. The server still tries to save
+`/root` if it is within the saved workspace limits. The tmpfs root is removed
+when the sandbox stops; the container copies `/root` to the host before a
+normal exit, and a forced stop saves `/root` while the sandbox is alive.
+These limits guard against mistakes and simple abuse. They do not make a
+hardened sandbox.
 
 ## Public hosting preparation
 
@@ -296,6 +301,8 @@ the server environment):
 - `TERMINAL_WORKSPACES_DIR` — folder for the shared workspace store. Set the
   same path on server processes that share saved files. The default is
   `.runtime/workspaces` under the project.
+- `TERMINAL_AUDIT_LOG` — optional file for audit events, one JSON object per
+  line. When it is not set, or set to `-`, audit events go to stdout.
 
 See `.env.example` for the template. The local workspace `.env` sets
 `dev@local.test` with code `local-preview-code`, `TERMINAL_LOCAL_OPEN=1` and
@@ -349,7 +356,8 @@ runtime then fails to start.
 - Signed-in API requests per IP address: 120 in 60 seconds.
 - Global live sessions: 10 by default. Set `TERMINAL_MAX_SESSIONS` to change it.
 - Windows: a session ends after 15 minutes; a disconnected browser keeps its
-  container for 60 seconds.
+  container for 60 seconds, and the page reconnects automatically during that
+time.
 
 A user is the signed-in email from the `ct_user` cookie. In open local
 development the user is `local@dev.local`. A browser cannot get a new user
@@ -364,6 +372,32 @@ sandbox.
 The constants and messages live in `src/server/limits.ts` and
 `src/server/sandbox-limits.ts`, and `/api/health` reports the runtime name,
 bind address, sign-in configuration state and limit values.
+
+### Audit logs and metrics
+
+Operators can diagnose abuse and capacity from audit events and counters:
+
+- Audit events are JSON lines with a `time`, `pid` and `event` field. They
+  record `session.started`, `session.ended`, `session.start_rejected`,
+  `session.start_failed`, `session.start_cancelled`, `limit.stopped`,
+  `workspace.pruned` and `sign_in.failed`. Session and sign-in events include
+  the account email and client IP. They never include the sign-in code,
+  cookies, terminal tokens or file contents. Set `TERMINAL_AUDIT_LOG` to write
+  to a file, or leave it unset to write to stdout. The server creates the log
+  folder when it is missing.
+- `/api/metrics` returns JSON counters for one server process. It reports
+  active and starting sessions, the session limit, starts and ends by reason,
+  rejected starts by reason, limit stops by kind (`process`, `memory`, `disk`,
+  `output`, `pending-output`, `start-timeout` and `session-time`), workspace
+  prune removals by reason with bytes removed, and sign-in failures by reason.
+  Counters have fixed labels and do not include emails or IPs. Like
+  `/api/health`, this route needs no cookie; restrict it at a reverse proxy if
+  needed.
+
+The audit events are built in `src/server/audit.ts` and the counters live in
+`src/server/metrics.ts`. A server restart starts the counters again at zero.
+Shared audit logs collect events from each server process that uses the same
+file.
 
 ## Tools inside the container
 

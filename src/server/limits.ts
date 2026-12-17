@@ -41,9 +41,15 @@ export function normalizeClientIp(
   return normalizeIp(first) ?? socket
 }
 
+export type SessionLimitReason =
+  | 'user-live'
+  | 'ip-live'
+  | 'user-start-rate'
+  | 'ip-start-rate'
+
 export type LimitResult =
   | { ok: true; release: () => void }
-  | { ok: false; message: string }
+  | { ok: false; message: string; reason: SessionLimitReason }
 
 export class SessionLimiter {
   private liveByUser = new Map<string, number>()
@@ -64,12 +70,14 @@ export class SessionLimiter {
     if ((this.liveByUser.get(userKey) ?? 0) >= MAX_LIVE_SESSIONS_PER_USER) {
       return {
         ok: false,
+        reason: 'user-live',
         message: 'This account already has a live session. Close it before you start another.',
       }
     }
     if ((this.liveByIp.get(ip) ?? 0) >= MAX_LIVE_SESSIONS_PER_IP) {
       return {
         ok: false,
+        reason: 'ip-live',
         message:
           'Too many live sessions from this network address. Wait for one to end and try again.',
       }
@@ -77,12 +85,14 @@ export class SessionLimiter {
     if (userStarts.length >= MAX_STARTS_PER_USER) {
       return {
         ok: false,
+        reason: 'user-start-rate',
         message: 'This account started too many sessions. Wait a few minutes and try again.',
       }
     }
     if (ipStarts.length >= MAX_STARTS_PER_IP) {
       return {
         ok: false,
+        reason: 'ip-start-rate',
         message: 'This network address started too many sessions. Wait a few minutes and try again.',
       }
     }

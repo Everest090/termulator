@@ -1,5 +1,14 @@
 import type { ServerMessage } from '../shared/types'
+import {
+  auditLog,
+  type AuditLog,
+  type LimitStopKind,
+  type PendingCancelReason,
+  type SessionEndReason,
+  type SessionRejectedReason,
+} from './audit'
 import { SessionLimiter } from './limits'
+import { operatorMetrics, type Metrics } from './metrics'
 import {
   abortable,
   createContainerRuntime,
@@ -26,7 +35,7 @@ const OUTPUT_LIMIT_MESSAGE =
 const START_TIMEOUT_MESSAGE =
   'Starting the container took too long and was stopped. Please try again.'
 
-type EndReason = 'expired' | 'stopped' | 'closed' | 'output-limit' | 'limit' | 'shutdown'
+type EndReason = SessionEndReason
 
 type ClientSocket = {
   send(data: string | Uint8Array): unknown
@@ -37,6 +46,8 @@ type Session = {
   id: string
   workspaceId: string
   userKey: string
+  ip: string
+  startedAt: number
   container: ContainerSession
   expiresAt: number
   /** Time the browser disconnected, or null while a browser is attached. */
@@ -50,8 +61,12 @@ type Session = {
 }
 
 type PendingStart = {
+  id: string
   ws: ClientSocket
   workspaceId: string
+  userKey: string
+  ip: string
+  startedAt: number
   closed: boolean
   cancelMessage: string | null
   done: Promise<void>
@@ -64,11 +79,14 @@ export type SessionManagerOptions = {
   startTimeoutMs?: number
   shutdownTimeoutMs?: number
   maxPendingOutputBytes?: number
+  audit?: AuditLog
+  metrics?: Metrics
 }
 
 export class SessionManager {
   private sessions = new Map<string, Session>()
   private starting = new Map<string, PendingStart>()
+  private cleaning = new Set<string>()
   private pendingCleanup = new Set<Promise<void>>()
   private sweeper: ReturnType<typeof setInterval> | null = null
   private shuttingDown = false
@@ -76,6 +94,8 @@ export class SessionManager {
   private readonly startTimeoutMs: number
   private readonly shutdownTimeoutMs: number
   private readonly maxPendingOutputBytes: number
+  private readonly audit: AuditLog
+  private readonly metrics: Metrics
 
   constructor(
     private readonly runtime: ContainerRuntime = createContainerRuntime(),
@@ -86,10 +106,16 @@ export class SessionManager {
     this.startTimeoutMs = options.startTimeoutMs ?? START_TIMEOUT_MS
     this.shutdownTimeoutMs = options.shutdownTimeoutMs ?? SHUTDOWN_TIMEOUT_MS
     this.maxPendingOutputBytes = options.maxPendingOutputBytes ?? MAX_OUTPUT_BYTES
+    this.audit = options.audit ?? auditLog
+    this.metrics = options.metrics ?? operatorMetrics
   }
 
   count(): number {
     return this.sessions.size
+  }
+
+  startingCount(): number {
+    return this.starting.size
   }
 
   /** Save workspace files and remove containers left by an earlier server run. */
@@ -111,6 +137,7 @@ export class SessionManager {
     userKey: string,
   ): Promise<void> {
     if (this.shuttingDown) {
+      this.rejectStart(id, workspaceId, userKey, ip, 'shutdown')
       this.sendJson(ws, {
         type: 'error',
         message: 'The server is shutting down. Please try again soon.',
@@ -121,6 +148,7 @@ export class SessionManager {
     const existing = this.sessions.get(id)
     if (existing) {
       if (existing.userKey !== userKey) {
+        this.rejectStart(id, workspaceId, userKey, ip, 'account-mismatch')
         this.sendJson(ws, {
           type: 'error',
           message: 'This session belongs to another account.',
@@ -129,6 +157,7 @@ export class SessionManager {
         return
       }
       if (existing.finished) {
+        this.rejectStart(id, workspaceId, userKey, ip, 'ending')
         this.sendJson(ws, {
           type: 'error',
           message: 'This session is ending. Reload the page to start a new session.',
@@ -145,7 +174,8 @@ export class SessionManager {
       return
     }
 
-    if (this.starting.has(id)) {
+    if (this.starting.has(id) || this.cleaning.has(id)) {
+      this.rejectStart(id, workspaceId, userKey, ip, 'starting')
       this.sendJson(ws, {
         type: 'error',
         message: 'This session is already starting. Wait a moment and reload.',
@@ -155,12 +185,14 @@ export class SessionManager {
     }
 
     if (!this.runtime.ready()) {
+      this.rejectStart(id, workspaceId, userKey, ip, 'not-ready')
       this.sendJson(ws, { type: 'error', message: this.runtime.notReadyMessage })
       ws.close(1011, 'Not ready')
       return
     }
 
     if (this.sessions.size + this.starting.size >= this.maxSessions) {
+      this.rejectStart(id, workspaceId, userKey, ip, 'global-capacity')
       this.sendJson(ws, {
         type: 'error',
         message:
@@ -172,6 +204,7 @@ export class SessionManager {
 
     const reservation = this.limiter.reserve(userKey, ip)
     if (!reservation.ok) {
+      this.rejectStart(id, workspaceId, userKey, ip, reservation.reason)
       this.sendJson(ws, { type: 'error', message: reservation.message })
       ws.close(1013, 'Limit')
       return
@@ -182,8 +215,12 @@ export class SessionManager {
       finish = resolve
     })
     const pending: PendingStart = {
+      id,
       ws,
       workspaceId,
+      userKey,
+      ip,
+      startedAt: Date.now(),
       closed: false,
       cancelMessage: null,
       done,
@@ -193,7 +230,10 @@ export class SessionManager {
     }
     this.starting.set(id, pending)
     pending.timer = setTimeout(() => {
-      if (!pending.closed) this.cancelPending(pending, START_TIMEOUT_MESSAGE)
+      void this.cancelPending(pending, START_TIMEOUT_MESSAGE, {
+        reason: 'start-timeout',
+        limit: 'start-timeout',
+      })
     }, this.startTimeoutMs)
     const pendingOutput: Uint8Array[] = []
     let pendingOutputBytes = 0
@@ -202,6 +242,7 @@ export class SessionManager {
     let earlyLimit: SandboxLimitKind | null = null
 
     let container: ContainerSession
+    let startTracked = false
     try {
       const startPromise = this.runtime.start({
         sessionId: id,
@@ -217,7 +258,10 @@ export class SessionManager {
             pendingOutputBytes += data.byteLength
             if (pendingOutputBytes > this.maxPendingOutputBytes) {
               pendingOutput.length = 0
-              this.cancelPending(pending, OUTPUT_LIMIT_MESSAGE)
+              this.cancelPending(pending, OUTPUT_LIMIT_MESSAGE, {
+                reason: 'pending-output',
+                limit: 'pending-output',
+              })
             } else {
               pendingOutput.push(data)
             }
@@ -229,15 +273,18 @@ export class SessionManager {
         },
         onLimit: (kind) => {
           if (session) {
-            void this.startEnd(session, 'limit', SANDBOX_LIMIT_MESSAGES[kind])
+            void this.startEnd(session, 'limit', SANDBOX_LIMIT_MESSAGES[kind], kind)
           } else {
             earlyLimit = kind
           }
         },
       })
       this.trackPendingCleanup(startPromise, pending)
+      startTracked = true
       container = await abortable(startPromise, pending.abort.signal)
     } catch {
+      if (!startTracked) this.cleaning.delete(id)
+      const cancelled = pending.closed
       this.finishPending(id, pending)
       reservation.release()
       if (pending.cancelMessage !== null) {
@@ -248,6 +295,16 @@ export class SessionManager {
         return
       }
       if (pending.closed) return
+      if (!cancelled) {
+        this.audit.record({
+          event: 'session.start_failed',
+          sessionId: id,
+          workspaceId,
+          account: userKey,
+          ip,
+        })
+        this.metrics.recordSessionStartFailed()
+      }
       this.sendJson(ws, {
         type: 'error',
         message: 'Could not start a container on the server. Please try again.',
@@ -280,12 +337,15 @@ export class SessionManager {
     }
     this.finishPending(id, pending)
 
+    const startedAt = Date.now()
     const active: Session = {
       id,
       workspaceId,
       userKey,
+      ip,
+      startedAt,
       container,
-      expiresAt: Date.now() + SESSION_TTL_MS,
+      expiresAt: startedAt + SESSION_TTL_MS,
       idleSince: null,
       outputBytes: 0,
       socket: ws,
@@ -295,13 +355,22 @@ export class SessionManager {
     }
     session = active
     this.sessions.set(id, active)
+    this.audit.record({
+      event: 'session.started',
+      sessionId: id,
+      workspaceId,
+      account: userKey,
+      ip,
+      runtime: this.runtime.name,
+    })
+    this.metrics.recordSessionStarted()
     this.sendJson(ws, { type: 'ready', expiresAt: active.expiresAt })
     for (const chunk of pendingOutput.splice(0)) {
       if (active.finished) break
       this.onOutput(active, chunk)
     }
     if (earlyLimit !== null) {
-      void this.startEnd(active, 'limit', SANDBOX_LIMIT_MESSAGES[earlyLimit])
+      void this.startEnd(active, 'limit', SANDBOX_LIMIT_MESSAGES[earlyLimit], earlyLimit)
     } else if (earlyExit !== null) {
       this.onExit(active, earlyExit)
     }
@@ -309,7 +378,9 @@ export class SessionManager {
 
   detach(id: string, ws: ClientSocket): void {
     const pending = this.starting.get(id)
-    if (pending && pending.ws === ws) this.cancelPending(pending, null)
+    if (pending && pending.ws === ws) {
+      this.cancelPending(pending, null, { reason: 'disconnected' })
+    }
     const session = this.sessions.get(id)
     if (session && session.socket === ws) {
       session.socket = null
@@ -402,7 +473,7 @@ export class SessionManager {
     const pending = this.starting.get(id)
     if (pending) {
       if (workspaceId === undefined || pending.workspaceId === workspaceId) {
-        this.cancelPending(pending, message)
+        this.cancelPending(pending, message, { reason: 'stopped' })
       }
       return Promise.resolve()
     }
@@ -424,7 +495,7 @@ export class SessionManager {
     const message = 'The server is shutting down. Please try again soon.'
     const cleanup = [...this.pendingCleanup]
     const pending = [...this.starting.values()].map((start) =>
-      this.cancelPending(start, message),
+      this.cancelPending(start, message, { reason: 'shutdown' }),
     )
     const work = Promise.all([
       ...[...this.sessions.values()].map((session) =>
@@ -449,15 +520,42 @@ export class SessionManager {
     return this.shutdownPromise
   }
 
-  private cancelPending(pending: PendingStart, message: string | null): Promise<void> {
+  private cancelPending(
+    pending: PendingStart,
+    message: string | null,
+    options: { reason: PendingCancelReason; limit?: LimitStopKind } = { reason: 'stopped' },
+  ): Promise<void> {
     if (pending.closed) return pending.done
     pending.closed = true
+    this.cleaning.add(pending.id)
     if (message !== null) pending.cancelMessage = message
     if (pending.timer !== null) {
       clearTimeout(pending.timer)
       pending.timer = null
     }
     pending.abort.abort()
+    const durationMs = Math.max(0, Date.now() - pending.startedAt)
+    if (options.limit) {
+      this.recordLimitStop(
+        pending.id,
+        pending.workspaceId,
+        pending.userKey,
+        pending.ip,
+        options.limit,
+        'pending',
+        durationMs,
+      )
+    } else {
+      this.audit.record({
+        event: 'session.start_cancelled',
+        sessionId: pending.id,
+        workspaceId: pending.workspaceId,
+        account: pending.userKey,
+        ip: pending.ip,
+        reason: options.reason,
+        durationMs,
+      })
+    }
     return pending.done
   }
 
@@ -465,19 +563,30 @@ export class SessionManager {
     start: Promise<ContainerSession>,
     pending: PendingStart,
   ): void {
+    // A start cancelled before this tracker exists still needs the ID guard.
+    if (pending.abort.signal.aborted) this.cleaning.add(pending.id)
     let tracked!: Promise<void>
     tracked = start
       .then(
         async (container) => {
           if (!pending.abort.signal.aborted) return
           try {
-            await container.stop()
-          } catch {}
+            const stopped = await container.stop()
+            if (!stopped.ok) {
+              console.warn(
+                `Could not clean up late sandbox ${pending.id}: ${stopped.message}`,
+              )
+            }
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error)
+            console.warn(`Could not clean up late sandbox ${pending.id}: ${message}`)
+          }
         },
         () => {},
       )
       .finally(() => {
         this.pendingCleanup.delete(tracked)
+        this.cleaning.delete(pending.id)
       })
     this.pendingCleanup.add(tracked)
   }
@@ -496,7 +605,7 @@ export class SessionManager {
     if (session.finished) return
     session.outputBytes += data.byteLength
     if (session.outputBytes > MAX_OUTPUT_BYTES) {
-      void this.startEnd(session, 'output-limit', OUTPUT_LIMIT_MESSAGE)
+      void this.startEnd(session, 'output-limit', OUTPUT_LIMIT_MESSAGE, 'output')
       return
     }
     if (session.socket) {
@@ -509,12 +618,14 @@ export class SessionManager {
   private onExit(session: Session, code: number): void {
     if (session.done) return
     session.finished = true
+    const durationMs = Math.max(0, Date.now() - session.startedAt)
     const socket = session.socket
     session.socket = null
     session.done = (async () => {
       const stopped = await this.stopContainer(session)
       session.releaseLimit()
       this.sessions.delete(session.id)
+      this.recordSessionEnd(session, 'exit', durationMs, stopped.ok, { exitCode: code })
       if (socket) {
         this.sendJson(socket, {
           type: 'exit',
@@ -528,15 +639,22 @@ export class SessionManager {
     })()
   }
 
-  private startEnd(session: Session, reason: EndReason, message: string): Promise<void> {
+  private startEnd(
+    session: Session,
+    reason: EndReason,
+    message: string,
+    limit?: LimitStopKind,
+  ): Promise<void> {
     if (session.done) return session.done
     session.finished = true
+    const durationMs = Math.max(0, Date.now() - session.startedAt)
     const socket = session.socket
     session.socket = null
     session.done = (async () => {
       const stopped = await this.stopContainer(session)
       session.releaseLimit()
       this.sessions.delete(session.id)
+      this.recordSessionEnd(session, reason, durationMs, stopped.ok, { limit })
       if (socket) {
         this.sendJson(socket, { type: 'ended', message: this.endedMessage(message, stopped) })
         try {
@@ -545,6 +663,80 @@ export class SessionManager {
       }
     })()
     return session.done
+  }
+
+  private rejectStart(
+    sessionId: string,
+    workspaceId: string,
+    account: string,
+    ip: string,
+    reason: SessionRejectedReason,
+  ): void {
+    this.audit.record({
+      event: 'session.start_rejected',
+      sessionId,
+      workspaceId,
+      account,
+      ip,
+      reason,
+    })
+    this.metrics.recordSessionStartRejected(reason)
+  }
+
+  private recordLimitStop(
+    sessionId: string,
+    workspaceId: string,
+    account: string,
+    ip: string,
+    limit: LimitStopKind,
+    phase: 'pending' | 'running',
+    durationMs: number,
+  ): void {
+    this.audit.record({
+      event: 'limit.stopped',
+      sessionId,
+      workspaceId,
+      account,
+      ip,
+      limit,
+      phase,
+      durationMs,
+    })
+    this.metrics.recordLimitStop(limit)
+  }
+
+  private recordSessionEnd(
+    session: Session,
+    reason: EndReason,
+    durationMs: number,
+    saved: boolean,
+    options: { exitCode?: number; limit?: LimitStopKind } = {},
+  ): void {
+    this.audit.record({
+      event: 'session.ended',
+      sessionId: session.id,
+      workspaceId: session.workspaceId,
+      account: session.userKey,
+      ip: session.ip,
+      runtime: this.runtime.name,
+      reason,
+      durationMs,
+      saved,
+      ...(options.exitCode !== undefined ? { exitCode: options.exitCode } : {}),
+      ...(options.limit !== undefined ? { limit: options.limit } : {}),
+    })
+    this.metrics.recordSessionEnded(reason)
+    if (options.limit !== undefined) {
+      this.recordLimitStop(
+        session.id,
+        session.workspaceId,
+        session.userKey,
+        session.ip,
+        options.limit,
+        'running',
+        durationMs,
+      )
+    }
   }
 
   private async stopContainer(session: Session): Promise<ContainerStopResult> {
@@ -571,6 +763,7 @@ export class SessionManager {
           session,
           'expired',
           'This session reached its 15 minute limit. Start a new session to keep working.',
+          'session-time',
         )
       } else if (
         session.idleSince !== null &&

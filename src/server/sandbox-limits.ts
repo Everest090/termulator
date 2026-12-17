@@ -6,8 +6,21 @@ export const SANDBOX_MAX_MEMORY_BYTES = 512 * 1024 * 1024
 /** How often the host checks total memory when the memory cgroup is not usable. */
 export const SANDBOX_MEMORY_WATCHDOG_INTERVAL_MS = 50
 export const SANDBOX_MAX_DISK_BYTES = 256 * 1024 * 1024
+
+function parseSandboxCpuSeconds(value: string | undefined): number {
+  const trimmed = value?.trim() ?? ''
+  if (!trimmed) return 60
+  const parsed = Number(trimmed)
+  if (!/^\d+$/.test(trimmed) || !Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new Error('TERMINAL_SANDBOX_CPU_SECONDS must be a positive whole number.')
+  }
+  return parsed
+}
+
 /** Total CPU time one local sandbox may use, in seconds. */
-export const SANDBOX_MAX_CPU_SECONDS = 60
+export const SANDBOX_MAX_CPU_SECONDS = parseSandboxCpuSeconds(
+  process.env.TERMINAL_SANDBOX_CPU_SECONDS,
+)
 /** Total CPU bandwidth cap for one sandbox: one CPU core (100% of one CPU). */
 export const SANDBOX_MAX_CPU_PERCENT = 100
 export const SANDBOX_CPU_PERIOD_US = 100_000

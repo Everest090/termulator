@@ -562,8 +562,9 @@ watchdog for CPU. `/api/health` reports `sandboxMemoryQuota` and
 `sandboxCpuQuota` as `cgroup` or `per-process`, and reports
 `sandboxMaxCpuSeconds` and `sandboxMaxCpuPercent`, so operators can see which
 limits are active. Set `TERMINAL_DISABLE_SANDBOX_CGROUPS=1` to make the server
-ignore cgroups and use the host watchdogs. The end-to-end test uses this
-switch to test the fallback paths.
+ignore cgroups and use the host watchdogs. Set `TERMINAL_SANDBOX_CPU_SECONDS`
+to change the total CPU time cap. The end-to-end tests use these settings to
+test the fallback paths and the CPU limit stop message.
 
 Set `TERMINAL_WORKSPACES_DIR` to use one workspace store from more than one
 server process. All processes must use the same folder. Lock entries live in a

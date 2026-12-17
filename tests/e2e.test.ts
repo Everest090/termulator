@@ -877,3 +877,55 @@ test('two servers share the global live session limit', async () => {
     rmSync(tempRoot, { recursive: true, force: true })
   }
 })
+
+test('a sandbox session stops with a clear message at the CPU time cap', async () => {
+  if (!rootfsReady()) {
+    throw new Error(
+      'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
+    )
+  }
+
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-cpu-cap-'))
+  const workspacesDir = join(tempRoot, 'workspaces')
+  const servers: SharedServer[] = []
+  const sockets: TerminalSocket[] = []
+  try {
+    const server = await startSharedStoreServer(tempRoot, workspacesDir, 'cpu-cap', servers, {
+      TERMINAL_SANDBOX_CPU_SECONDS: '2',
+    })
+    const healthResponse = await fetch(`${server.base}/api/health`)
+    expect(healthResponse.status).toBe(200)
+    const health = (await healthResponse.json()) as { sandboxMaxCpuSeconds?: number }
+    expect(health.sandboxMaxCpuSeconds).toBe(2)
+
+    const jar: CookieJar = new Map()
+    expect((await signIn(server.base, jar, 'alice@example.test')).status).toBe(200)
+    const socket = await openLiveSession(server, jar, sockets)
+    socket.ws.send(
+      JSON.stringify({
+        type: 'input',
+        data: "python3 -c 'while True: pass'\r",
+      }),
+    )
+    const ended = await waitFor(
+      'CPU limit stop message',
+      () => socket.controls.find((m) => m.type === 'ended'),
+      15_000,
+    )
+    expect(ended).toEqual({
+      type: 'ended',
+      message:
+        'This session reached its CPU limit and was stopped. Your files in /root are saved.',
+    })
+    expect(await socket.closed).toEqual({ code: 1000, reason: 'limit' })
+  } finally {
+    for (const socket of sockets) socket.close()
+    for (const server of servers) {
+      try {
+        server.proc.kill('SIGKILL')
+      } catch {}
+      await server.proc.exited
+    }
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
+})

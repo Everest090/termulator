@@ -338,11 +338,9 @@ The test creates real E2B sandboxes and checks that outbound network access is
 blocked, file upload and zip download work, a saved workspace restores in a new
 sandbox, and a sandbox left by a simulated server crash ends at its timeout
 without changing the last saved workspace. It kills every sandbox it creates
-when it exits. `E2B_SMOKE_CRASH_TIMEOUT_MS` sets the short timeout for the
-crash check (default `60000`, minimum `10000`).
-`E2B_SMOKE_SANDBOX_TIMEOUT_MS` sets the timeout for the main sessions
-(default `120000`, minimum `10000`). The test harness timeout grows with these
-values.
+when it exits. `E2B_SMOKE_CRASH_TIMEOUT_MS` sets how long the crash sandbox
+lives (default `60000`, minimum `10000`). The test waits for that timeout plus
+one minute.
 
 ### Sign-in allowlist
 

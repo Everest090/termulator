@@ -35,6 +35,8 @@ export type SandboxCpuWatchOptions = {
   burstCpuMs?: number
   procRoot?: string
   kill?: (pid: number, signal?: NodeJS.Signals | number) => unknown
+  /** Runs before each sandbox membership check in the kill loop. Test hook. */
+  beforeKill?: () => void
 }
 
 export type SandboxCpuWatch = {
@@ -245,6 +247,7 @@ export function startSandboxCpuWatch(
         let removedMs = 0
         for (const item of usage) {
           if (removedMs >= overage) break
+          options.beforeKill?.()
           if (
             !processBelongsToSandbox(
               options.pid,

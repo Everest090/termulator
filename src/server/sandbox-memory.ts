@@ -9,6 +9,12 @@ import {
   SANDBOX_MAX_MEMORY_BYTES,
   SANDBOX_MEMORY_WATCHDOG_INTERVAL_MS,
 } from './sandbox-limits'
+import {
+  isSessionLeader,
+  processBelongsToSandbox,
+  readProcessParentPid,
+  readProcessStartTime,
+} from './sandbox-process'
 
 export type ProcessMemory = {
   pid: number
@@ -42,8 +48,12 @@ export type SandboxMemoryWatchOptions = {
   procRoot?: string
   statfs?: SandboxMemoryStatfs
   kill?: (pid: number, signal?: NodeJS.Signals | number) => unknown
-  /** Called after the watchdog kills a process to bring memory under the cap. */
-  onKill?: (pid: number) => void
+  /**
+   * Called after the watchdog kills a process to bring memory under the cap.
+   * stopsSandbox is true when the kill can end the sandbox, such as a kill of
+   * the session leader or one of its parent launchers.
+   */
+  onKill?: (pid: number, stopsSandbox: boolean) => void
 }
 
 export type SandboxMemoryWatch = {
@@ -173,6 +183,26 @@ export function readSandboxTmpfsBytes(
   return total
 }
 
+function criticalSandboxPids(
+  pids: number[],
+  procRoot: string,
+  rootPid: number,
+): Set<number> {
+  const critical = new Set<number>([rootPid])
+  for (const pid of pids) {
+    if (!isSessionLeader(procRoot, pid)) continue
+    let current: number | null = pid
+    const seen = new Set<number>()
+    while (current !== null && current > 1 && !seen.has(current)) {
+      seen.add(current)
+      critical.add(current)
+      if (current === rootPid) break
+      current = readProcessParentPid(procRoot, current)
+    }
+  }
+  return critical
+}
+
 /**
  * Watches a local sandbox's total memory when it has no usable memory cgroup.
  * It sums host RSS for the process tree and the used bytes of the sandbox
@@ -195,6 +225,7 @@ export function startSandboxMemoryWatch(
     ((pid: number, signal?: NodeJS.Signals | number) => {
       process.kill(pid, signal)
     })
+  const rootStartTime = readProcessStartTime(procRoot, options.pid)
   let stopped = false
   let timer: ReturnType<typeof setTimeout> | null = null
 
@@ -233,15 +264,26 @@ export function startSandboxMemoryWatch(
       const totalBytes = tree.rssBytes + tmpfsBytes
       if (totalBytes > maxBytes) {
         let remaining = totalBytes
+        const critical = criticalSandboxPids(tree.pids, procRoot, options.pid)
         const processes = [...tree.processes].sort(
           (a, b) => b.rssBytes - a.rssBytes,
         )
         for (const proc of processes) {
           if (remaining <= maxBytes) break
+          if (
+            !processBelongsToSandbox(
+              options.pid,
+              proc.pid,
+              procRoot,
+              rootStartTime,
+            )
+          ) {
+            continue
+          }
           try {
             kill(proc.pid, 'SIGKILL')
             remaining -= proc.rssBytes
-            options.onKill?.(proc.pid)
+            options.onKill?.(proc.pid, critical.has(proc.pid))
           } catch {}
         }
       }

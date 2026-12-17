@@ -5,6 +5,7 @@ import {
   SANDBOX_CPU_WATCHDOG_INTERVAL_MS,
   SANDBOX_MAX_CPU_SECONDS,
 } from './sandbox-limits'
+import { processBelongsToSandbox, readProcessStartTime } from './sandbox-process'
 
 /** Linux /proc stat reports CPU time in USER_HZ, which is 100 on Linux. */
 const PROC_TICKS_PER_SECOND = 100
@@ -157,6 +158,8 @@ export function startSandboxCpuWatch(
     ((pid: number, signal?: NodeJS.Signals | number) => {
       process.kill(pid, signal)
     })
+  const procRoot = options.procRoot ?? '/proc'
+  const rootStartTime = readProcessStartTime(procRoot, options.pid)
 
   const clearTimer = () => {
     if (timer !== null) clearTimeout(timer)
@@ -195,7 +198,7 @@ export function startSandboxCpuWatch(
         useCgroup = false
       }
 
-      const tree = readProcessTreeCpu(options.pid, options.procRoot)
+      const tree = readProcessTreeCpu(options.pid, procRoot)
       if (!tree) {
         schedule()
         return
@@ -242,6 +245,16 @@ export function startSandboxCpuWatch(
         let removedMs = 0
         for (const item of usage) {
           if (removedMs >= overage) break
+          if (
+            !processBelongsToSandbox(
+              options.pid,
+              item.pid,
+              procRoot,
+              rootStartTime,
+            )
+          ) {
+            continue
+          }
           try {
             kill(item.pid, 'SIGKILL')
             removedMs += item.deltaMs

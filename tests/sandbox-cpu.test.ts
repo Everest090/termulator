@@ -7,10 +7,17 @@ import {
   readProcessTreeCpu,
   startSandboxCpuWatch,
 } from '../src/server/sandbox-cpu'
+import { processBelongsToSandbox } from '../src/server/sandbox-process'
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
-function procStat(pid: number, ppid: number, ticks: number, cutime = 0): string {
+function procStat(
+  pid: number,
+  ppid: number,
+  ticks: number,
+  cutime = 0,
+  startTime = '1000',
+): string {
   const fields = [
     'S',
     String(ppid),
@@ -27,6 +34,11 @@ function procStat(pid: number, ppid: number, ticks: number, cutime = 0): string 
     '0',
     String(cutime),
     '0',
+    '0',
+    '0',
+    '0',
+    '0',
+    startTime,
   ]
   return `${pid} (test) ${fields.join(' ')}\n`
 }
@@ -50,6 +62,25 @@ test('process tree CPU total includes descendants and waited child time', () => 
     // 20 + (30 + 10) + 5 = 65 ticks at 100 ticks per second = 650 ms.
     expect(tree!.cpuMs).toBe(650)
     expect(readProcessTreeCpu(999, proc)).toBeNull()
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
+})
+
+test('process membership rejects a reused root process start time', () => {
+  const temp = mkdtempSync(join(projectRoot, '.runtime', 'sandbox-cpu-test-'))
+  try {
+    const proc = join(temp, 'proc')
+    const add = (pid: number, ppid: number, startTime: string) => {
+      mkdirSync(join(proc, String(pid)), { recursive: true })
+      writeFileSync(join(proc, String(pid), 'stat'), procStat(pid, ppid, 0, 0, startTime))
+    }
+    add(100, 1, '1000')
+    add(101, 100, '1000')
+    expect(processBelongsToSandbox(100, 101, proc, '1000')).toBe(true)
+    expect(processBelongsToSandbox(100, 999, proc, '1000')).toBe(false)
+    add(100, 1, '2000')
+    expect(processBelongsToSandbox(100, 101, proc, '1000')).toBe(false)
   } finally {
     rmSync(temp, { recursive: true, force: true })
   }

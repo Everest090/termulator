@@ -891,7 +891,7 @@ test('a sandbox session stops with a clear message at the CPU time cap', async (
   const sockets: TerminalSocket[] = []
   try {
     const server = await startSharedStoreServer(tempRoot, workspacesDir, 'cpu-cap', servers, {
-      TERMINAL_SANDBOX_CPU_SECONDS: '2',
+      TERMINAL_TEST_SANDBOX_CPU_SECONDS: '2',
     })
     const healthResponse = await fetch(`${server.base}/api/health`)
     expect(healthResponse.status).toBe(200)
@@ -901,10 +901,11 @@ test('a sandbox session stops with a clear message at the CPU time cap', async (
     const jar: CookieJar = new Map()
     expect((await signIn(server.base, jar, 'alice@example.test')).status).toBe(200)
     const socket = await openLiveSession(server, jar, sockets)
+    const marker = `cpu-saved-${Math.random().toString(36).slice(2, 8)}`
     socket.ws.send(
       JSON.stringify({
         type: 'input',
-        data: "python3 -c 'while True: pass'\r",
+        data: `echo ${marker} > /root/cpu-cap.txt; python3 -c 'while True: pass'\r`,
       }),
     )
     const ended = await waitFor(
@@ -918,6 +919,30 @@ test('a sandbox session stops with a clear message at the CPU time cap', async (
         'This session reached its CPU limit and was stopped. Your files in /root are saved.',
     })
     expect(await socket.closed).toEqual({ code: 1000, reason: 'limit' })
+
+    const nextJar: CookieJar = new Map()
+    expect((await signIn(server.base, nextJar, 'alice@example.test')).status).toBe(200)
+    const next = await openLiveSession(server, nextJar, sockets)
+    next.ws.send(
+      JSON.stringify({
+        type: 'input',
+        data: 'cat /root/cpu-cap.txt; echo CPU-SAVED-OK\r',
+      }),
+    )
+    await waitFor(
+      'saved CPU workspace file',
+      () => {
+        const output = next.output()
+        return output.includes(marker) && output.includes('CPU-SAVED-OK')
+      },
+      15_000,
+    )
+    next.ws.send(JSON.stringify({ type: 'input', data: 'exit 0\r' }))
+    await waitFor(
+      'reopened session exit',
+      () => next.controls.find((m) => m.type === 'exit'),
+      15_000,
+    )
   } finally {
     for (const socket of sockets) socket.close()
     for (const server of servers) {
@@ -942,14 +967,37 @@ test('sessions stopped by process, memory and disk limits show clear messages', 
   const servers: SharedServer[] = []
   const sockets: TerminalSocket[] = []
   try {
-    const server = await startSharedStoreServer(tempRoot, workspacesDir, 'limit-messages', servers)
-    const cases = [
+    const auditLog = join(tempRoot, 'audit.log')
+    const server = await startSharedStoreServer(tempRoot, workspacesDir, 'limit-messages', servers, {
+      TERMINAL_AUDIT_LOG: auditLog,
+    })
+    const auditEvents = (sessionId: string) =>
+      readFileSync(auditLog, 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .filter((event) => event.sessionId === sessionId)
+    const cases: {
+      kind: 'process' | 'memory' | 'disk'
+      command: string
+      message: string
+      quiet?: boolean
+    }[] = [
       {
         kind: 'process',
         command:
           "exec /bin/sh -c 'i=0; while [ $i -lt 90 ]; do sleep 30 & i=$((i+1)); done; wait'\r",
         message:
           'This session reached its process limit and was stopped. Your files in /root are saved.',
+      },
+      {
+        kind: 'process',
+        command:
+          "exec /bin/sh -c 'i=0; while [ $i -lt 90 ]; do sleep 30 & i=$((i+1)); done; wait' 2>/dev/null\r",
+        message:
+          'This session reached its process limit and was stopped. Your files in /root are saved.',
+        quiet: true,
       },
       {
         kind: 'memory',
@@ -977,7 +1025,72 @@ test('sessions stopped by process, memory and disk limits show clear messages', 
         25_000,
       )
       expect(ended).toEqual({ type: 'ended', message: item.message })
+      if (item.quiet) {
+        expect(socket.output()).not.toContain("can't fork")
+      }
       expect(await socket.closed).toEqual({ code: 1000, reason: 'limit' })
+      expect(auditEvents(socket.sessionId)).toContainEqual(
+        expect.objectContaining({
+          event: 'limit.stopped',
+          limit: item.kind,
+          phase: 'running',
+        }),
+      )
+      expect(auditEvents(socket.sessionId)).toContainEqual(
+        expect.objectContaining({
+          event: 'session.ended',
+          reason: 'limit',
+          limit: item.kind,
+          saved: true,
+        }),
+      )
+    }
+  } finally {
+    for (const socket of sockets) socket.close()
+    for (const server of servers) {
+      try {
+        server.proc.kill('SIGKILL')
+      } catch {}
+      await server.proc.exited
+    }
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
+})
+
+test('plain non-zero exits and a user kill show the generic exit message', async () => {
+  if (!rootfsReady()) {
+    throw new Error(
+      'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
+    )
+  }
+
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-plain-exit-'))
+  const workspacesDir = join(tempRoot, 'workspaces')
+  const servers: SharedServer[] = []
+  const sockets: TerminalSocket[] = []
+  try {
+    const server = await startSharedStoreServer(tempRoot, workspacesDir, 'plain-exit', servers)
+    const cases = [
+      { command: 'exit 2', code: 2 },
+      { command: 'exit 1', code: 1 },
+      { command: 'kill -9 $$', code: 137 },
+    ]
+    for (const item of cases) {
+      const jar: CookieJar = new Map()
+      expect((await signIn(server.base, jar, 'alice@example.test')).status).toBe(200)
+      const socket = await openLiveSession(server, jar, sockets)
+      socket.ws.send(JSON.stringify({ type: 'input', data: `${item.command}\r` }))
+      const exit = await waitFor(
+        `generic exit ${item.code}`,
+        () =>
+          socket.controls.find(
+            (m): m is Extract<ServerMessage, { type: 'exit' }> => m.type === 'exit',
+          ),
+        15_000,
+      )
+      expect(exit).toEqual({ type: 'exit', code: item.code })
+      expect(socket.controls.find((m) => m.type === 'ended')).toBeUndefined()
+      expect(await socket.closed).toEqual({ code: 1000, reason: 'exit' })
     }
   } finally {
     for (const socket of sockets) socket.close()

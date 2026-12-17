@@ -50,6 +50,13 @@ case "$tty_path" in
     ;;
 esac
 
+# The wrapper writes exit facts here after the login shell exits. The file is
+# on the host side, so the report still works when the sandbox disk is full.
+LIMIT_FLAGS="$INSTANCE/limit-flags"
+: > "$LIMIT_FLAGS"
+: > "$ROOT/.limit-flags"
+mount --bind "$LIMIT_FLAGS" "$ROOT/.limit-flags" 2>/dev/null || true
+
 # Kernel limits for every process in this sandbox:
 # - RLIMIT_NPROC is counted for this user namespace, so it caps only this
 #   sandbox at its own process limit.
@@ -75,10 +82,79 @@ status=0
   /usr/sbin/chroot "$ROOT" /usr/bin/env -i \
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   HOME=/root TERM=xterm-256color LANG=C.UTF-8 \
-  /bin/sh -c '
-    cd /root
-    /bin/busybox setsid -c /bin/sh -l
-    exit $?
+  /usr/bin/python3 -c '
+import errno, json, os, sys
+pid = os.fork()
+if pid == 0:
+    try:
+        os.chdir("/root")
+        os.execv("/bin/busybox", ["/bin/busybox", "setsid", "-c", "/bin/sh", "-l"])
+    finally:
+        os._exit(127)
+_, status = os.waitpid(pid, 0)
+if os.WIFSIGNALED(status):
+    sig = os.WTERMSIG(status)
+    code = 128 + sig
+else:
+    sig = 0
+    code = os.WEXITSTATUS(status)
+process_limit = False
+if code == 2:
+    # The login shell itself used one process slot, so a full table now has
+    # one free slot. Hold one probe child and try a second fork. The second
+    # fork fails only when the table was full before the shell exited.
+    try:
+        read_fd, write_fd = os.pipe()
+        holder = os.fork()
+        if holder == 0:
+            os.close(write_fd)
+            try:
+                os.read(read_fd, 1)
+            finally:
+                os._exit(0)
+        os.close(read_fd)
+        try:
+            probe = os.fork()
+            if probe == 0:
+                os._exit(0)
+            os.waitpid(probe, 0)
+        except OSError as error:
+            process_limit = error.errno == errno.EAGAIN
+        finally:
+            try:
+                os.kill(holder, 9)
+            except OSError:
+                pass
+            os.close(write_fd)
+            try:
+                os.waitpid(holder, 0)
+            except OSError:
+                pass
+    except OSError:
+        pass
+disk_full = False
+if code != 0:
+    probe_path = "/.coding-terminal-disk-probe"
+    try:
+        fd = os.open(probe_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, b"x")
+        finally:
+            os.close(fd)
+        os.unlink(probe_path)
+    except OSError as error:
+        if error.errno in (errno.ENOSPC, errno.EDQUOT):
+            disk_full = True
+        try:
+            os.unlink(probe_path)
+        except OSError:
+            pass
+try:
+    with open("/.limit-flags", "w") as handle:
+        json.dump({"signal": sig, "processLimit": process_limit, "diskFull": disk_full}, handle)
+except OSError:
+    pass
+sys.exit(code)
   ' || status=$?
 
 # Copy /root to a staging folder while the sandbox root is still mounted, and

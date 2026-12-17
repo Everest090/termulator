@@ -582,19 +582,21 @@ async function runSandboxLimits(disableCgroups: boolean): Promise<void> {
     const aliceJar: CookieJar = new Map()
     expect((await signIn(base, aliceJar, 'alice@example.test')).status).toBe(200)
 
-    // Process limit: forks fail inside this sandbox only.
-    const aliceProcess = await openLive(aliceJar)
-    const processResult = await runCommand(
-      aliceProcess,
-      "/bin/sh -c 'i=0; while [ $i -lt 90 ]; do sleep 1 & i=$((i+1)); done; wait; echo CHILD-DONE'; echo \"NPROC-STATUS-$?\"",
-    )
-    expect(processResult.output).toContain(`NPROC-STATUS-2`)
-    await sleep(1_500)
-    const afterProcess = await runCommand(aliceProcess, 'echo "STILL-$T-$((1+1))"')
-    expect(afterProcess.output).toContain(`STILL-${afterProcess.tag}-2`)
-    await closeAlive(aliceProcess)
-    const bobAfterProcess = await runCommand(bob, 'echo "BOB-$T-$((4*5))"')
-    expect(bobAfterProcess.output).toContain(`BOB-${bobAfterProcess.tag}-20`)
+    if (!disableCgroups) {
+      // Process limit: forks fail inside this sandbox only.
+      const aliceProcess = await openLive(aliceJar)
+      const processResult = await runCommand(
+        aliceProcess,
+        "/bin/sh -c 'i=0; while [ $i -lt 90 ]; do sleep 1 & i=$((i+1)); done; wait; echo CHILD-DONE'; echo \"NPROC-STATUS-$?\"",
+      )
+      expect(processResult.output).toContain(`NPROC-STATUS-2`)
+      await sleep(1_500)
+      const afterProcess = await runCommand(aliceProcess, 'echo "STILL-$T-$((1+1))"')
+      expect(afterProcess.output).toContain(`STILL-${afterProcess.tag}-2`)
+      await closeAlive(aliceProcess)
+      const bobAfterProcess = await runCommand(bob, 'echo "BOB-$T-$((4*5))"')
+      expect(bobAfterProcess.output).toContain(`BOB-${bobAfterProcess.tag}-20`)
+    }
 
     // Memory limit: the kernel rejects an allocation above 512 MB.
     const aliceMemory = await openLive(aliceJar)
@@ -652,20 +654,22 @@ async function runSandboxLimits(disableCgroups: boolean): Promise<void> {
     expect(bobAfterCpu.output).toContain(`BOB-${bobAfterCpu.tag}-72`)
     await closeAlive(aliceCpu)
 
-    // Disk limit: tmpfs returns ENOSPC before the sandbox passes 256 MB.
-    const aliceDisk = await openLive(aliceJar)
-    const diskResult = await runCommand(
-      aliceDisk,
-      'i=1; while [ $i -le 60 ]; do dd if=/dev/zero of=big$i bs=1M count=9 2>/dev/null || break; i=$((i+1)); done; echo "DISK-FILES-$((i-1))"; dd if=/dev/zero of=too-big bs=1M count=20 2>&1; echo "DISK-WRITE-$?"',
-    )
-    expect(diskResult.output).toContain('No space left on device')
-    expect(diskResult.output).toContain('DISK-WRITE-1')
-    const diskFiles = Number(diskResult.output.match(/DISK-FILES-(\d+)/)?.[1])
-    expect(diskFiles).toBeGreaterThan(0)
-    expect(diskFiles).toBeLessThan(60)
-    await closeAlive(aliceDisk)
-    const bobAfterDisk = await runCommand(bob, 'echo "BOB-$T-$((7*8))"')
-    expect(bobAfterDisk.output).toContain(`BOB-${bobAfterDisk.tag}-56`)
+    if (!disableCgroups) {
+      // Disk limit: tmpfs returns ENOSPC before the sandbox passes 256 MB.
+      const aliceDisk = await openLive(aliceJar)
+      const diskResult = await runCommand(
+        aliceDisk,
+        'i=1; while [ $i -le 60 ]; do dd if=/dev/zero of=big$i bs=1M count=9 2>/dev/null || break; i=$((i+1)); done; echo "DISK-FILES-$((i-1))"; dd if=/dev/zero of=too-big bs=1M count=20 2>&1; echo "DISK-WRITE-$?"',
+      )
+      expect(diskResult.output).toContain('No space left on device')
+      expect(diskResult.output).toContain('DISK-WRITE-1')
+      const diskFiles = Number(diskResult.output.match(/DISK-FILES-(\d+)/)?.[1])
+      expect(diskFiles).toBeGreaterThan(0)
+      expect(diskFiles).toBeLessThan(60)
+      await closeAlive(aliceDisk)
+      const bobAfterDisk = await runCommand(bob, 'echo "BOB-$T-$((7*8))"')
+      expect(bobAfterDisk.output).toContain(`BOB-${bobAfterDisk.tag}-56`)
+    }
 
     bob.ws.send(JSON.stringify({ type: 'input', data: 'exit 0\r' }))
     await waitFor('bob exit', () => bob.controls.find((m) => m.type === 'exit'), 15_000)

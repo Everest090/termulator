@@ -120,3 +120,41 @@ test('fallback memory watchdog kills the largest process when total memory passe
     rmSync(temp, { recursive: true, force: true })
   }
 })
+
+test('fallback memory watchdog kills every process when tmpfs alone passes the cap', async () => {
+  const temp = mkdtempSync(join(projectRoot, '.runtime', 'sandbox-memory-test-'))
+  try {
+    const proc = join(temp, 'proc')
+    addProc(proc, 100, 1, 2 * MB)
+    addProc(proc, 101, 100, 4 * MB)
+    addProc(proc, 102, 101, 6 * MB)
+    const instanceDir = join(temp, 'instances', 'id')
+    writeFileSync(
+      join(proc, '100', 'mountinfo'),
+      `61 48 0:36 / ${instanceDir}/upper rw - tmpfs tmpfs rw\n`,
+    )
+    const killed: number[] = []
+    const watch = startSandboxMemoryWatch({
+      pid: 100,
+      instanceDir,
+      procRoot: proc,
+      maxBytes: 128 * MB,
+      intervalMs: 10,
+      statfs: () => ({ blocks: 200, bfree: 0, bsize: MB }),
+      kill: (pid) => {
+        killed.push(pid)
+        rmSync(join(proc, String(pid)), { recursive: true, force: true })
+      },
+    })
+    try {
+      const deadline = Date.now() + 2_000
+      while (killed.length < 3 && Date.now() < deadline) await sleep(10)
+      await sleep(40)
+      expect(killed.sort((a, b) => a - b)).toEqual([100, 101, 102])
+    } finally {
+      watch.stop()
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
+})

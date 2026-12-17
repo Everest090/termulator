@@ -23,7 +23,9 @@ bun run test       # end-to-end check of a real terminal session
 `bun run test` sets up the image if needed and runs `tests/e2e.test.ts`,
 `tests/workspace.test.ts`, `tests/workspace-store.test.ts`, `tests/files.test.ts`,
 `tests/runtime.test.ts`, `tests/managed-runtime.test.ts`, `tests/auth.test.ts`,
-`tests/races.test.ts` and `tests/observability.test.ts`.
+`tests/races.test.ts`, `tests/observability.test.ts` and `tests/e2b-smoke.test.ts`.
+The E2B smoke test is skipped unless `E2B_SMOKE=1`. Set `E2B_API_KEY` too
+so the test can run.
 The tests start their own server on a free port with separate instance and
 workspace folders and their own test allowlist and sign-in code, so they can
 run while the dev server is running. They sign in, start a session, run a
@@ -43,7 +45,9 @@ that share one store. The managed runtime
 test uses a fake sandbox API factory and filesystem to check sign-in, the
 no-network create options, input, output, resize, stop and start failure, file
 uploads, zip downloads, usage, saved workspaces and restore without network
-calls.
+calls. The opt-in E2B smoke test creates real E2B sandboxes and checks no
+network access, file upload and download, workspace save and restore, and
+crash cleanup.
 The auth test checks the email allowlist, signed cookies, sign-out, sign-in
 failure rate limits, API rate limits, shared rate limit state, open local
 development and the closed managed runtime. The e2e test starts two servers on
@@ -313,6 +317,32 @@ sandbox. A managed workspace with no live session and no saved copy returns a
 message to start a session first. Set the same `TERMINAL_WORKSPACES_DIR` on
 servers that share a workspace folder. Sign-in and limits apply to both
 runtime paths.
+
+### Real E2B smoke test
+
+`tests/e2b-smoke.test.ts` is an opt-in test for the real E2B managed runtime.
+It is skipped in normal test runs. Set `E2B_API_KEY` (and optionally
+`E2B_TEMPLATE`) and run:
+
+```sh
+bun run test:e2b
+```
+
+or:
+
+```sh
+E2B_SMOKE=1 bun test tests/e2b-smoke.test.ts
+```
+
+The test creates real E2B sandboxes and checks that outbound network access is
+blocked, file upload and zip download work, a saved workspace restores in a new
+sandbox, and a sandbox left by a simulated server crash ends at its timeout
+without changing the last saved workspace. It kills every sandbox it creates
+when it exits. `E2B_SMOKE_CRASH_TIMEOUT_MS` sets the short timeout for the
+crash check (default `60000`, minimum `10000`).
+`E2B_SMOKE_SANDBOX_TIMEOUT_MS` sets the timeout for the main sessions
+(default `120000`, minimum `10000`). The test harness timeout grows with these
+values.
 
 ### Sign-in allowlist
 

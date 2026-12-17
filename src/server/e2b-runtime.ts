@@ -75,7 +75,7 @@ export type ManagedSandbox = {
       cwd?: string
       user?: string
     }): Promise<ManagedSandboxPtyHandle>
-    streamInput(pid: number): ManagedSandboxInputHandle
+    streamInput(pid: number, opts?: { timeoutMs?: number }): ManagedSandboxInputHandle
     resize(pid: number, size: { cols: number; rows: number }): Promise<void>
     kill(pid: number): Promise<boolean>
   }
@@ -231,7 +231,9 @@ export class E2BSandboxRuntime implements ContainerRuntime {
         signal,
       )
       throwIfAborted(signal)
-      input = sandbox.pty.streamInput(handle.pid)
+      // The input stream has its own 60 second default timeout. Keep it open
+      // for the whole session, just like the PTY itself.
+      input = sandbox.pty.streamInput(handle.pid, { timeoutMs: 0 })
       throwIfAborted(signal)
     } catch (error) {
       await sandbox.kill().catch(() => {})

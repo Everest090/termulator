@@ -262,6 +262,7 @@ class FakeManagedSandbox implements ManagedSandbox {
   inputs: (string | Uint8Array)[] = []
   sizes: { cols: number; rows: number }[] = []
   ptyKills: number[] = []
+  streamInputTimeouts: (number | undefined)[] = []
   inputCloses = 0
   sandboxKills = 0
   killResult = true
@@ -281,14 +282,17 @@ class FakeManagedSandbox implements ManagedSandbox {
       })
       return { pid: 77, wait: () => wait }
     },
-    streamInput: (_pid: number) => ({
-      send: async (data: string | Uint8Array): Promise<void> => {
-        this.inputs.push(data)
-      },
-      close: async (): Promise<void> => {
-        this.inputCloses += 1
-      },
-    }),
+    streamInput: (_pid: number, opts?: { timeoutMs?: number }) => {
+      this.streamInputTimeouts.push(opts?.timeoutMs)
+      return {
+        send: async (data: string | Uint8Array): Promise<void> => {
+          this.inputs.push(data)
+        },
+        close: async (): Promise<void> => {
+          this.inputCloses += 1
+        },
+      }
+    },
     resize: async (
       _pid: number,
       size: { cols: number; rows: number },
@@ -453,6 +457,7 @@ test('managed runtime requires sign-in and runs a sandbox with no network', asyn
       user: 'root',
       timeoutMs: 0,
     })
+    expect(sandbox.streamInputTimeouts).toEqual([0])
     expect(session.homeDir).toBeNull()
     expect(session.workspace).toBeDefined()
 

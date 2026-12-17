@@ -214,6 +214,7 @@ function App() {
   const hostRef = useRef<HTMLDivElement>(null)
   const wsRef = useRef<WebSocket | null>(null)
   const tokenRef = useRef<string | null>(null)
+  const reconnectNowRef = useRef<(() => void) | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const terminalEndedRef = useRef(false)
   const [auth, setAuth] = useState<AuthState>({ status: 'checking' })
@@ -381,7 +382,7 @@ function App() {
           ? 'reconnecting'
           : current,
       )
-      setNotice('Reconnecting to your session…')
+      setNotice('Connection lost. Reconnecting to your session…')
       const delay =
         RECONNECT_DELAYS_MS[Math.min(reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)]!
       reconnectAttempt += 1
@@ -390,6 +391,17 @@ function App() {
         void connect()
       }, Math.min(delay, remaining))
     }
+
+    const reconnectNow = () => {
+      if (disposed || connecting || terminalEndedRef.current) return
+      clearReconnectTimer()
+      reconnectAttempt = 0
+      const previous = wsRef.current
+      wsRef.current = null
+      previous?.close()
+      void connect()
+    }
+    reconnectNowRef.current = reconnectNow
 
     async function connect() {
       if (disposed || connecting || terminalEndedRef.current) return
@@ -437,7 +449,7 @@ function App() {
       wsRef.current = ws
 
       ws.onopen = () => {
-        if (disposed) return
+        if (disposed || wsRef.current !== ws) return
         ws.send(
           JSON.stringify({
             type: 'resize',
@@ -448,7 +460,7 @@ function App() {
       }
 
       ws.onmessage = (event) => {
-        if (disposed) return
+        if (disposed || wsRef.current !== ws) return
         if (event.data instanceof ArrayBuffer) {
           terminal.write(new Uint8Array(event.data))
           return
@@ -497,8 +509,8 @@ function App() {
       }
 
       ws.onclose = (event) => {
-        if (disposed) return
-        if (wsRef.current === ws) wsRef.current = null
+        if (disposed || wsRef.current !== ws) return
+        wsRef.current = null
         if (terminalEndedRef.current) return
         if (event.code === 4001) {
           terminalEndedRef.current = true
@@ -514,6 +526,7 @@ function App() {
 
     return () => {
       disposed = true
+      reconnectNowRef.current = null
       clearReconnectTimer()
       observer.disconnect()
       wsRef.current?.close()
@@ -662,6 +675,15 @@ function App() {
           </span>
           {status === 'ready' && remaining !== null && (
             <span className="timer">Ends in {formatRemaining(remaining)}</span>
+          )}
+          {status === 'reconnecting' && (
+            <button
+              type="button"
+              className="tool-button"
+              onClick={() => reconnectNowRef.current?.()}
+            >
+              Reconnect
+            </button>
           )}
           <button
             type="button"

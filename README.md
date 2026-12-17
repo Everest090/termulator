@@ -383,8 +383,8 @@ runtime then fails to start.
 - Signed-in API requests per IP address: 120 in 60 seconds.
 - Global live sessions: 10 by default. Set `TERMINAL_MAX_SESSIONS` to change it.
 - Windows: a session ends after 15 minutes; a disconnected browser keeps its
-  container for 60 seconds, and the page reconnects automatically during that
-time.
+  container for 60 seconds. The page reconnects automatically during that
+  time and shows a Reconnect button for an immediate retry.
 
 A user is the signed-in email from the `ct_user` cookie. In open local
 development the user is `local@dev.local`. A browser cannot get a new user

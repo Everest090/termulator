@@ -29,8 +29,8 @@ workspace folders and their own test allowlist and sign-in code, so they can
 run while the dev server is running. They sign in, start a session, run a
 command, check that host files and the network are hidden, and check that the
 container is stopped and its folder is removed on exit. They also check that
-per-sandbox process, memory and disk limits are hard kernel caps that leave
-another session live, and that
+per-sandbox process, memory and disk limits leave another session live, that
+memory uses a total cgroup cap when the host allows it, and that
 files in `/root` are saved for the same account, come back in the next
 session, stay separate for another account, recover after a server crash, and
 follow the workspace size limits. The workspace store test checks backup
@@ -47,9 +47,10 @@ The auth test checks the email allowlist, signed cookies, sign-out, sign-in
 failure rate limits, API rate limits, open local development and the closed
 managed runtime. The race test checks HTTP pending-start cancellation on
 sign-out, sign-in and session end, plus lock contention for upload, download,
-usage, save, prune and server shutdown. The observability test checks session
-and limit-stop audit events and counters, prune-removal events and counters,
-and HTTP sign-in failure logs and metrics.
+usage, save, prune and server shutdown. The sandbox-cgroup test checks cgroup
+setup, the fallback mode and the pre-attach process gate. The observability
+test checks session and limit-stop audit events and counters, prune-removal
+events and counters, and HTTP sign-in failure logs and metrics.
 
 `bun run dev` runs `scripts/setup-rootfs.sh` first. It downloads a small Alpine
 Linux root filesystem (about 3 MB), installs Python 3, Node.js and npm with
@@ -101,11 +102,15 @@ shared use.
   `createContainerRuntime()` picker. `CONTAINER_RUNTIME` selects the backend and
   defaults to `local`.
 - `src/server/local-runtime.ts` — the local development runtime. It uses
-  Linux namespaces, gives each session a private tmpfs root, saves and restores
-  workspaces, and starts and stops the local shell process.
+  Linux namespaces, gives each session a private writable tmpfs layer over a
+  shared read-only base image, saves and restores workspaces, and starts and
+  stops the local shell process.
 - `src/server/sandbox-limits.ts` — the process, memory, disk and entry limits
   for one local sandbox. `scripts/container-enter.sh` applies them with kernel
   limits and a tmpfs mount.
+- `src/server/sandbox-cgroup.ts` — creates one cgroup v2 child per local
+  sandbox with a total `memory.max` cap when the host lets the server write
+  cgroups, and reports whether the fallback per-process limit is active.
 - `src/server/session-config.ts` — the global live session limit from
   `TERMINAL_MAX_SESSIONS`.
 - `src/server/e2b-runtime.ts` — the managed sandbox runtime. It uses the E2B
@@ -137,16 +142,15 @@ shared use.
 - `src/server/container.ts` — low-level local helpers: builds the `unshare`
   command, tracks instance folders, and stops stale launchers.
 - `scripts/setup-rootfs.sh` — downloads the base image, installs `python3`,
-  `nodejs` and `npm` into it, and writes the sample programs `hello.py` and
-  `hello.js`. The install runs in a user namespace, so it needs no root access
-  on the host.
-- `scripts/container-enter.sh` — runs inside the new namespaces. It mounts a
-  limited tmpfs root, copies the base image into it, applies the kernel
-  limits, mounts a private `/proc`, `/dev` entries and `/dev/pts`, enters the
-  chroot, and starts the shell in its own session with a controlling terminal.
-  It copies `/root` back out when the shell exits.
-- Each session gets its own full copy of the image, about 115 MB, inside its
-  tmpfs root. Its disk limit includes that copy.
+  `nodejs` and `npm` into it, adds the shared jitless Node wrapper, and writes
+  the sample programs `hello.py` and `hello.js`. The install runs in a user
+  namespace, so it needs no root access on the host.
+- `scripts/container-enter.sh` — runs inside the new namespaces. It mounts
+  the shared read-only base image with a limited tmpfs writable layer (or a
+  full tmpfs copy when overlayfs is unavailable), applies the kernel limits,
+  mounts a private `/proc`, `/dev` entries and `/dev/pts`, enters the chroot,
+  and starts the shell in its own session with a controlling terminal. It
+  copies `/root` back out when the shell exits.
 
 ### Why namespaces instead of Docker
 
@@ -155,7 +159,7 @@ access, so Docker cannot run here. Each container is built from Linux
 namespaces, the same kernel features Docker uses:
 
 - user namespace: the shell is "root" only inside its own namespace
-- mount namespace and chroot: a private copy of the Alpine filesystem; host
+- mount namespace and chroot: a private view of the Alpine filesystem; host
   files are not visible, and PID 1 stays in the chroot so `/proc/1/root` cannot
   reach host files
 - PID namespace: the shell cannot see host processes
@@ -194,23 +198,46 @@ as hard caps instead of polling with a monitor:
 - Processes and threads: 64 per sandbox. `RLIMIT_NPROC` is counted for each
   sandbox user namespace, so one sandbox cannot block forks in another. A fork
   past the limit fails with a resource error, and the shell can exit.
-- Memory: 512 MB of virtual address space per process with `RLIMIT_AS`. A
-  large allocation fails with `MemoryError` or `ENOMEM` and the session can
+- Memory: 512 MB total for one sandbox when cgroup v2 is available. The
+  server creates one cgroup per sandbox with `memory.max=512M` and
+  `memory.swap.max=0`, so all processes together cannot pass 512 MB. The tmpfs
+  files in `/root` and `/tmp` count toward this total. When the total reaches
+  the cap, the kernel OOM killer stops a process in the sandbox; the session
+  can continue if the shell survives.
+- Each process also has `RLIMIT_AS=512M`, which caps its virtual address space.
+  A large allocation fails with `MemoryError` or `ENOMEM` and the session can
   continue. The Node.js wrapper runs Node in jitless mode so it fits under
-  this hard cap.
-- Disk: 256 MB and 20,000 entries for one sandbox. The container mounts a
-  tmpfs root with `size=256M,nr_inodes=20000`, so writes fail with `ENOSPC`
-  when it is full. This includes the private copy of the base image, about
-  115 MB, leaving room for about 140 MB of new files. The limit covers all
-  files in the sandbox, including `/root` and `/tmp`. The tmpfs uses memory
-  while the sandbox runs.
+  this cap. On hosts where the server cannot create a cgroup (for example, a
+  non-root server with a read-only or not-delegated cgroup folder), this
+  per-process cap is the only memory limit. Multiple processes can then use
+  more than 512 MB together.
+- Disk: 256 MB and 20,000 entries for files added or changed in one sandbox.
+  The writable layer is a tmpfs with `size=256M,nr_inodes=20000`, so writes
+  fail with `ENOSPC` when it is full. The shared base image is mounted
+  read-only below this layer, so it does not use each sandbox's 256 MB or
+  20,000 entries. The limit covers all writable files in the sandbox,
+  including `/root` and `/tmp`. The tmpfs uses memory while the sandbox runs,
+  and its pages count toward the 512 MB cgroup total when that quota is active.
+  Without the cgroup quota, the writable tmpfs is outside `RLIMIT_AS`, so a
+  full 256 MB writable layer can add up to 256 MB of RAM per sandbox on top of
+  process memory.
 - Each process gets 60 seconds of CPU time and each file can be at most
   10 MB. Core dumps are off.
 
+The base image is stored once on host disk (about 115 MB) and mounted as a
+shared read-only lower layer when overlayfs is allowed in the sandbox user
+namespace. Each sandbox then keeps only its own writable changes in its tmpfs,
+so idle sessions do not each copy the image into RAM. In a local check, 10
+idle sessions added about 6 MB of available memory in total, not counting the
+shared base image page cache. If overlayfs is not available in the user
+namespace, the launcher falls back to copying the whole base image into each
+sandbox tmpfs, which uses about 115 MB of RAM per session (about 1.15 GB at
+the default 10-session limit).
+
 When the kernel rejects an operation, the command gets the error and the
 session keeps running unless the shell exits. The server still tries to save
-`/root` if it is within the saved workspace limits. The tmpfs root is removed
-when the sandbox stops; the container copies `/root` to the host before a
+`/root` if it is within the saved workspace limits. The writable tmpfs layer
+is removed when the sandbox stops; the container copies `/root` to the host before a
 normal exit, and a forced stop saves `/root` while the sandbox is alive.
 These limits guard against mistakes and simple abuse. They do not make a
 hardened sandbox.
@@ -371,7 +398,8 @@ sandbox.
 
 The constants and messages live in `src/server/limits.ts` and
 `src/server/sandbox-limits.ts`, and `/api/health` reports the runtime name,
-bind address, sign-in configuration state and limit values.
+bind address, sign-in configuration state, limit values and local memory
+quota mode (`cgroup` or `per-process`).
 
 ### Audit logs and metrics
 
@@ -460,6 +488,12 @@ that have not been saved for 30 days and leftover temporary save folders.
 Cleanup runs at startup, after each save, and once an hour. To change these
 limits, edit the constants in `src/server/workspace.ts` and the welcome text
 in `scripts/setup-rootfs.sh`.
+
+On a host where the server can write cgroup v2, it creates a `coding-terminal`
+folder in the cgroup mount and a child cgroup for each sandbox. Set
+`TERMINAL_SANDBOX_CGROUP_DIR` to an empty delegated cgroup folder to use a
+different location. `/api/health` reports `sandboxMemoryQuota` as `cgroup` or
+`per-process` so operators can see which limit is active.
 
 Set `TERMINAL_WORKSPACES_DIR` to use one workspace store from more than one
 server process. All processes must use the same folder. The lock files live in

@@ -29,6 +29,7 @@ import {
 import { resolveListenHost } from './listen'
 import { operatorMetrics } from './metrics'
 import { createContainerRuntime } from './runtime'
+import { sandboxCgroups } from './sandbox-cgroup'
 import {
   SANDBOX_MAX_DISK_BYTES,
   SANDBOX_MAX_MEMORY_BYTES,
@@ -460,6 +461,8 @@ const server = Bun.serve<{
         maxRequestsPerIp: MAX_REQUESTS_PER_IP,
         sandboxMaxProcesses: SANDBOX_MAX_PROCESSES,
         sandboxMaxMemoryBytes: SANDBOX_MAX_MEMORY_BYTES,
+        sandboxMemoryQuota:
+          runtime.name === 'local' ? sandboxCgroups.mode : 'managed',
         sandboxMaxDiskBytes: SANDBOX_MAX_DISK_BYTES,
         sessionTtlMs: SESSION_TTL_MS,
       })

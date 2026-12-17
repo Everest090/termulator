@@ -51,7 +51,19 @@ EOS
   done
 fi
 
+# Node.js needs jitless mode to fit under the per-process memory cap. Put the
+# wrapper in the shared base image once so each sandbox does not have to copy
+# the node binary into its writable layer.
+if [ -x "$ROOTFS/usr/bin/node" ] && [ ! -e "$ROOTFS/usr/bin/node.real" ]; then
+  mv "$ROOTFS/usr/bin/node" "$ROOTFS/usr/bin/node.real"
+fi
+if [ -x "$ROOTFS/usr/bin/node.real" ]; then
+  printf '#!/bin/sh\nexec /usr/bin/node.real --jitless --no-expose-wasm "$@"\n' > "$ROOTFS/usr/bin/node"
+  chmod 755 "$ROOTFS/usr/bin/node"
+fi
+
 mkdir -p "$ROOTFS/root" "$ROOTFS/tmp"
+chmod 1777 "$ROOTFS/tmp"
 
 # Small sample programs, saved in the login home folder.
 cat > "$ROOTFS/root/hello.py" <<'PYEOF'

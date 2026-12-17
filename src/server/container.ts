@@ -42,12 +42,13 @@ export function rootfsReady(): boolean {
     existsSync(join(rootfsDir, 'bin', 'busybox')) &&
     existsSync(join(rootfsDir, 'usr', 'bin', 'python3')) &&
     existsSync(join(rootfsDir, 'usr', 'bin', 'node')) &&
+    existsSync(join(rootfsDir, 'usr', 'bin', 'node.real')) &&
     existsSync(join(rootfsDir, 'usr', 'bin', 'npm')) &&
     existsSync(enterScript)
   )
 }
 
-/** Makes the host folders for one session. The container mounts its tmpfs root here. */
+/** Makes the host folders for one session. The container mounts its root here. */
 export function createInstance(id: string): string {
   const dir = instanceDir(id)
   rmSync(dir, { recursive: true, force: true })
@@ -60,7 +61,7 @@ export function createInstance(id: string): string {
   return root
 }
 
-/** Host path to one session's private tmpfs root for a live launcher process. */
+/** Host path to one session's live root for a launcher process. */
 export function liveInstanceRoot(pid: number, root: string): string {
   return `/proc/${pid}/root${root}`
 }

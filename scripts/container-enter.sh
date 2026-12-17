@@ -1,32 +1,37 @@
 #!/bin/sh
 # Runs inside the new user, mount, PID, UTS, IPC and network namespaces.
-# It mounts a limited tmpfs root, applies kernel limits, and starts the shell.
+# It mounts a shared read-only base image with a limited writable tmpfs layer,
+# applies kernel limits, and starts the shell.
 set -e
 ROOT="$1"
 BASE="$2"
 SEED="$3"
 SAVE="$4"
-PROCESS_LIMIT="${5:-64}"
-MEMORY_BYTES="${6:-536870912}"
-DISK_BYTES="${7:-268435456}"
-ENTRY_LIMIT="${8:-20000}"
+PROCESS_LIMIT="$5"
+MEMORY_BYTES="$6"
+DISK_BYTES="$7"
+ENTRY_LIMIT="$8"
 
 # Do not let bind mounts spread back to the host mount namespace.
 mount --make-rprivate / 2>/dev/null || true
 
-# The tmpfs size and inode limits are hard kernel caps for the whole sandbox.
-mount -t tmpfs -o "size=$DISK_BYTES,nr_inodes=$ENTRY_LIMIT,mode=755" tmpfs "$ROOT"
-cp -a "$BASE"/. "$ROOT"/
+# Keep the base image shared as a read-only lower layer. Only files added or
+# changed by this sandbox use its limited tmpfs upper layer. If overlayfs is
+# not allowed in this user namespace, fall back to a full tmpfs copy.
+INSTANCE="$(dirname "$ROOT")"
+UPPER="$INSTANCE/upper"
+mkdir -p "$UPPER"
+mount -t tmpfs -o "size=$DISK_BYTES,nr_inodes=$ENTRY_LIMIT,mode=700" tmpfs "$UPPER"
+mkdir -p "$UPPER/data" "$UPPER/work"
+if ! mount -t overlay overlay -o "lowerdir=$BASE,upperdir=$UPPER/data,workdir=$UPPER/work" "$ROOT" 2>/dev/null; then
+  umount "$UPPER" 2>/dev/null || true
+  mount -t tmpfs -o "size=$DISK_BYTES,nr_inodes=$ENTRY_LIMIT,mode=755" tmpfs "$ROOT"
+  cp -a "$BASE"/. "$ROOT"/
+fi
 if [ -d "$SEED/root" ]; then
   rm -rf "$ROOT/root"
   mkdir -p "$ROOT/root"
   cp -a "$SEED/root/." "$ROOT/root/"
-fi
-# Node.js needs jitless mode to fit under the memory address space cap.
-if [ -x "$ROOT/usr/bin/node" ] && [ ! -e "$ROOT/usr/bin/node.real" ]; then
-  mv "$ROOT/usr/bin/node" "$ROOT/usr/bin/node.real"
-  printf '#!/bin/sh\nexec /usr/bin/node.real --jitless --no-expose-wasm "$@"\n' > "$ROOT/usr/bin/node"
-  chmod 755 "$ROOT/usr/bin/node"
 fi
 
 for dev in null zero full random urandom tty; do
@@ -43,13 +48,15 @@ case "$tty_path" in
     mount --bind "$tty_path" "$ROOT$tty_path"
     ;;
 esac
-chmod 1777 "$ROOT/tmp"
 
 # Kernel limits for every process in this sandbox:
 # - RLIMIT_NPROC is counted for this user namespace, so it caps only this
 #   sandbox at its own process limit.
-# - RLIMIT_AS caps one process at the sandbox memory limit. The node wrapper
-#   runs Node.js in jitless mode so it fits under this address space limit.
+# - RLIMIT_AS caps each process's virtual address space at the memory limit.
+#   The server also puts the sandbox in its own cgroup v2 memory.max cap when
+#   the host allows it; that cap covers all processes together. RLIMIT_AS stays
+#   as the per-process fallback and keeps single-process allocations bounded.
+#   The shared node wrapper runs Node.js in jitless mode so it fits under this cap.
 # - RLIMIT_FSIZE caps each file at 10 MB, RLIMIT_CPU gives 60 seconds and core
 #   dumps are off.
 status=0
@@ -69,11 +76,8 @@ status=0
     exit $?
   ' || status=$?
 
-# Copy /root to the host while the tmpfs is still mounted, so a normal shell
-# exit can save the workspace after the container is gone.
-rm -rf "$SAVE"
+# Copy /root to the host while the sandbox root is still mounted, so a normal
+# shell exit can save the workspace after the container is gone.
 mkdir -p "$SAVE/root"
-if [ -d "$ROOT/root" ]; then
-  cp -a "$ROOT/root/." "$SAVE/root/" 2>/dev/null || true
-fi
+cp -a "$ROOT/root/." "$SAVE/root/" 2>/dev/null || true
 exit "$status"

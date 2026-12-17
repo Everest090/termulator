@@ -20,6 +20,12 @@ import {
   type ContainerStopResult,
 } from './runtime'
 import {
+  attachGatedProcess,
+  gatedCommand,
+  releaseSandboxMemoryQuota,
+  sandboxCgroups,
+} from './sandbox-cgroup'
+import {
   pruneWorkspaces,
   restoreWorkspace,
   saveWorkspace,
@@ -32,8 +38,10 @@ const HOST_ENV = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: '/root' }
 
 /**
  * Local development runtime. Each container is a Linux namespace container
- * started from scripts/container-enter.sh. Its root filesystem is a private
- * tmpfs with kernel limits for disk, entries, processes and memory.
+ * started from scripts/container-enter.sh. It shares a read-only base image
+ * with a private tmpfs writable layer. Kernel limits cover disk, entries and
+ * processes. Memory uses a per-sandbox cgroup cap when available and an
+ * RLIMIT_AS cap per process as a fallback.
  */
 export class LocalContainerRuntime implements ContainerRuntime {
   readonly name = 'local'
@@ -83,6 +91,14 @@ export class LocalContainerRuntime implements ContainerRuntime {
       throw error
     }
 
+    let memoryQuota = sandboxCgroups.create(sessionId)
+    const releaseQuota = (): Promise<void> => {
+      const current = memoryQuota
+      if (!current) return Promise.resolve()
+      memoryQuota = null
+      return releaseSandboxMemoryQuota(current)
+    }
+
     let active = false
     const pending: Uint8Array[] = []
     let terminal: Bun.Terminal
@@ -97,6 +113,7 @@ export class LocalContainerRuntime implements ContainerRuntime {
         },
       })
     } catch (error) {
+      await releaseQuota()
       removeInstance(sessionId)
       throw error
     }
@@ -104,11 +121,19 @@ export class LocalContainerRuntime implements ContainerRuntime {
     let proc: Bun.Subprocess
     try {
       throwIfAborted(signal)
-      proc = Bun.spawn(containerCommand(root), { terminal, env: HOST_ENV })
+      const command = containerCommand(root)
+      proc = Bun.spawn(memoryQuota ? gatedCommand(command) : command, {
+        terminal,
+        env: HOST_ENV,
+      })
+      if (memoryQuota && !(await attachGatedProcess(memoryQuota, proc.pid))) {
+        await releaseQuota()
+      }
     } catch (error) {
       try {
         terminal.close()
       } catch {}
+      await releaseQuota()
       removeInstance(sessionId)
       throw error
     }
@@ -122,6 +147,7 @@ export class LocalContainerRuntime implements ContainerRuntime {
       try {
         terminal.close()
       } catch {}
+      await releaseQuota()
       removeInstance(sessionId)
       throw abortError()
     }
@@ -135,6 +161,7 @@ export class LocalContainerRuntime implements ContainerRuntime {
     let exited = false
     void proc.exited.then((code) => {
       exited = true
+      void releaseQuota()
       onExit(code)
     })
 
@@ -157,6 +184,7 @@ export class LocalContainerRuntime implements ContainerRuntime {
         try {
           terminal.close()
         } catch {}
+        await releaseQuota()
         // The container script copies /root to saveDir before a normal exit.
         if (!saved) saved = saveWorkspace(workspaceId, saveDir)
         try {

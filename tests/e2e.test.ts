@@ -512,6 +512,7 @@ test('per-sandbox process, memory and disk limits are kernel caps and leave anot
             sandboxMaxProcesses: number
             sandboxMaxMemoryBytes: number
             sandboxMaxDiskBytes: number
+            sandboxMemoryQuota: 'cgroup' | 'per-process'
           }
           return data.ok && data.containerImageReady ? data : false
         } catch {
@@ -523,6 +524,7 @@ test('per-sandbox process, memory and disk limits are kernel caps and leave anot
     expect(health.sandboxMaxProcesses).toBe(SANDBOX_MAX_PROCESSES)
     expect(health.sandboxMaxMemoryBytes).toBe(SANDBOX_MAX_MEMORY_BYTES)
     expect(health.sandboxMaxDiskBytes).toBe(SANDBOX_MAX_DISK_BYTES)
+    expect(['cgroup', 'per-process']).toContain(health.sandboxMemoryQuota)
 
     const openLive = async (jar: CookieJar): Promise<TerminalSocket> => {
       const socket = await connectSocket(base, port, jar)
@@ -591,6 +593,18 @@ test('per-sandbox process, memory and disk limits are kernel caps and leave anot
     expect(afterMemory.output).toContain(`STILL-${afterMemory.tag}-4`)
     const nodeResult = await runCommand(aliceMemory, 'node hello.js')
     expect(nodeResult.output).toContain('hello from Node.js 3')
+    if (health.sandboxMemoryQuota === 'cgroup') {
+      // Four children each stay below the per-process cap but pass the total
+      // cgroup cap together, so at least one is stopped before it reports in.
+      const aggregate = await runCommand(
+        aliceMemory,
+        "rm -f /tmp/agg-ok-*; for i in 1 2 3 4; do python3 -c 'import sys,time; x=bytearray(150*1024*1024); x[::4096]=b\"X\"*((len(x)+4095)//4096); open(\"/tmp/agg-ok-\"+sys.argv[1],\"w\").write(\"ok\"); time.sleep(4)' $i & done; sleep 2; echo \"AGG-OK-$(ls /tmp/agg-ok-* 2>/dev/null | wc -l)\"; wait",
+      )
+      const aggregateCount = Number(
+        aggregate.output.match(/AGG-OK-(\d+)/)?.[1],
+      )
+      expect(aggregateCount).toBeLessThan(4)
+    }
     await closeAlive(aliceMemory)
     const bobAfterMemory = await runCommand(bob, 'echo "BOB-$T-$((6*7))"')
     expect(bobAfterMemory.output).toContain(`BOB-${bobAfterMemory.tag}-42`)

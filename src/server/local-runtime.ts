@@ -176,10 +176,10 @@ export class LocalContainerRuntime implements ContainerRuntime {
       if (stopPromise) return stopPromise
       stopPromise = withWorkspaceLock<ContainerStopResult>(workspaceId, async () => {
         active = false
-        // Save while the tmpfs root still belongs to a live container.
+        // Save while the sandbox root still belongs to a live container.
         let saved: ReturnType<typeof saveWorkspace> | null = null
-        if (!exited) saved = saveWorkspace(workspaceId, liveRoot)
         if (!exited) {
+          saved = saveWorkspace(workspaceId, liveRoot)
           try {
             proc.kill('SIGKILL')
           } catch {}

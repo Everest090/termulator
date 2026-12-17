@@ -774,3 +774,31 @@ test('resetInstances saves marked leftover instances and drops unmarked ones', a
     rmSync(temp, { recursive: true, force: true })
   }
 })
+
+test('overlapping resetInstances runs save and cleanup once', async () => {
+  const temp = makeTempRoot('ws-reset-overlap-')
+  const instances = join(temp, 'instances')
+  const store = join(temp, 'workspaces')
+  const id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+  try {
+    writeRoot(join(instances, id, 'rootfs'), { 'once.txt': 'once\n' })
+    writeFileSync(join(instances, id, 'workspace'), WID)
+    let saves = 0
+    const reset = () =>
+      resetInstances(
+        async (workspaceId, root) => {
+          saves += 1
+          await Bun.sleep(20)
+          saveWorkspace(workspaceId, root, store)
+        },
+        instances,
+        store,
+      )
+    await Promise.all([reset(), reset()])
+    expect(saves).toBe(1)
+    expect(readFileSync(join(savedWorkspaceRoot(WID, store)!, 'once.txt'), 'utf8')).toBe('once\n')
+    expect(readdirSync(instances)).toEqual([])
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
+})

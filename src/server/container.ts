@@ -121,35 +121,55 @@ export async function resetInstances(
 ): Promise<void> {
   if (existsSync(dir)) {
     for (const id of readdirSync(dir)) {
+      if (!INSTANCE_ID_PATTERN.test(id)) continue
       // Another live server process still owns this instance and its session.
       if (ownedByLiveServer(id, dir)) continue
-      const root = join(dir, id, 'rootfs')
-      const saveDir = join(dir, id, 'save')
-      const launcherPid = staleLauncherPid(id, dir)
-      let sourceRoot = existsSync(join(saveDir, 'root')) ? saveDir : root
-      if (launcherPid) {
-        const live = liveInstanceRoot(launcherPid, root)
-        if (existsSync(join(live, 'root'))) sourceRoot = live
-      }
-      if (save) {
+      let workspaceId = ''
+      try {
+        workspaceId = readFileSync(join(dir, id, 'workspace'), 'utf8').trim()
+      } catch {}
+      const cleanup = async () => {
+        // Recheck after waiting for the lock: another reset may have finished,
+        // or this instance may now belong to a live server.
+        if (ownedByLiveServer(id, dir)) return
+        const instance = join(dir, id)
+        if (!existsSync(instance)) return
+        const { root, launcherPid } = staleInstanceSource(id, dir)
+        if (save && workspaceId) {
+          try {
+            await save(workspaceId, root)
+          } catch {}
+        }
+        if (launcherPid !== null) {
+          try {
+            process.kill(launcherPid, 'SIGKILL')
+          } catch {}
+        }
         try {
-          const workspaceId = readFileSync(join(dir, id, 'workspace'), 'utf8').trim()
-          if (workspaceId) {
-            await withWorkspaceLock(
-              workspaceId,
-              () => save(workspaceId, sourceRoot),
-              workspacesDir,
-            )
-          }
+          rmSync(instance, { recursive: true, force: true })
         } catch {}
       }
-      killStaleLauncher(id, dir)
-      try {
-        rmSync(join(dir, id), { recursive: true, force: true })
-      } catch {}
+      if (workspaceId) await withWorkspaceLock(workspaceId, cleanup, workspacesDir)
+      else await cleanup()
     }
   }
   mkdirSync(dir, { recursive: true })
+}
+
+function staleInstanceSource(
+  id: string,
+  dir: string,
+): { root: string; launcherPid: number | null } {
+  const instance = join(dir, id)
+  const root = join(instance, 'rootfs')
+  const saveDir = join(instance, 'save')
+  const launcherPid = staleLauncherPid(id, dir)
+  if (launcherPid !== null) {
+    const live = liveInstanceRoot(launcherPid, root)
+    if (existsSync(join(live, 'root'))) return { root: live, launcherPid }
+  }
+  if (existsSync(join(saveDir, 'root'))) return { root: saveDir, launcherPid }
+  return { root, launcherPid }
 }
 
 function staleLauncherPid(id: string, dir: string): number | null {
@@ -163,20 +183,13 @@ function staleLauncherPid(id: string, dir: string): number | null {
   return null
 }
 
-function killStaleLauncher(id: string, dir: string): void {
-  const pid = staleLauncherPid(id, dir)
-  if (pid === null) return
-  try {
-    process.kill(pid, 'SIGKILL')
-  } catch {}
-}
-
 /**
  * Docker is not available in this environment, so each container is built
  * from Linux namespaces: a private user map, PID tree, mount table, UTS,
  * IPC and network stack, plus a chroot into the session's own root filesystem.
- * Only the unshare command is built here; the mounts and limits live in
- * scripts/container-enter.sh.
+ * The base image is shared read-only with a small writable tmpfs upper layer
+ * per sandbox. Only the unshare command is built here; the mounts and limits
+ * live in scripts/container-enter.sh.
  */
 export function containerCommand(root: string): string[] {
   const instance = dirname(root)

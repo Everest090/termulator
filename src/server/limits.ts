@@ -1,4 +1,9 @@
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { isIP } from 'node:net'
+import { hostname } from 'node:os'
+import { join } from 'node:path'
+import { withWorkspaceLock } from './workspace-lock'
+import { defaultWorkspacesDir } from './workspace-store'
 
 /** Basic abuse limits for public hosting. Users are identified by their
  * signed-in email address; network limits use the client IP address. */
@@ -15,6 +20,17 @@ export const SIGN_IN_WINDOW_MS = 10 * 60 * 1000
 export const MAX_REQUESTS_PER_USER = 60
 export const MAX_REQUESTS_PER_IP = 120
 export const API_RATE_WINDOW_MS = 60 * 1000
+
+export const GLOBAL_CAPACITY_MESSAGE =
+  'All terminal slots are busy. Close another session or try again in a few minutes.'
+
+const HOST = hostname()
+const LIMITS_DIR = '.limits'
+const STATE_FILE = 'state.json'
+const LIMITS_LOCK_ID = '__limits__'
+const LIVE_LEASE_MS = 16 * 60 * 1000
+const MAX_RATE_WINDOW_MS = Math.max(START_WINDOW_MS, SIGN_IN_WINDOW_MS, API_RATE_WINDOW_MS)
+const localLiveTokens = new Set<string>()
 
 function normalizeIp(value: string | null | undefined): string | null {
   if (!value) return null
@@ -46,161 +62,399 @@ export type SessionLimitReason =
   | 'ip-live'
   | 'user-start-rate'
   | 'ip-start-rate'
+  | 'global-capacity'
+  | 'limit-error'
+
+type LimitFailure = { ok: false; message: string; reason: SessionLimitReason }
 
 export type LimitResult =
-  | { ok: true; release: () => void }
-  | { ok: false; message: string; reason: SessionLimitReason }
+  | { ok: true; release: () => void | Promise<void> }
+  | LimitFailure
+
+type LiveLease = {
+  userKey: string
+  ip: string
+  host: string
+  pid: number
+  /** Last time the owning process refreshed this lease. */
+  seenAt: number
+}
+
+type SharedLimitState = {
+  live: Record<string, LiveLease>
+  startsByUser: Record<string, number[]>
+  startsByIp: Record<string, number[]>
+  rates: Record<string, Record<string, number[]>>
+}
+
+function emptyState(): SharedLimitState {
+  return { live: {}, startsByUser: {}, startsByIp: {}, rates: {} }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
+}
+
+function toTimeLists(value: unknown): Record<string, number[]> {
+  const result: Record<string, number[]> = {}
+  if (!isRecord(value)) return result
+  for (const [key, times] of Object.entries(value)) {
+    if (!Array.isArray(times)) continue
+    const fresh = times.filter(isFiniteNumber)
+    if (fresh.length > 0) result[key] = fresh
+  }
+  return result
+}
+
+function parseState(raw: string): SharedLimitState {
+  const parsed: unknown = JSON.parse(raw)
+  if (!isRecord(parsed)) return emptyState()
+  const live: Record<string, LiveLease> = {}
+  if (isRecord(parsed.live)) {
+    for (const [token, value] of Object.entries(parsed.live)) {
+      if (!isRecord(value)) continue
+      const { userKey, ip, host, pid, seenAt } = value
+      if (
+        typeof userKey !== 'string' ||
+        typeof ip !== 'string' ||
+        typeof host !== 'string' ||
+        typeof pid !== 'number' ||
+        !Number.isInteger(pid) ||
+        pid <= 0 ||
+        !isFiniteNumber(seenAt)
+      ) {
+        continue
+      }
+      live[token] = { userKey, ip, host, pid, seenAt }
+    }
+  }
+  const rates: Record<string, Record<string, number[]>> = {}
+  if (isRecord(parsed.rates)) {
+    for (const [name, value] of Object.entries(parsed.rates)) {
+      const records = toTimeLists(value)
+      if (Object.keys(records).length > 0) rates[name] = records
+    }
+  }
+  return {
+    live,
+    startsByUser: toTimeLists(parsed.startsByUser),
+    startsByIp: toTimeLists(parsed.startsByIp),
+    rates,
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+function pruneTimestampList(
+  map: Record<string, number[]>,
+  windowMs: number,
+  now: number,
+): void {
+  for (const key of Object.keys(map)) {
+    const fresh = map[key]!.filter((time) => now - time < windowMs)
+    if (fresh.length === 0) delete map[key]
+    else map[key] = fresh
+  }
+}
+
+function pruneState(state: SharedLimitState, now: number): void {
+  for (const [token, lease] of Object.entries(state.live)) {
+    if (lease.host === HOST) {
+      if (lease.pid === process.pid) {
+        if (localLiveTokens.has(token)) lease.seenAt = now
+        else delete state.live[token]
+      } else if (!isProcessAlive(lease.pid)) {
+        delete state.live[token]
+      }
+    } else if (now - lease.seenAt > LIVE_LEASE_MS) {
+      delete state.live[token]
+    }
+  }
+  pruneTimestampList(state.startsByUser, START_WINDOW_MS, now)
+  pruneTimestampList(state.startsByIp, START_WINDOW_MS, now)
+  for (const name of Object.keys(state.rates)) {
+    const records = state.rates[name]!
+    pruneTimestampList(records, MAX_RATE_WINDOW_MS, now)
+    if (Object.keys(records).length === 0) delete state.rates[name]
+  }
+}
+
+/**
+ * Small JSON state file in the shared workspace store. Every read and write
+ * runs under the workspace lock, so server processes using the same store see
+ * one shared set of live session slots and rate limit windows.
+ */
+export class SharedLimitStore {
+  constructor(private readonly dir = defaultWorkspacesDir()) {}
+
+  transaction<T>(now: number, task: (state: SharedLimitState) => T): Promise<T> {
+    return withWorkspaceLock(
+      LIMITS_LOCK_ID,
+      () => {
+        const limitsDir = join(this.dir, LIMITS_DIR)
+        mkdirSync(limitsDir, { recursive: true })
+        const statePath = join(limitsDir, STATE_FILE)
+        let state = emptyState()
+        try {
+          state = parseState(readFileSync(statePath, 'utf8'))
+        } catch {}
+        pruneState(state, now)
+        const result = task(state)
+        const tempPath = join(limitsDir, `.state-${process.pid}-${crypto.randomUUID()}.tmp`)
+        try {
+          writeFileSync(tempPath, JSON.stringify(state), { mode: 0o600 })
+          renameSync(tempPath, statePath)
+        } catch (error) {
+          try {
+            rmSync(tempPath, { force: true })
+          } catch {}
+          throw error
+        }
+        return result
+      },
+      this.dir,
+    )
+  }
+}
+
+type ReserveResult = LimitFailure | { ok: true; token: string }
+
+function fail(reason: SessionLimitReason, message: string): LimitFailure {
+  return { ok: false, reason, message }
+}
+
+function reserveInState(
+  state: SharedLimitState,
+  userKey: string,
+  ip: string,
+  maxLiveSessions: number,
+  now: number,
+): ReserveResult {
+  const live = Object.values(state.live)
+  if (live.length >= maxLiveSessions) {
+    return fail('global-capacity', GLOBAL_CAPACITY_MESSAGE)
+  }
+  if (live.filter((lease) => lease.userKey === userKey).length >= MAX_LIVE_SESSIONS_PER_USER) {
+    return fail(
+      'user-live',
+      'This account already has a live session. Close it before you start another.',
+    )
+  }
+  if (live.filter((lease) => lease.ip === ip).length >= MAX_LIVE_SESSIONS_PER_IP) {
+    return fail(
+      'ip-live',
+      'Too many live sessions from this network address. Wait for one to end and try again.',
+    )
+  }
+  const userStarts = state.startsByUser[userKey] ?? []
+  if (userStarts.length >= MAX_STARTS_PER_USER) {
+    return fail(
+      'user-start-rate',
+      'This account started too many sessions. Wait a few minutes and try again.',
+    )
+  }
+  const ipStarts = state.startsByIp[ip] ?? []
+  if (ipStarts.length >= MAX_STARTS_PER_IP) {
+    return fail(
+      'ip-start-rate',
+      'This network address started too many sessions. Wait a few minutes and try again.',
+    )
+  }
+
+  const token = crypto.randomUUID()
+  state.startsByUser[userKey] = [...userStarts, now]
+  state.startsByIp[ip] = [...ipStarts, now]
+  state.live[token] = {
+    userKey,
+    ip,
+    host: HOST,
+    pid: process.pid,
+    seenAt: now,
+  }
+  return { ok: true, token }
+}
 
 export class SessionLimiter {
-  private liveByUser = new Map<string, number>()
-  private liveByIp = new Map<string, number>()
-  private startsByUser = new Map<string, number[]>()
-  private startsByIp = new Map<string, number[]>()
+  private readonly state = emptyState()
 
-  constructor(private readonly now: () => number = () => Date.now()) {}
+  constructor(
+    private readonly now: () => number = () => Date.now(),
+    private readonly shared?: SharedLimitStore,
+  ) {}
 
   /**
    * Checks the live session limits and the start rate limits, then reserves
    * one live slot. Call release() when the sandbox has stopped.
    */
-  reserve(userKey: string, ip: string): LimitResult {
+  reserve(
+    userKey: string,
+    ip: string,
+    maxLiveSessions = Number.POSITIVE_INFINITY,
+  ): LimitResult | Promise<LimitResult> {
     const now = this.now()
-    const userStarts = this.recentStarts(this.startsByUser, userKey, now)
-    const ipStarts = this.recentStarts(this.startsByIp, ip, now)
-    if ((this.liveByUser.get(userKey) ?? 0) >= MAX_LIVE_SESSIONS_PER_USER) {
-      return {
-        ok: false,
-        reason: 'user-live',
-        message: 'This account already has a live session. Close it before you start another.',
-      }
-    }
-    if ((this.liveByIp.get(ip) ?? 0) >= MAX_LIVE_SESSIONS_PER_IP) {
-      return {
-        ok: false,
-        reason: 'ip-live',
-        message:
-          'Too many live sessions from this network address. Wait for one to end and try again.',
-      }
-    }
-    if (userStarts.length >= MAX_STARTS_PER_USER) {
-      return {
-        ok: false,
-        reason: 'user-start-rate',
-        message: 'This account started too many sessions. Wait a few minutes and try again.',
-      }
-    }
-    if (ipStarts.length >= MAX_STARTS_PER_IP) {
-      return {
-        ok: false,
-        reason: 'ip-start-rate',
-        message: 'This network address started too many sessions. Wait a few minutes and try again.',
-      }
+    const shared = this.shared
+    if (!shared) {
+      pruneState(this.state, now)
+      const result = reserveInState(this.state, userKey, ip, maxLiveSessions, now)
+      if (!result.ok) return result
+      localLiveTokens.add(result.token)
+      return { ok: true, release: this.releaseToken(result.token) }
     }
 
-    userStarts.push(now)
-    ipStarts.push(now)
-    this.startsByUser.set(userKey, userStarts)
-    this.startsByIp.set(ip, ipStarts)
-    this.liveByUser.set(userKey, (this.liveByUser.get(userKey) ?? 0) + 1)
-    this.liveByIp.set(ip, (this.liveByIp.get(ip) ?? 0) + 1)
-
-    let released = false
-    return {
-      ok: true,
-      release: () => {
-        if (released) return
-        released = true
-        this.decrement(this.liveByUser, userKey)
-        this.decrement(this.liveByIp, ip)
-      },
-    }
+    return this.reserveShared(shared, userKey, ip, maxLiveSessions, now)
   }
 
-  /** Drops start records outside the time window. */
-  prune(now = this.now()): void {
-    for (const map of [this.startsByUser, this.startsByIp]) {
-      for (const [key, times] of map) {
-        const fresh = times.filter((time) => now - time < START_WINDOW_MS)
-        if (fresh.length === 0) map.delete(key)
-        else map.set(key, fresh)
-      }
-    }
-  }
-
-  private recentStarts(
-    map: Map<string, number[]>,
-    key: string,
+  private async reserveShared(
+    shared: SharedLimitStore,
+    userKey: string,
+    ip: string,
+    maxLiveSessions: number,
     now: number,
-  ): number[] {
-    const fresh = (map.get(key) ?? []).filter((time) => now - time < START_WINDOW_MS)
-    if (fresh.length === 0) map.delete(key)
-    else map.set(key, fresh)
-    return fresh
+  ): Promise<LimitResult> {
+    let token: string | null = null
+    try {
+      const result = await shared.transaction(now, (state) => {
+        const reserved = reserveInState(state, userKey, ip, maxLiveSessions, now)
+        if (reserved.ok) {
+          token = reserved.token
+          localLiveTokens.add(reserved.token)
+        }
+        return reserved
+      })
+      if (!result.ok) return result
+      return { ok: true, release: this.releaseToken(result.token, shared) }
+    } catch (error) {
+      if (token) localLiveTokens.delete(token)
+      throw error
+    }
   }
 
-  private decrement(map: Map<string, number>, key: string): void {
-    const next = (map.get(key) ?? 0) - 1
-    if (next <= 0) map.delete(key)
-    else map.set(key, next)
+  /** Refreshes local live leases and drops expired records. */
+  prune(now = this.now()): void | Promise<void> {
+    if (!this.shared) {
+      pruneState(this.state, now)
+      return
+    }
+    return this.shared.transaction(now, () => undefined)
   }
+
+  private releaseToken(
+    token: string,
+    shared?: SharedLimitStore,
+  ): () => void | Promise<void> {
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      if (!shared) {
+        delete this.state.live[token]
+        localLiveTokens.delete(token)
+        return
+      }
+      return shared
+        .transaction(this.now(), (state) => {
+          delete state.live[token]
+        })
+        .catch(() => {
+          // The lease expires or is removed when the process or host is gone.
+        })
+        .finally(() => {
+          localLiveTokens.delete(token)
+        })
+    }
+  }
+}
+
+type SharedRateLimiterOptions = {
+  store: SharedLimitStore
+  name: string
 }
 
 /** Sliding-window counter for sign-in failures and HTTP API rate limits. */
 export class RateLimiter {
-  private records = new Map<string, number[]>()
+  private records: Record<string, number[]> = {}
 
   constructor(
     private readonly limit: number,
     private readonly windowMs: number,
     private readonly now: () => number = () => Date.now(),
+    private readonly shared?: SharedRateLimiterOptions,
   ) {}
 
-  private fresh(key: string, now: number): number[] {
-    const fresh = (this.records.get(key) ?? []).filter(
-      (time) => now - time < this.windowMs,
-    )
-    if (fresh.length === 0) this.records.delete(key)
-    else this.records.set(key, fresh)
+  private fresh(records: Record<string, number[]>, key: string, now: number): number[] {
+    const fresh = (records[key] ?? []).filter((time) => now - time < this.windowMs)
+    if (fresh.length === 0) delete records[key]
+    else records[key] = fresh
     return fresh
   }
 
+  private withRecords<T>(now: number, task: (records: Record<string, number[]>) => T): T | Promise<T> {
+    const shared = this.shared
+    if (!shared) return task(this.records)
+    return shared.store.transaction(now, (state) => {
+      const records = (state.rates[shared.name] ??= {})
+      return task(records)
+    })
+  }
+
   /** True when the key is under its limit now. */
-  canUse(key: string): boolean {
-    return this.fresh(key, this.now()).length < this.limit
+  canUse(key: string): boolean | Promise<boolean> {
+    const now = this.now()
+    return this.withRecords(now, (records) => this.fresh(records, key, now).length < this.limit)
   }
 
   /** Records one hit when the key is under its limit. */
-  take(key: string): boolean {
+  take(key: string): boolean | Promise<boolean> {
     const now = this.now()
-    const fresh = this.fresh(key, now)
-    if (fresh.length >= this.limit) return false
-    fresh.push(now)
-    this.records.set(key, fresh)
-    return true
+    return this.withRecords(now, (records) => {
+      const fresh = this.fresh(records, key, now)
+      if (fresh.length >= this.limit) return false
+      records[key] = [...fresh, now]
+      return true
+    })
   }
 
   /** Records one hit without a limit check, for counting failed attempts. */
-  record(key: string): void {
+  record(key: string): void | Promise<void> {
     const now = this.now()
-    const fresh = this.fresh(key, now)
-    fresh.push(now)
-    this.records.set(key, fresh)
+    return this.withRecords(now, (records) => {
+      const fresh = this.fresh(records, key, now)
+      records[key] = [...fresh, now]
+    })
   }
 
-  retryAfterSeconds(key: string): number {
+  retryAfterSeconds(key: string): number | Promise<number> {
     const now = this.now()
-    const fresh = this.fresh(key, now)
-    if (fresh.length < this.limit) return 0
-    // Wait until enough of the oldest records expire to drop below the limit.
-    const oldest = fresh[fresh.length - this.limit]!
-    return Math.max(1, Math.ceil((this.windowMs - (now - oldest)) / 1000))
+    return this.withRecords(now, (records) => {
+      const fresh = this.fresh(records, key, now)
+      if (fresh.length < this.limit) return 0
+      // Wait until enough of the oldest records expire to drop below the limit.
+      const oldest = fresh[fresh.length - this.limit]!
+      return Math.max(1, Math.ceil((this.windowMs - (now - oldest)) / 1000))
+    })
   }
 
-  reset(key: string): void {
-    this.records.delete(key)
+  reset(key: string): void | Promise<void> {
+    const now = this.now()
+    return this.withRecords(now, (records) => {
+      delete records[key]
+    })
   }
 
-  prune(now = this.now()): void {
-    for (const key of [...this.records.keys()]) this.fresh(key, now)
+  prune(now = this.now()): void | Promise<void> {
+    return this.withRecords(now, (records) => {
+      for (const key of Object.keys(records)) this.fresh(records, key, now)
+    })
   }
 }

@@ -26,6 +26,7 @@ const SESSION_REJECTED_REASONS: SessionRejectedReason[] = [
   'starting',
   'not-ready',
   'global-capacity',
+  'limit-error',
   'shutdown',
 ]
 

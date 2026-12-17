@@ -38,14 +38,18 @@ recovery, old workspace and temp cleanup, and the store limits. The file test
 checks uploads, zip downloads, file name and path
 checks, symlink safety, size limits and download authentication. The runtime
 test uses a fake runtime to check the start and stop interface and the
-per-user and per-IP limits without starting containers. The managed runtime
+per-user and per-IP limits without starting containers, including two limiters
+that share one store. The managed runtime
 test uses a fake sandbox API factory and filesystem to check sign-in, the
 no-network create options, input, output, resize, stop and start failure, file
 uploads, zip downloads, usage, saved workspaces and restore without network
 calls.
 The auth test checks the email allowlist, signed cookies, sign-out, sign-in
-failure rate limits, API rate limits, open local development and the closed
-managed runtime. The race test checks HTTP pending-start cancellation on
+failure rate limits, API rate limits, shared rate limit state, open local
+development and the closed managed runtime. The e2e test starts two servers on
+one workspace store and checks that they share live session slots, the global
+session limit, API request limits and sign-in failure limits. The race test
+checks HTTP pending-start cancellation on
 sign-out, sign-in and session end, plus lock contention for upload, download,
 usage, save, prune and server shutdown. The sandbox-cgroup test checks cgroup
 setup, the fallback mode and the pre-attach process gate. The observability
@@ -124,7 +128,8 @@ shared use.
   workspace store.
 - `src/server/limits.ts` — per-account and per-IP live session limits, start
   rate limits, sign-in failure limits, HTTP API rate limits, plus client IP
-  selection.
+  selection. Server processes that use the same workspace store share these
+  counts through `.limits/state.json` under the workspace lock.
 - `src/server/audit.ts` — JSON-line audit events for sessions, limit stops,
   workspace prune removals and sign-in failures.
 - `src/server/metrics.ts` — in-memory counters for the same events, served at
@@ -187,6 +192,13 @@ The server enforces these limits:
   minutes.
 - Signed-in HTTP API requests are limited to 60 per account and 120 per IP
   address in 60 seconds.
+- These limits apply to all server processes that use the same workspace
+  store. They keep live session slots, start counts, sign-in failures and API
+  request counts in `<workspace store>/.limits/state.json`, and every change
+  runs under the store lock. A live slot left by a server on the same host is
+  cleared at once after the process stops. A slot from another host expires
+  after 16 minutes without a check-in from its server. Servers with different
+  workspace stores keep separate limits.
 - The app requires sign-in with an email allowlist and a shared sign-in code
   on the managed runtime and when sign-in is configured. There is no public
   anonymous access. Local development on the local runtime can run open. See

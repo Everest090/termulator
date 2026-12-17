@@ -26,7 +26,6 @@ export type SessionRejectedReason =
   | 'ending'
   | 'starting'
   | 'not-ready'
-  | 'global-capacity'
   | 'shutdown'
 
 export type PendingCancelReason =

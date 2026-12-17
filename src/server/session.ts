@@ -7,7 +7,7 @@ import {
   type SessionEndReason,
   type SessionRejectedReason,
 } from './audit'
-import { SessionLimiter } from './limits'
+import { GLOBAL_CAPACITY_MESSAGE, SessionLimiter, type LimitResult } from './limits'
 import { operatorMetrics, type Metrics } from './metrics'
 import {
   abortable,
@@ -57,7 +57,7 @@ type Session = {
   finished: boolean
   /** Set once the stop and cleanup work starts. */
   done: Promise<void> | null
-  releaseLimit: () => void
+  releaseLimit: () => void | Promise<void>
 }
 
 type PendingStart = {
@@ -193,20 +193,8 @@ export class SessionManager {
 
     if (this.sessions.size + this.starting.size >= this.maxSessions) {
       this.rejectStart(id, workspaceId, userKey, ip, 'global-capacity')
-      this.sendJson(ws, {
-        type: 'error',
-        message:
-          'All terminal slots are busy. Close another session or try again in a few minutes.',
-      })
+      this.sendJson(ws, { type: 'error', message: GLOBAL_CAPACITY_MESSAGE })
       ws.close(1013, 'Busy')
-      return
-    }
-
-    const reservation = this.limiter.reserve(userKey, ip)
-    if (!reservation.ok) {
-      this.rejectStart(id, workspaceId, userKey, ip, reservation.reason)
-      this.sendJson(ws, { type: 'error', message: reservation.message })
-      ws.close(1013, 'Limit')
       return
     }
 
@@ -235,6 +223,46 @@ export class SessionManager {
         limit: 'start-timeout',
       })
     }, this.startTimeoutMs)
+
+    let reservation: LimitResult
+    try {
+      const pendingReservation = this.limiter.reserve(userKey, ip, this.maxSessions)
+      reservation =
+        pendingReservation instanceof Promise ? await pendingReservation : pendingReservation
+    } catch {
+      this.cleaning.delete(id)
+      if (pending.closed) {
+        this.finishCancelledStart(pending, ws)
+        return
+      }
+      this.finishPending(id, pending)
+      this.rejectStart(id, workspaceId, userKey, ip, 'limit-error')
+      this.sendJson(ws, {
+        type: 'error',
+        message: 'Could not check session limits. Please try again.',
+      })
+      ws.close(1011, 'Limit check failed')
+      return
+    }
+    if (!reservation.ok) {
+      this.cleaning.delete(id)
+      if (pending.closed) {
+        this.finishCancelledStart(pending, ws)
+        return
+      }
+      this.finishPending(id, pending)
+      this.rejectStart(id, workspaceId, userKey, ip, reservation.reason)
+      this.sendJson(ws, { type: 'error', message: reservation.message })
+      ws.close(1013, reservation.reason === 'global-capacity' ? 'Busy' : 'Limit')
+      return
+    }
+    if (pending.closed) {
+      this.cleaning.delete(id)
+      await reservation.release()
+      this.finishCancelledStart(pending, ws)
+      return
+    }
+
     const pendingOutput: Uint8Array[] = []
     let pendingOutputBytes = 0
     let session: Session | undefined
@@ -286,7 +314,7 @@ export class SessionManager {
       if (!startTracked) this.cleaning.delete(id)
       const cancelled = pending.closed
       this.finishPending(id, pending)
-      reservation.release()
+      await reservation.release()
       if (pending.cancelMessage !== null) {
         this.sendJson(ws, { type: 'ended', message: pending.cancelMessage })
         try {
@@ -323,7 +351,7 @@ export class SessionManager {
         stopped = { ok: false, message: 'Your files could not be saved.' }
       }
       this.finishPending(id, pending)
-      reservation.release()
+      await reservation.release()
       if (pending.cancelMessage !== null) {
         this.sendJson(ws, {
           type: 'ended',
@@ -601,6 +629,15 @@ export class SessionManager {
     pending.finish()
   }
 
+  private finishCancelledStart(pending: PendingStart, ws: ClientSocket): void {
+    this.finishPending(pending.id, pending)
+    if (pending.cancelMessage === null) return
+    this.sendJson(ws, { type: 'ended', message: pending.cancelMessage })
+    try {
+      ws.close(1000, 'stopped')
+    } catch {}
+  }
+
   private onOutput(session: Session, data: Uint8Array): void {
     if (session.finished) return
     session.outputBytes += data.byteLength
@@ -623,7 +660,7 @@ export class SessionManager {
     session.socket = null
     session.done = (async () => {
       const stopped = await this.stopContainer(session)
-      session.releaseLimit()
+      await session.releaseLimit()
       this.sessions.delete(session.id)
       this.recordSessionEnd(session, 'exit', durationMs, stopped.ok, { exitCode: code })
       if (socket) {
@@ -652,7 +689,7 @@ export class SessionManager {
     session.socket = null
     session.done = (async () => {
       const stopped = await this.stopContainer(session)
-      session.releaseLimit()
+      await session.releaseLimit()
       this.sessions.delete(session.id)
       this.recordSessionEnd(session, reason, durationMs, stopped.ok, { limit })
       if (socket) {
@@ -755,7 +792,8 @@ export class SessionManager {
   }
 
   private sweep(now = Date.now()): void {
-    this.limiter.prune(now)
+    const pruned = this.limiter.prune(now)
+    if (pruned instanceof Promise) void pruned.catch(() => {})
     for (const session of [...this.sessions.values()]) {
       if (session.finished) continue
       if (now >= session.expiresAt) {

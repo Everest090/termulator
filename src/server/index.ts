@@ -24,6 +24,8 @@ import {
   MAX_STARTS_PER_USER,
   normalizeClientIp,
   RateLimiter,
+  SessionLimiter,
+  SharedLimitStore,
   SIGN_IN_WINDOW_MS,
 } from './limits'
 import { resolveListenHost } from './listen'
@@ -49,11 +51,13 @@ import {
   WORKSPACE_MAX_ENTRIES,
 } from './workspace'
 import { withWorkspaceLock } from './workspace-lock'
+import { defaultWorkspacesDir } from './workspace-store'
 
 const port = Number(process.env.PORT || 3000)
 const clientDir = join(projectRoot, 'dist')
 const runtime = createContainerRuntime()
-const manager = new SessionManager(runtime)
+const limitStore = new SharedLimitStore(defaultWorkspacesDir())
+const manager = new SessionManager(runtime, new SessionLimiter(() => Date.now(), limitStore))
 const auth = new AllowlistAuth()
 // Local development runs on the local runtime. It is open when sign-in is not
 // configured, or when TERMINAL_LOCAL_OPEN=1 is set. Open local development
@@ -73,20 +77,36 @@ const workspaceCleanup = setInterval(() => {
 const signInFailuresByEmail = new RateLimiter(
   MAX_SIGN_IN_FAILURES_PER_EMAIL,
   SIGN_IN_WINDOW_MS,
+  () => Date.now(),
+  { store: limitStore, name: 'sign-in-email' },
 )
 const signInFailuresByIp = new RateLimiter(
   MAX_SIGN_IN_FAILURES_PER_IP,
   SIGN_IN_WINDOW_MS,
+  () => Date.now(),
+  { store: limitStore, name: 'sign-in-ip' },
 )
-const apiLimitsByUser = new RateLimiter(MAX_REQUESTS_PER_USER, API_RATE_WINDOW_MS)
-const apiLimitsByIp = new RateLimiter(MAX_REQUESTS_PER_IP, API_RATE_WINDOW_MS)
+const apiLimitsByUser = new RateLimiter(
+  MAX_REQUESTS_PER_USER,
+  API_RATE_WINDOW_MS,
+  () => Date.now(),
+  { store: limitStore, name: 'api-user' },
+)
+const apiLimitsByIp = new RateLimiter(
+  MAX_REQUESTS_PER_IP,
+  API_RATE_WINDOW_MS,
+  () => Date.now(),
+  { store: limitStore, name: 'api-ip' },
+)
 const uploadsInProgress = new Set<string>()
 const RATE_LIMIT_CLEANUP_MS = 60 * 1000
 const rateLimitCleanup = setInterval(() => {
-  signInFailuresByEmail.prune()
-  signInFailuresByIp.prune()
-  apiLimitsByUser.prune()
-  apiLimitsByIp.prune()
+  void Promise.all([
+    signInFailuresByEmail.prune(),
+    signInFailuresByIp.prune(),
+    apiLimitsByUser.prune(),
+    apiLimitsByIp.prune(),
+  ]).catch(() => {})
 }, RATE_LIMIT_CLEANUP_MS)
 
 const COOKIE = 'ct_session'
@@ -188,17 +208,17 @@ function currentUser(req: Request): string | null {
   return auth.verifyToken(cookieValue(req, AUTH_COOKIE))
 }
 
-function blockedRetrySeconds(
+async function blockedRetrySeconds(
   userLimiter: RateLimiter,
   userKey: string,
   ipLimiter: RateLimiter,
   ipKey: string,
-): number | null {
-  if (userLimiter.canUse(userKey) && ipLimiter.canUse(ipKey)) return null
-  return Math.max(
+): Promise<number | null> {
+  const [userRetry, ipRetry] = await Promise.all([
     userLimiter.retryAfterSeconds(userKey),
     ipLimiter.retryAfterSeconds(ipKey),
-  )
+  ])
+  return userRetry === 0 && ipRetry === 0 ? null : Math.max(userRetry, ipRetry)
 }
 
 async function discardBody(req: Request): Promise<void> {
@@ -239,8 +259,8 @@ function recordSignInFailure(
   operatorMetrics.recordSignInFailure(reason)
 }
 
-function checkApiRateLimit(email: string, ip: string): Response | null {
-  const retry = blockedRetrySeconds(apiLimitsByUser, email, apiLimitsByIp, ip)
+async function checkApiRateLimit(email: string, ip: string): Promise<Response | null> {
+  const retry = await blockedRetrySeconds(apiLimitsByUser, email, apiLimitsByIp, ip)
   if (retry !== null) {
     return json(
       { error: 'Too many requests. Wait a moment and try again.' },
@@ -249,8 +269,22 @@ function checkApiRateLimit(email: string, ip: string): Response | null {
       { 'Retry-After': String(Math.max(1, retry)) },
     )
   }
-  apiLimitsByUser.take(email)
-  apiLimitsByIp.take(ip)
+  const [userTaken, ipTaken] = await Promise.all([
+    apiLimitsByUser.take(email),
+    apiLimitsByIp.take(ip),
+  ])
+  if (!userTaken || !ipTaken) {
+    const [userRetry, ipRetry] = await Promise.all([
+      apiLimitsByUser.retryAfterSeconds(email),
+      apiLimitsByIp.retryAfterSeconds(ip),
+    ])
+    return json(
+      { error: 'Too many requests. Wait a moment and try again.' },
+      429,
+      [],
+      { 'Retry-After': String(Math.max(1, userRetry, ipRetry)) },
+    )
+  }
   return null
 }
 
@@ -342,7 +376,7 @@ const server = Bun.serve<{
         normalizedEmail ?? (emailInput.trim().toLowerCase().slice(0, 254) || null)
       const emailKey =
         normalizedEmail ?? `invalid:${emailInput.trim().toLowerCase().slice(0, 80)}`
-      const retry = blockedRetrySeconds(
+      const retry = await blockedRetrySeconds(
         signInFailuresByEmail,
         emailKey,
         signInFailuresByIp,
@@ -360,13 +394,17 @@ const server = Bun.serve<{
       }
       const result = auth.signIn(emailInput, body.code)
       if (!result.ok) {
-        signInFailuresByIp.record(ip)
-        signInFailuresByEmail.record(emailKey)
+        await Promise.all([
+          signInFailuresByIp.record(ip),
+          signInFailuresByEmail.record(emailKey),
+        ])
         recordSignInFailure('wrong-credentials', ip, attemptedEmail)
         return json({ error: result.error }, 401)
       }
-      signInFailuresByIp.reset(ip)
-      signInFailuresByEmail.reset(emailKey)
+      await Promise.all([
+        signInFailuresByIp.reset(ip),
+        signInFailuresByEmail.reset(emailKey),
+      ])
 
       const previousUser = currentUser(req)
       const previousSession = sessionIdFrom(req)
@@ -429,7 +467,7 @@ const server = Bun.serve<{
       const user = currentUser(req)
       if (!user) return json({ error: 'Sign in required.' }, 401)
       const ip = normalizeClientIp(req, srv.requestIP(req)?.address)
-      const limited = checkApiRateLimit(user, ip)
+      const limited = await checkApiRateLimit(user, ip)
       if (limited) return limited
       const cookies: string[] = []
       let id = sessionIdFrom(req)
@@ -488,7 +526,7 @@ const server = Bun.serve<{
       const user = currentUser(req)
       if (!user) return json({ error: 'Sign in required.' }, 401)
       const ip = normalizeClientIp(req, srv.requestIP(req)?.address)
-      const limited = checkApiRateLimit(user, ip)
+      const limited = await checkApiRateLimit(user, ip)
       if (limited) return limited
       const current = sessionIdFrom(req)
       if (current) {
@@ -510,7 +548,7 @@ const server = Bun.serve<{
       const sessionId = sessionIdFrom(req)
       if (!sessionId) return json({ error: 'Session cookie required.' }, 401)
       const ip = normalizeClientIp(req, srv.requestIP(req)?.address)
-      const limited = checkApiRateLimit(user, ip)
+      const limited = await checkApiRateLimit(user, ip)
       if (limited) return limited
       const token = req.headers.get('x-terminal-token')
       if (!token || !tokensMatch(token, await wsToken(sessionId))) {
@@ -555,7 +593,7 @@ const server = Bun.serve<{
       const sessionId = sessionIdFrom(req)
       if (!sessionId) return json({ error: 'Session cookie required.' }, 401)
       const ip = normalizeClientIp(req, srv.requestIP(req)?.address)
-      const limited = checkApiRateLimit(user, ip)
+      const limited = await checkApiRateLimit(user, ip)
       if (limited) return limited
       const token = req.headers.get('x-terminal-token')
       if (!token || !tokensMatch(token, await wsToken(sessionId))) {
@@ -597,7 +635,7 @@ const server = Bun.serve<{
       const sessionId = sessionIdFrom(req)
       if (!sessionId) return json({ error: 'Session cookie required.' }, 401)
       const ip = normalizeClientIp(req, srv.requestIP(req)?.address)
-      const limited = checkApiRateLimit(user, ip)
+      const limited = await checkApiRateLimit(user, ip)
       if (limited) return limited
       const token = req.headers.get('x-terminal-token')
       if (!token || !tokensMatch(token, await wsToken(sessionId))) {

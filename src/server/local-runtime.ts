@@ -32,6 +32,7 @@ import {
   savedWorkspaceRoot,
 } from './workspace'
 import { withWorkspaceLock } from './workspace-lock'
+import { defaultWorkspacesDir } from './workspace-store'
 
 /** Minimal environment for the host-side launcher, not for the container shell. */
 const HOST_ENV = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: '/root' }
@@ -77,14 +78,19 @@ export class LocalContainerRuntime implements ContainerRuntime {
     const seed = join(instance, 'seed')
     const saveDir = join(instance, 'save')
     try {
-      await withWorkspaceLock(workspaceId, () => {
-        throwIfAborted(signal)
-        restoreWorkspace(workspaceId, seed)
-        throwIfAborted(signal)
-        // Write the marker after restore so a crash during restore cannot save a
-        // partial copy over the complete saved workspace.
-        writeInstanceWorkspace(sessionId, workspaceId)
-      })
+      await withWorkspaceLock(
+        workspaceId,
+        () => {
+          throwIfAborted(signal)
+          restoreWorkspace(workspaceId, seed)
+          throwIfAborted(signal)
+          // Write the marker after restore so a crash during restore cannot save a
+          // partial copy over the complete saved workspace.
+          writeInstanceWorkspace(sessionId, workspaceId)
+        },
+        defaultWorkspacesDir(),
+        signal,
+      )
       throwIfAborted(signal)
     } catch (error) {
       removeInstance(sessionId)

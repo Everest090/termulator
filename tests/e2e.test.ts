@@ -1,12 +1,14 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
+import { workspaceIdForEmail } from '../src/server/auth'
 import { projectRoot, rootfsReady } from '../src/server/container'
 import {
   SANDBOX_MAX_DISK_BYTES,
   SANDBOX_MAX_MEMORY_BYTES,
   SANDBOX_MAX_PROCESSES,
 } from '../src/server/sandbox-limits'
+import { withWorkspaceLock } from '../src/server/workspace-lock'
 import type { ServerMessage } from '../src/shared/types'
 import {
   absorbCookies,
@@ -632,6 +634,177 @@ test('per-sandbox process, memory and disk limits are kernel caps and leave anot
       serverProc.kill('SIGKILL')
     } catch {}
     await serverProc.exited
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
+})
+
+test('two servers share a workspace store and save the same account at once', async () => {
+  if (!rootfsReady()) {
+    throw new Error(
+      'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
+    )
+  }
+
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-shared-store-'))
+  const workspacesDir = join(tempRoot, 'workspaces')
+  const servers: {
+    base: string
+    port: number
+    proc: ReturnType<typeof Bun.spawn>
+    instancesDir: string
+  }[] = []
+  const sockets: TerminalSocket[] = []
+  let releaseExternalLock: (() => void) | null = null
+  let externalLock: Promise<void> | null = null
+
+  const startServer = async (name: string) => {
+    const port = await freePort()
+    const instancesDir = join(tempRoot, `instances-${name}`)
+    const base = `http://127.0.0.1:${port}`
+    const proc = Bun.spawn([process.execPath, 'src/server/index.ts'], {
+      cwd: projectRoot,
+      env: {
+        ...process.env,
+        ...authTestEnv(),
+        PORT: String(port),
+        TERMINAL_INSTANCES_DIR: instancesDir,
+        TERMINAL_WORKSPACES_DIR: workspacesDir,
+      },
+      stdout: 'ignore',
+      stderr: 'ignore',
+    })
+    await waitFor(
+      `${name} server health`,
+      async () => {
+        try {
+          const response = await fetch(`${base}/api/health`)
+          if (!response.ok) return false
+          const data = (await response.json()) as {
+            ok?: boolean
+            containerImageReady?: boolean
+          }
+          return Boolean(data.ok && data.containerImageReady)
+        } catch {
+          return false
+        }
+      },
+      10_000,
+    )
+    const server = { base, port, proc, instancesDir }
+    servers.push(server)
+    return server
+  }
+
+  try {
+    const first = await startServer('first')
+    const second = await startServer('second')
+
+    const openLive = async (server: { base: string; port: number }) => {
+      const jar: CookieJar = new Map()
+      expect((await signIn(server.base, jar, 'alice@example.test')).status).toBe(200)
+      const socket = await connectSocket(server.base, server.port, jar)
+      sockets.push(socket)
+      const started = await waitForStart(socket)
+      if (!started.ok) throw new Error(`Session did not start: ${started.message}`)
+      await waitFor('shell prompt', () => socket.output().includes('dev@box:'), 15_000)
+      return socket
+    }
+    const firstSession = await openLive(first)
+    const secondSession = await openLive(second)
+
+    const writeMarker = async (
+      socket: TerminalSocket,
+      marker: 'A' | 'B',
+      filename: string,
+    ) => {
+      socket.ws.send(
+        JSON.stringify({
+          type: 'input',
+          data: `printf '${marker}\\n' > owner.txt; printf '${marker}\\n' > ${filename}; echo READY-${marker}\r`,
+        }),
+      )
+      await waitFor(`marker ${marker}`, () => socket.output().includes(`READY-${marker}`), 10_000)
+    }
+    await Promise.all([
+      writeMarker(firstSession, 'A', 'from-first.txt'),
+      writeMarker(secondSession, 'B', 'from-second.txt'),
+    ])
+
+    // Hold the shared lock from a third process, then let both servers reach
+    // their save path and wait. Releasing it makes both saves race for the lock.
+    const workspaceId = workspaceIdForEmail('alice@example.test')
+    const lockStarted = Promise.withResolvers<void>()
+    const lockGate = Promise.withResolvers<void>()
+    releaseExternalLock = lockGate.resolve
+    externalLock = withWorkspaceLock(
+      workspaceId,
+      async () => {
+        lockStarted.resolve()
+        await lockGate.promise
+      },
+      workspacesDir,
+    )
+    await lockStarted.promise
+
+    firstSession.ws.send(JSON.stringify({ type: 'input', data: 'exit 0\r' }))
+    secondSession.ws.send(JSON.stringify({ type: 'input', data: 'exit 0\r' }))
+    await waitFor(
+      'both shells to save locally',
+      () =>
+        existsSync(join(first.instancesDir, firstSession.sessionId, 'save', 'root', 'owner.txt')) &&
+        existsSync(join(second.instancesDir, secondSession.sessionId, 'save', 'root', 'owner.txt')),
+      10_000,
+    )
+    await sleep(150)
+    expect(firstSession.controls.some((m) => m.type === 'exit')).toBe(false)
+    expect(secondSession.controls.some((m) => m.type === 'exit')).toBe(false)
+
+    releaseExternalLock()
+    releaseExternalLock = null
+    const exits = await Promise.all([firstSession, secondSession].map((socket) =>
+      waitFor('exit message', () =>
+        socket.controls.find(
+          (m): m is Extract<ServerMessage, { type: 'exit' }> => m.type === 'exit',
+        ),
+        15_000,
+      ),
+    ))
+    for (const exit of exits) {
+      expect(exit.code).toBe(0)
+      expect(exit.workspaceError).toBeUndefined()
+    }
+    await externalLock
+    externalLock = null
+
+    const savedRoot = join(workspacesDir, workspaceId, 'root')
+    expect(readFileSync(join(savedRoot, 'hello.py'), 'utf8')).toContain('hello')
+    const owner = readFileSync(join(savedRoot, 'owner.txt'), 'utf8').trim()
+    expect(['A', 'B']).toContain(owner)
+    const hasFirst = existsSync(join(savedRoot, 'from-first.txt'))
+    const hasSecond = existsSync(join(savedRoot, 'from-second.txt'))
+    expect(hasFirst !== hasSecond).toBe(true)
+    if (owner === 'A') {
+      expect(hasFirst).toBe(true)
+      expect(readFileSync(join(savedRoot, 'from-first.txt'), 'utf8')).toBe('A\n')
+    } else {
+      expect(hasSecond).toBe(true)
+      expect(readFileSync(join(savedRoot, 'from-second.txt'), 'utf8')).toBe('B\n')
+    }
+    expect(
+      readdirSync(workspacesDir).filter(
+        (name) => name.startsWith('.tmp-') || name.startsWith('.old-'),
+      ),
+    ).toEqual([])
+  } finally {
+    releaseExternalLock?.()
+    await externalLock?.catch(() => {})
+    for (const socket of sockets) socket.close()
+    for (const server of servers) {
+      try {
+        server.proc.kill('SIGKILL')
+      } catch {}
+      await server.proc.exited
+    }
     rmSync(tempRoot, { recursive: true, force: true })
   }
 })

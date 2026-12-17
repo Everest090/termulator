@@ -1,9 +1,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import {
   mkdirSync,
+  readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
+  rmdirSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { hostname } from 'node:os'
@@ -14,6 +18,7 @@ import { defaultWorkspacesDir } from './workspace-store'
 // nested call for the same workspace can join the outer lock without queuing
 // behind itself. Other call chains still wait.
 const heldLocks = new AsyncLocalStorage<ReadonlySet<string>>()
+const heldTokens = new Set<string>()
 const HOST = hostname()
 const LOCK_DIR = '.locks'
 const LOCK_STALE_MS = 15 * 60 * 1000
@@ -27,12 +32,69 @@ type LockInfo = {
   createdAt: number
 }
 
-function lockKey(workspaceId: string, dir: string): string {
-  return `${resolve(dir)}\0${workspaceId}`
+type LockSnapshot = {
+  stale: boolean
+  entries: string[]
 }
 
-function lockPath(workspaceId: string, dir: string): string {
-  return join(resolve(dir), LOCK_DIR, `${encodeURIComponent(workspaceId)}.lock`)
+function lockAbortError(): Error {
+  const error = new Error('Workspace lock wait aborted')
+  error.name = 'AbortError'
+  return error
+}
+
+function waitForTurn(previous: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (!signal) return previous
+  if (signal.aborted) return Promise.reject(lockAbortError())
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = () => signal.removeEventListener('abort', onAbort)
+    const onAbort = () => {
+      cleanup()
+      reject(lockAbortError())
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    previous.then(
+      () => {
+        cleanup()
+        resolve()
+      },
+      (error) => {
+        cleanup()
+        reject(error)
+      },
+    )
+  })
+}
+
+function waitRetry(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise<void>((done) => setTimeout(done, ms))
+  if (signal.aborted) return Promise.reject(lockAbortError())
+  return new Promise<void>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const cleanup = () => {
+      if (timer !== null) clearTimeout(timer)
+      timer = null
+      signal.removeEventListener('abort', onAbort)
+    }
+    const onAbort = () => {
+      cleanup()
+      reject(lockAbortError())
+    }
+    timer = setTimeout(() => {
+      cleanup()
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+    if (signal.aborted) onAbort()
+  })
+}
+
+function lockKey(workspaceId: string, resolvedDir: string): string {
+  return `${resolvedDir}\0${workspaceId}`
+}
+
+function lockPath(workspaceId: string, resolvedDir: string): string {
+  return join(resolvedDir, LOCK_DIR, `${encodeURIComponent(workspaceId)}.lock`)
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -45,80 +107,138 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-function isStaleLock(path: string): boolean {
-  let raw: string
+function fileOlderThan(path: string, ms: number): boolean {
   try {
-    raw = readFileSync(path, 'utf8')
+    return Date.now() - statSync(path).mtimeMs > ms
   } catch {
-    // The owner may have just removed the file.
     return false
   }
-  let info: Partial<LockInfo>
+}
+
+function parseLock(raw: string): LockInfo | null {
   try {
-    info = JSON.parse(raw) as Partial<LockInfo>
-  } catch {
-    try {
-      return Date.now() - statSync(path).mtimeMs > UNREADABLE_STALE_MS
-    } catch {
-      return false
+    const info = JSON.parse(raw) as Partial<LockInfo>
+    if (
+      typeof info.pid === 'number' &&
+      Number.isInteger(info.pid) &&
+      info.pid > 0 &&
+      typeof info.host === 'string' &&
+      info.host.length > 0 &&
+      typeof info.token === 'string' &&
+      info.token.length > 0 &&
+      typeof info.createdAt === 'number' &&
+      Number.isFinite(info.createdAt)
+    ) {
+      return info as LockInfo
     }
-  }
-  if (
-    typeof info.pid !== 'number' ||
-    typeof info.host !== 'string' ||
-    typeof info.createdAt !== 'number'
-  ) {
-    try {
-      return Date.now() - statSync(path).mtimeMs > UNREADABLE_STALE_MS
-    } catch {
-      return false
-    }
-  }
-  if (info.pid === process.pid) return true
-  if (info.host !== HOST) return Date.now() - info.createdAt > LOCK_STALE_MS
+  } catch {}
+  return null
+}
+
+function isStaleInfo(path: string, info: LockInfo): boolean {
+  if (info.host !== HOST) return fileOlderThan(path, LOCK_STALE_MS)
+  if (info.pid === process.pid) return !heldTokens.has(info.token)
   return !isProcessAlive(info.pid)
+}
+
+function inspectLock(path: string): LockSnapshot {
+  let entries: string[]
+  try {
+    entries = readdirSync(path)
+  } catch {
+    return { stale: fileOlderThan(path, UNREADABLE_STALE_MS), entries: [] }
+  }
+  if (entries.length === 1) {
+    const name = entries[0]!
+    const ownerPath = join(path, name)
+    try {
+      const info = parseLock(readFileSync(ownerPath, 'utf8'))
+      if (info && info.token === name) {
+        return { stale: isStaleInfo(ownerPath, info), entries }
+      }
+    } catch {}
+    return { stale: fileOlderThan(ownerPath, UNREADABLE_STALE_MS), entries }
+  }
+  return { stale: fileOlderThan(path, UNREADABLE_STALE_MS), entries }
+}
+
+function removeStaleLock(path: string): boolean {
+  const observed = inspectLock(path)
+  if (!observed.stale) return false
+
+  // Each owner writes a file named by its unique token. Removing only the
+  // names seen in the stale snapshot cannot touch a newer owner's file.
+  for (const name of observed.entries) {
+    try {
+      unlinkSync(join(path, name))
+    } catch {}
+  }
+  try {
+    rmdirSync(path)
+    return true
+  } catch {
+    return false
+  }
 }
 
 async function acquireLock(
   workspaceId: string,
-  dir: string,
+  resolvedDir: string,
+  signal?: AbortSignal,
 ): Promise<{ path: string; token: string }> {
-  const resolvedDir = resolve(dir)
+  if (signal?.aborted) throw lockAbortError()
+  const locksDir = join(resolvedDir, LOCK_DIR)
+  mkdirSync(locksDir, { recursive: true })
   const path = lockPath(workspaceId, resolvedDir)
-  mkdirSync(join(resolvedDir, LOCK_DIR), { recursive: true })
   const token = crypto.randomUUID()
+  const tempDir = join(locksDir, `.acquire-${process.pid}-${token}`)
   const body = JSON.stringify({
     pid: process.pid,
     host: HOST,
     token,
     createdAt: Date.now(),
   } satisfies LockInfo)
-  while (true) {
-    try {
-      writeFileSync(path, body, { flag: 'wx', mode: 0o600 })
-      return { path, token }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      if (isStaleLock(path)) {
-        try {
-          rmSync(path, { force: true })
-        } catch {}
-        continue
+  let acquired = false
+  try {
+    mkdirSync(tempDir)
+    writeFileSync(join(tempDir, token), body, { mode: 0o600 })
+    while (true) {
+      if (signal?.aborted) throw lockAbortError()
+      try {
+        // The lock folder appears complete, with its owner file already inside.
+        // Renaming over a non-empty folder fails, so only one process can win.
+        renameSync(tempDir, path)
+        heldTokens.add(token)
+        acquired = true
+        return { path, token }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code !== 'EEXIST' && code !== 'ENOTEMPTY') throw error
+        if (removeStaleLock(path)) continue
       }
-      await new Promise<void>((done) => setTimeout(done, RETRY_MS))
+      await waitRetry(RETRY_MS, signal)
+    }
+  } finally {
+    if (!acquired) {
+      try {
+        rmSync(tempDir, { recursive: true, force: true })
+      } catch {}
     }
   }
 }
 
 function releaseLock(path: string, token: string): void {
   try {
-    const info = JSON.parse(readFileSync(path, 'utf8')) as Partial<LockInfo>
-    if (info.token === token) rmSync(path, { force: true })
+    unlinkSync(join(path, token))
   } catch {}
+  try {
+    rmdirSync(path)
+  } catch {}
+  heldTokens.delete(token)
 }
 
 /**
- * One queue per workspace ID and store folder, plus a lock file in the shared
+ * One queue per workspace ID and store folder, plus a lock entry in the shared
  * workspace store so other server processes wait too. Tasks for the same
  * workspace run one at a time in arrival order. Tasks for other workspaces do
  * not wait for each other.
@@ -130,8 +250,10 @@ export class WorkspaceLock {
     workspaceId: string,
     task: () => T | Promise<T>,
     dir = defaultWorkspacesDir(),
+    signal?: AbortSignal,
   ): Promise<T> {
     const resolvedDir = resolve(dir)
+    if (signal?.aborted) return Promise.reject(lockAbortError())
     const key = lockKey(workspaceId, resolvedDir)
     if (heldLocks.getStore()?.has(key)) {
       return Promise.resolve().then(task)
@@ -142,23 +264,28 @@ export class WorkspaceLock {
       release = resolveTail
     })
     this.tails.set(key, tail)
-    return previous.then(async () => {
-      const next = new Set(heldLocks.getStore())
-      next.add(key)
+    const finishTail = () => {
+      if (this.tails.get(key) === tail) this.tails.delete(key)
+      release()
+    }
+    return (async () => {
       try {
+        await waitForTurn(previous, signal)
+        const next = new Set(heldLocks.getStore())
+        next.add(key)
         return await heldLocks.run(next, async () => {
-          const lock = await acquireLock(workspaceId, resolvedDir)
+          const lock = await acquireLock(workspaceId, resolvedDir, signal)
           try {
+            if (signal?.aborted) throw lockAbortError()
             return await task()
           } finally {
             releaseLock(lock.path, lock.token)
           }
         })
       } finally {
-        if (this.tails.get(key) === tail) this.tails.delete(key)
-        release()
+        finishTail()
       }
-    })
+    })()
   }
 }
 
@@ -168,6 +295,7 @@ export function withWorkspaceLock<T>(
   workspaceId: string,
   task: () => T | Promise<T>,
   dir = defaultWorkspacesDir(),
+  signal?: AbortSignal,
 ): Promise<T> {
-  return workspaceLocks.run(workspaceId, task, dir)
+  return workspaceLocks.run(workspaceId, task, dir, signal)
 }

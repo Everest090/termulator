@@ -203,6 +203,7 @@ export class E2BSandboxRuntime implements ContainerRuntime {
           throwIfAborted(signal)
         },
         this.workspacesDir,
+        signal,
       )
       throwIfAborted(signal)
     } catch (error) {

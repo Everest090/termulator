@@ -133,7 +133,7 @@ shared use.
   account workspace, enforces the workspace limits, and deletes old saved
   workspaces.
 - `src/server/workspace-lock.ts` — one lock per workspace ID and workspace
-  store folder. It uses an in-process queue plus a lock file inside the store.
+  store folder. It uses an in-process queue plus a lock entry inside the store.
   Upload, download, usage, stop/save, cleanup and prune work for the same
   workspace run one at a time, across server processes too. Work for other
   workspaces does not wait.
@@ -496,11 +496,13 @@ different location. `/api/health` reports `sandboxMemoryQuota` as `cgroup` or
 `per-process` so operators can see which limit is active.
 
 Set `TERMINAL_WORKSPACES_DIR` to use one workspace store from more than one
-server process. All processes must use the same folder. The lock files live in
-a `.locks` folder inside the store. A process waits for another process that
-holds the same workspace lock. A stale lock from a dead process on the same
-host is removed. A lock on another host expires after 15 minutes without a
-change. Overlapping server processes also keep leftover instance folders that
+server process. All processes must use the same folder. Lock entries live in a
+`.locks` folder inside the store. Each lock is a folder with one owner file
+named by a unique token, so one process can remove a dead owner without
+deleting a newer live lock. A process waits for another process that holds the
+same workspace lock. A stale lock from a dead process on the same host is
+removed. A lock on another host expires 15 minutes after it was created.
+Overlapping server processes also keep leftover instance folders that
 belong to another live server process, so a restart does not remove a running
 session or race its saved files.
 

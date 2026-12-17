@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   utimesSync,
@@ -360,16 +361,18 @@ test('HTTP sign-out, sign-in and session end cancel pending starts', async () =>
       expectedMessage: string,
     ) => {
       expect(socket.controls.some((m) => m.type === 'ready')).toBe(false)
-      expect(existsSync(join(server.instancesDir, socket.sessionId))).toBe(true)
-      lock.release()
-      await lock.done
       const ended = await waitForEndedMessage(socket)
       expect(ended.message).toBe(expectedMessage)
       expect(await socket.closed).toEqual({ code: 1000, reason: 'stopped' })
       await waitFor('pending instance cleanup', () =>
         !existsSync(join(server.instancesDir, socket.sessionId)),
       )
+      expect(readdirSync(join(server.workspacesDir, '.locks'))).toEqual([
+        `${workspaceId}.lock`,
+      ])
       await waitForZeroSessions(server.base)
+      lock.release()
+      await lock.done
       socket.close()
     }
 
@@ -453,28 +456,27 @@ test('HTTP reconnect cancels a pending start and replaces a live socket', async 
     pendingSocket.close()
     await pendingSocket.closed
 
-    // While the old start is still cancelling, a reconnect is rejected.
-    const during = await openSocket(server, jar, false)
-    sockets.push(during)
-    const startingError = await waitFor('starting error', () =>
-      during.controls.find(
-        (m): m is Extract<ServerMessage, { type: 'error' }> => m.type === 'error',
-      ),
+    // Cancellation aborts the lock wait, so a reconnect can start a new
+    // pending session while the workspace lock is still held.
+    await waitFor('pending instance cleanup while lock is held', () =>
+      !existsSync(join(server.instancesDir, pendingSocket.sessionId)),
     )
-    expect(startingError.message).toContain('already starting')
-    expect(await during.closed).toEqual({ code: 1013, reason: 'Starting' })
-    during.close()
+    const live = await openSocket(server, jar, false)
+    sockets.push(live)
+    await waitFor('reconnected pending instance folder', () =>
+      existsSync(join(server.instancesDir, live.sessionId)),
+    )
+    expect(live.controls.some((m) => m.type === 'ready')).toBe(false)
 
     held.release()
     await held.done
     held = null
-    await waitFor('pending instance cleanup', () =>
-      !existsSync(join(server.instancesDir, pendingSocket.sessionId)),
+    await waitFor('reconnected ready message', () =>
+      live.controls.find((m) => m.type === 'ready'),
     )
-
-    // A reconnect after cleanup starts a fresh container.
-    const live = await openSocket(server, jar, true)
-    sockets.push(live)
+    await waitFor('reconnected shell prompt', () =>
+      live.output().includes('dev@box:'),
+    )
     const tag = Math.random().toString(36).slice(2, 8)
     live.ws.send(
       JSON.stringify({
@@ -542,7 +544,7 @@ test('HTTP reconnect cancels a pending start and replaces a live socket', async 
   }
 })
 
-test('HTTP cancelled pending start frees its slot while the old start is still blocked', async () => {
+test('HTTP cancelled pending start aborts its workspace lock wait and frees its slot promptly', async () => {
   requireRootfs()
   const server = await startServer()
   const sockets: TestSocket[] = []
@@ -570,8 +572,14 @@ test('HTTP cancelled pending start frees its slot while the old start is still b
     expect(ended.message).toBe('You signed out. Start a new session after you sign in.')
     expect(await oldSocket.closed).toEqual({ code: 1000, reason: 'stopped' })
 
-    // The old runtime start still waits on the workspace lock, but the slot is free.
-    expect(existsSync(join(server.instancesDir, oldSocket.sessionId))).toBe(true)
+    // Cancellation aborts the lock wait, so the pending instance is removed
+    // while another process still holds the workspace lock.
+    await waitFor('old start cleanup while lock is held', () =>
+      !existsSync(join(server.instancesDir, oldSocket.sessionId)),
+    )
+    expect(readdirSync(join(server.workspacesDir, '.locks'))).toEqual([
+      `${workspaceId}.lock`,
+    ])
     const nextJar: CookieJar = new Map()
     expect((await signIn(server.base, nextJar)).status).toBe(200)
     const nextSocket = await openSocket(server, nextJar, false)
@@ -582,13 +590,10 @@ test('HTTP cancelled pending start frees its slot while the old start is still b
     )
     expect(nextSocket.controls.some((m) => m.type === 'ready')).toBe(false)
 
-    // The late result of the old start cleans up; the new start then runs.
+    // The new start waits for the released lock, then runs.
     held.release()
     await held.done
     held = null
-    await waitFor('old start cleanup', () =>
-      !existsSync(join(server.instancesDir, oldSocket.sessionId)),
-    )
     await waitFor('new ready message', () =>
       nextSocket.controls.find((m) => m.type === 'ready'),
     )
@@ -799,49 +804,7 @@ test('shutdown waits for an upload and saves the uploaded file', async () => {
   }
 })
 
-test('shutdown cancels a pending start and exits after its lock frees', async () => {
-  requireRootfs()
-  const server = await startServer()
-  let held: ReturnType<typeof holdWorkspaceLock> | null = null
-  let socket: TestSocket | null = null
-  try {
-    const workspaceId = workspaceIdForEmail('alice@example.test')
-    const jar: CookieJar = new Map()
-    expect((await signIn(server.base, jar)).status).toBe(200)
-    held = holdWorkspaceLock(workspaceId, server.workspacesDir)
-    await held.started
-    socket = await openSocket(server, jar, false)
-    await waitFor('pending instance folder', () =>
-      existsSync(join(server.instancesDir, socket!.sessionId)),
-    )
-
-    const exitResult = server.proc.exited
-    server.proc.kill('SIGTERM')
-    const beforeRelease = await Promise.race([
-      exitResult.then((code) => ({ kind: 'exited' as const, code })),
-      sleep(150).then(() => ({ kind: 'running' as const })),
-    ])
-    expect(beforeRelease.kind).toBe('running')
-
-    held.release()
-    await held.done
-    const result = await Promise.race([
-      exitResult,
-      sleep(5_000).then(() => 'timeout' as const),
-    ])
-    expect(result).toBe(0)
-    expect(existsSync(join(server.instancesDir, socket.sessionId))).toBe(false)
-  } finally {
-    if (held) {
-      held.release()
-      await held.done.catch(() => {})
-    }
-    socket?.close()
-    await stopServer(server)
-  }
-})
-
-test('shutdown exits at its deadline while a pending start is blocked', async () => {
+test('shutdown cancels a pending start and aborts its workspace lock wait', async () => {
   requireRootfs()
   const server = await startServer()
   let held: ReturnType<typeof holdWorkspaceLock> | null = null
@@ -862,12 +825,14 @@ test('shutdown exits at its deadline while a pending start is blocked', async ()
     server.proc.kill('SIGTERM')
     const result = await Promise.race([
       exitResult,
-      sleep(13_000).then(() => 'timeout' as const),
+      sleep(3_000).then(() => 'timeout' as const),
     ])
     expect(result).toBe(0)
-    const elapsed = Date.now() - startedAt
-    expect(elapsed).toBeGreaterThanOrEqual(9_000)
-    expect(elapsed).toBeLessThan(13_000)
+    expect(Date.now() - startedAt).toBeLessThan(3_000)
+    expect(existsSync(join(server.instancesDir, socket.sessionId))).toBe(false)
+    expect(readdirSync(join(server.workspacesDir, '.locks'))).toEqual([
+      `${workspaceId}.lock`,
+    ])
   } finally {
     if (held) {
       held.release()

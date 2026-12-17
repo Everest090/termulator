@@ -63,6 +63,18 @@ function makeSaved(
   utimesSync(dir, new Date(savedAt), new Date(savedAt))
 }
 
+function writeLockEntry(
+  store: string,
+  id: string,
+  info: { pid: number; host: string; token: string; createdAt: number },
+) {
+  const lockDir = join(store, '.locks', `${id}.lock`)
+  mkdirSync(lockDir, { recursive: true })
+  const ownerFile = join(lockDir, info.token)
+  writeFileSync(ownerFile, JSON.stringify(info))
+  return { lockDir, ownerFile }
+}
+
 function uploadRequest(name: string, data: string): Request {
   const form = new FormData()
   form.append('files', new File([data], name))
@@ -502,7 +514,65 @@ await withWorkspaceLock(${JSON.stringify(WID)}, async () => {
   }
 })
 
-test('a stale lock file from a dead process is recovered', async () => {
+test('workspace lock wait stops when aborted while another process holds the lock', async () => {
+  const temp = makeTempRoot('ws-abort-wait-')
+  const store = join(temp, 'workspaces')
+  const ready = join(temp, 'ready')
+  const lockModule = join(projectRoot, 'src/server/workspace-lock.ts')
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      '-e',
+      `import { writeFileSync } from 'node:fs'
+import { withWorkspaceLock } from ${JSON.stringify(lockModule)}
+await withWorkspaceLock(${JSON.stringify(WID)}, async () => {
+  writeFileSync(${JSON.stringify(ready)}, 'held')
+  await Bun.sleep(30_000)
+}, ${JSON.stringify(store)})
+`,
+    ],
+    { cwd: projectRoot, stdout: 'ignore', stderr: 'pipe' },
+  )
+  try {
+    const readyDeadline = Date.now() + 10_000
+    while (!existsSync(ready) && Date.now() < readyDeadline) await Bun.sleep(10)
+    expect(existsSync(ready)).toBe(true)
+
+    const controller = new AbortController()
+    let ran = false
+    const waiting = withWorkspaceLock(
+      WID,
+      () => {
+        ran = true
+      },
+      store,
+      controller.signal,
+    )
+    const tempDeadline = Date.now() + 10_000
+    while (
+      !readdirSync(join(store, '.locks')).some((name) => name.startsWith('.acquire-')) &&
+      Date.now() < tempDeadline
+    ) {
+      await Bun.sleep(10)
+    }
+    expect(
+      readdirSync(join(store, '.locks')).some((name) => name.startsWith('.acquire-')),
+    ).toBe(true)
+
+    controller.abort()
+    await expect(waiting).rejects.toMatchObject({ name: 'AbortError' })
+    expect(ran).toBe(false)
+    expect(readdirSync(join(store, '.locks'))).toEqual([`${WID}.lock`])
+  } finally {
+    try {
+      child.kill('SIGKILL')
+    } catch {}
+    await child.exited
+    rmSync(temp, { recursive: true, force: true })
+  }
+})
+
+test('a stale lock from a dead process is recovered', async () => {
   const temp = makeTempRoot('ws-stale-')
   const store = join(temp, 'workspaces')
   try {
@@ -512,18 +582,12 @@ test('a stale lock file from a dead process is recovered', async () => {
     })
     const deadPid = dead.pid
     await dead.exited
-    const locks = join(store, '.locks')
-    mkdirSync(locks, { recursive: true })
-    const lockFile = join(locks, `${WID}.lock`)
-    writeFileSync(
-      lockFile,
-      JSON.stringify({
-        pid: deadPid,
-        host: hostname(),
-        token: 'dead-lock',
-        createdAt: Date.now(),
-      }),
-    )
+    const { lockDir } = writeLockEntry(store, WID, {
+      pid: deadPid,
+      host: hostname(),
+      token: 'dead-lock',
+      createdAt: Date.now(),
+    })
     let ran = false
     await withWorkspaceLock(
       WID,
@@ -533,8 +597,114 @@ test('a stale lock file from a dead process is recovered', async () => {
       store,
     )
     expect(ran).toBe(true)
-    expect(existsSync(lockFile)).toBe(false)
+    expect(existsSync(lockDir)).toBe(false)
   } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
+})
+
+test('a fresh lock from another host is not stolen when the PID matches', async () => {
+  const temp = makeTempRoot('ws-stale-host-')
+  const store = join(temp, 'workspaces')
+  try {
+    const { lockDir, ownerFile } = writeLockEntry(store, WID, {
+      pid: process.pid,
+      host: `${hostname()}-other`,
+      token: 'other-host-lock',
+      createdAt: Date.now(),
+    })
+    let ran = false
+    const pending = withWorkspaceLock(
+      WID,
+      () => {
+        ran = true
+      },
+      store,
+    )
+    await Bun.sleep(80)
+    expect(ran).toBe(false)
+    expect(existsSync(lockDir)).toBe(true)
+
+    const old = new Date(Date.now() - 16 * 60 * 1000)
+    utimesSync(ownerFile, old, old)
+    await pending
+    expect(ran).toBe(true)
+    expect(existsSync(lockDir)).toBe(false)
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
+})
+
+test('concurrent waiters recover one stale lock without overlapping', async () => {
+  const temp = makeTempRoot('ws-stale-race-')
+  const store = join(temp, 'workspaces')
+  const ready = join(temp, 'ready')
+  const start = join(temp, 'start')
+  const active = join(temp, 'active')
+  const overlaps = join(temp, 'overlaps')
+  const lockModule = join(projectRoot, 'src/server/workspace-lock.ts')
+  const children: ReturnType<typeof Bun.spawn>[] = []
+  try {
+    const dead = Bun.spawn([process.execPath, '-e', 'process.exit(0)'], {
+      stdout: 'ignore',
+      stderr: 'ignore',
+    })
+    const deadPid = dead.pid
+    await dead.exited
+    mkdirSync(ready)
+    const { lockDir } = writeLockEntry(store, WID, {
+      pid: deadPid,
+      host: hostname(),
+      token: 'dead-race-lock',
+      createdAt: Date.now(),
+    })
+    const script = `
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { withWorkspaceLock } from ${JSON.stringify(lockModule)}
+const mine = String(process.pid) + ':' + Math.random()
+writeFileSync(join(${JSON.stringify(ready)}, String(process.pid)), '')
+while (!existsSync(${JSON.stringify(start)})) await Bun.sleep(5)
+await withWorkspaceLock(${JSON.stringify(WID)}, async () => {
+  writeFileSync(${JSON.stringify(active)}, mine)
+  await Bun.sleep(60)
+  if (readFileSync(${JSON.stringify(active)}, 'utf8') !== mine) {
+    appendFileSync(${JSON.stringify(overlaps)}, process.pid + '\\n')
+  }
+}, ${JSON.stringify(store)})
+`
+    const count = 6
+    for (let i = 0; i < count; i++) {
+      children.push(
+        Bun.spawn([process.execPath, '-e', script], {
+          cwd: projectRoot,
+          stdout: 'ignore',
+          stderr: 'pipe',
+        }),
+      )
+    }
+    const readyDeadline = Date.now() + 10_000
+    while (readdirSync(ready).length < count && Date.now() < readyDeadline) {
+      await Bun.sleep(10)
+    }
+    expect(readdirSync(ready).length).toBe(count)
+    writeFileSync(start, 'go')
+    const failures = await Promise.all(
+      children.map(async (child) => {
+        const code = await child.exited
+        const stderr =
+          child.stderr instanceof ReadableStream
+            ? await new Response(child.stderr).text()
+            : ''
+        return code === 0 ? null : `${code}: ${stderr}`
+      }),
+    )
+    expect(failures).toEqual(Array(count).fill(null))
+    expect(existsSync(overlaps)).toBe(false)
+    expect(existsSync(lockDir)).toBe(false)
+    expect(readdirSync(join(store, '.locks'))).toEqual([])
+  } finally {
+    for (const child of children) child.kill()
     rmSync(temp, { recursive: true, force: true })
   }
 })

@@ -1,5 +1,6 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { availableParallelism } from 'node:os'
 import { join } from 'node:path'
 import { projectRoot, rootfsReady } from '../src/server/container'
 import { MAX_REQUESTS_PER_USER } from '../src/server/limits'
@@ -1355,8 +1356,19 @@ test.skipIf(memoryCgroupMode !== 'cgroup')(
       servers,
       { TERMINAL_AUDIT_LOG: auditLog },
     )
+    const healthResponse = await fetch(`${server.base}/api/health`)
+    expect(healthResponse.status).toBe(200)
+    expect(await healthResponse.json()).toMatchObject({
+      sandboxMemoryQuota: 'cgroup',
+    })
     // Save one workspace file in a normal session first.
     const first = await openAliceSession(server, sockets)
+    expect(first.controls.find((m) => m.type === 'ready')).toEqual(
+      expect.objectContaining({
+        type: 'ready',
+        sandboxMemoryQuota: 'cgroup',
+      }),
+    )
     const setupTag = 'cgroup-keep'
     first.ws.send(
       JSON.stringify({
@@ -1457,6 +1469,72 @@ test.skipIf(memoryCgroupMode !== 'cgroup')(
     rmSync(tempRoot, { recursive: true, force: true })
   }
 })
+
+const cpuCgroupCapable =
+  sandboxCgroups.cpuMode === 'cgroup' && availableParallelism() >= 2
+
+test.skipIf(!cpuCgroupCapable)(
+  'real-sandbox cgroup CPU bandwidth caps parallel workers',
+  async () => {
+    if (!rootfsReady()) {
+      throw new Error(
+        'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
+      )
+    }
+
+    const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-cgroup-cpu-'))
+    const workspacesDir = join(tempRoot, 'workspaces')
+    const servers: SharedServer[] = []
+    const sockets: TerminalSocket[] = []
+    try {
+      const server = await startSharedStoreServer(
+        tempRoot,
+        workspacesDir,
+        'cgroup-cpu',
+        servers,
+      )
+      const healthResponse = await fetch(`${server.base}/api/health`)
+      expect(healthResponse.status).toBe(200)
+      expect(await healthResponse.json()).toMatchObject({
+        sandboxCpuQuota: 'cgroup',
+      })
+      const socket = await openAliceSession(server, sockets)
+      expect(socket.controls.find((m) => m.type === 'ready')).toEqual(
+        expect.objectContaining({
+          type: 'ready',
+          sandboxCpuQuota: 'cgroup',
+        }),
+      )
+      const tag = `cpu-cgroup-${Math.random().toString(36).slice(2, 8)}`
+      socket.ws.send(
+        JSON.stringify({
+          type: 'input',
+          data: `start=$(date +%s); for i in 1 2 3 4; do (python3 -c 'import time; s=time.process_time(); exec("while time.process_time()-s<1: pass")' && echo "CPU-DONE-$i") & done; wait; end=$(date +%s); echo "CPU-WALL-$((end-start))"; echo "${tag}-END"\r`,
+        }),
+      )
+      await waitFor(
+        'real cgroup CPU command',
+        () => socket.output().includes(`${tag}-END`),
+        20_000,
+      )
+      const output = socket.output()
+      const wall = Number(output.match(/CPU-WALL-(\d+)/)?.[1])
+      expect(wall).toBeGreaterThanOrEqual(3)
+      expect((output.match(/CPU-DONE-[1-4]/g) ?? []).length).toBe(4)
+      socket.ws.send(JSON.stringify({ type: 'input', data: 'exit 0\r' }))
+      await waitForGenericExit(socket, 'real cgroup CPU session', 0)
+    } finally {
+      for (const socket of sockets) socket.close()
+      for (const server of servers) {
+        try {
+          server.proc.kill('SIGKILL')
+        } catch {}
+        await server.proc.exited
+      }
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
+  },
+)
 
 test(
   'fallback memory limit stop reports unsaved files when the workspace save fails',

@@ -169,6 +169,111 @@ test('a missing memory.oom.group falls back only for that sandbox memory quota',
   }
 })
 
+test('a failed cpu.max falls back only for that sandbox CPU quota', () => {
+  const temp = makeTempRoot()
+  try {
+    const root = join(temp, 'cgroup')
+    makeCgroupDir(root, 'cpu memory pids')
+    makeCgroupDir(join(root, 'coding-terminal'), 'cpu memory pids')
+    let failCpu = true
+    const manager = new SandboxMemoryQuotaManager({
+      mountRoot: root,
+      writeFile(path, data) {
+        if (failCpu && path.endsWith('cpu.max')) {
+          failCpu = false
+          throw new Error('cpu.max is missing')
+        }
+        writeFileSync(path, data)
+      },
+    })
+    expect(manager.cpuMode).toBe('cgroup')
+
+    const fallback = manager.create('missing-cpu')
+    expect(fallback).not.toBeNull()
+    expect(fallback!.memory).toBe(true)
+    expect(fallback!.cpu).toBe(false)
+    expect(manager.mode).toBe('cgroup')
+    expect(manager.cpuMode).toBe('per-process')
+    expect(existsSync(join(fallback!.path, 'cpu.max'))).toBe(false)
+    expect(fallback!.remove()).toBe(true)
+
+    const later = manager.create('later-sandbox')
+    expect(later).not.toBeNull()
+    expect(later!.memory).toBe(true)
+    expect(later!.cpu).toBe(true)
+    expect(manager.mode).toBe('cgroup')
+    expect(manager.cpuMode).toBe('cgroup')
+    expect(readFileSync(join(later!.path, 'cpu.max'), 'utf8')).toBe(
+      `${SANDBOX_CPU_QUOTA_US} ${SANDBOX_CPU_PERIOD_US}`,
+    )
+    expect(later!.remove()).toBe(true)
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
+})
+
+test('a sandbox with failed memory and CPU quota writes reports fallback and later sandboxes recover', () => {
+  const temp = makeTempRoot()
+  try {
+    const root = join(temp, 'cgroup')
+    makeCgroupDir(root, 'cpu memory pids')
+    makeCgroupDir(join(root, 'coding-terminal'), 'cpu memory pids')
+    let failMemory = true
+    let failCpu = true
+    const manager = new SandboxMemoryQuotaManager({
+      mountRoot: root,
+      writeFile(path, data) {
+        if (failMemory && path.endsWith('memory.oom.group')) {
+          failMemory = false
+          throw new Error('memory.oom.group is missing')
+        }
+        if (failCpu && path.endsWith('cpu.max')) {
+          failCpu = false
+          throw new Error('cpu.max is missing')
+        }
+        writeFileSync(path, data)
+      },
+    })
+
+    expect(manager.create('both-fail')).toBeNull()
+    expect(manager.mode).toBe('per-process')
+    expect(manager.cpuMode).toBe('per-process')
+
+    const later = manager.create('later-sandbox')
+    expect(later).not.toBeNull()
+    expect(later!.memory).toBe(true)
+    expect(later!.cpu).toBe(true)
+    expect(manager.mode).toBe('cgroup')
+    expect(manager.cpuMode).toBe('cgroup')
+    expect(later!.remove()).toBe(true)
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
+})
+
+test('a sandbox cgroup folder creation failure reports fallback with no retry', () => {
+  const temp = makeTempRoot()
+  try {
+    const root = join(temp, 'cgroup')
+    makeCgroupDir(root, 'cpu memory pids')
+    const managerDir = join(root, 'coding-terminal')
+    makeCgroupDir(managerDir, 'cpu memory pids')
+    mkdirSync(join(managerDir, 'sandbox-stuck'))
+    const manager = new SandboxMemoryQuotaManager({ mountRoot: root })
+
+    expect(manager.create('stuck')).toBeNull()
+    expect(manager.mode).toBe('per-process')
+    expect(manager.cpuMode).toBe('per-process')
+    expect(existsSync(join(managerDir, 'sandbox-stuck'))).toBe(false)
+
+    const later = manager.create('later-sandbox')
+    expect(later).toBeNull()
+    expect(manager.mode).toBe('per-process')
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
+})
+
 test('sandbox cgroup manager uses the per-process fallback when cgroups are disabled', () => {
   const previous = process.env.TERMINAL_DISABLE_SANDBOX_CGROUPS
   process.env.TERMINAL_DISABLE_SANDBOX_CGROUPS = '1'

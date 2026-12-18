@@ -25,6 +25,11 @@ import {
   releaseSandboxMemoryQuota,
   sandboxCgroups,
 } from './sandbox-cgroup'
+import {
+  testAbortSandboxAfterQuota,
+  testFailSandboxAfterQuota,
+  testPauseSandboxAfterQuota,
+} from './test-hooks'
 import { startSandboxCpuWatch, type SandboxCpuWatch } from './sandbox-cpu'
 import {
   classifySandboxExit,
@@ -117,8 +122,8 @@ export class LocalContainerRuntime implements ContainerRuntime {
       return releaseSandboxMemoryQuota(current)
     }
     const clearQuota = async (): Promise<void> => {
-      sandboxCgroups.recordSandboxQuota(null)
       await releaseQuota()
+      sandboxCgroups.recordSandboxQuota(null)
     }
 
     let active = false
@@ -127,8 +132,9 @@ export class LocalContainerRuntime implements ContainerRuntime {
     const pending: Uint8Array[] = []
     let terminal: Bun.Terminal
     try {
+      await testPauseSandboxAfterQuota(signal)
       throwIfAborted(signal)
-      if (process.env.TERMINAL_TEST_SANDBOX_FAIL_AFTER_QUOTA === '1') {
+      if (testFailSandboxAfterQuota()) {
         throw new Error('Test sandbox start failure')
       }
       terminal = new Bun.Terminal({
@@ -164,10 +170,7 @@ export class LocalContainerRuntime implements ContainerRuntime {
       removeInstance(sessionId)
       throw error
     }
-    if (
-      signal?.aborted ||
-      process.env.TERMINAL_TEST_SANDBOX_ABORT_AFTER_QUOTA === '1'
-    ) {
+    if (signal?.aborted || testAbortSandboxAfterQuota()) {
       try {
         proc.kill('SIGKILL')
       } catch {}

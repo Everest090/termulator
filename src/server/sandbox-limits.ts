@@ -7,23 +7,10 @@ export const SANDBOX_MAX_MEMORY_BYTES = 512 * 1024 * 1024
 export const SANDBOX_MEMORY_WATCHDOG_INTERVAL_MS = 50
 export const SANDBOX_MAX_DISK_BYTES = 256 * 1024 * 1024
 
-/** Test-only override for the total CPU time cap. */
-function parseTestSandboxCpuSeconds(value: string | undefined): number {
-  const trimmed = value?.trim() ?? ''
-  if (!trimmed) return 60
-  const parsed = Number(trimmed)
-  if (!/^\d+$/.test(trimmed) || !Number.isSafeInteger(parsed) || parsed < 1) {
-    throw new Error(
-      'TERMINAL_TEST_SANDBOX_CPU_SECONDS must be a positive whole number.',
-    )
-  }
-  return parsed
-}
+import { testSandboxCpuSeconds } from './test-hooks'
 
 /** Total CPU time one local sandbox may use, in seconds. */
-export const SANDBOX_MAX_CPU_SECONDS = parseTestSandboxCpuSeconds(
-  process.env.TERMINAL_TEST_SANDBOX_CPU_SECONDS,
-)
+export const SANDBOX_MAX_CPU_SECONDS = testSandboxCpuSeconds()
 /** Total CPU bandwidth cap for one sandbox: one CPU core (100% of one CPU). */
 export const SANDBOX_MAX_CPU_PERCENT = 100
 export const SANDBOX_CPU_PERIOD_US = 100_000

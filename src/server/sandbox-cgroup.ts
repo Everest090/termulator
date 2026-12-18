@@ -12,6 +12,7 @@ import {
   SANDBOX_CPU_QUOTA_US,
   SANDBOX_MAX_MEMORY_BYTES,
 } from './sandbox-limits'
+import { testQuotaOptions } from './test-hooks'
 
 const CGROUP_ROOT = '/sys/fs/cgroup'
 const MANAGER_NAME = 'coding-terminal'
@@ -244,25 +245,6 @@ export class SandboxMemoryQuotaManager {
   private resolve(): ManagerInfo | null {
     if (this.resolved === undefined) this.resolved = detectManager(this.options)
     return this.resolved
-  }
-}
-
-function testQuotaOptions(): SandboxMemoryQuotaOptions {
-  let failMemory = process.env.TERMINAL_TEST_SANDBOX_MEMORY_CGROUP_FAIL_ONCE === '1'
-  let failCpu = process.env.TERMINAL_TEST_SANDBOX_CPU_CGROUP_FAIL_ONCE === '1'
-  if (!failMemory && !failCpu) return {}
-  return {
-    writeFile(path, data) {
-      if (failMemory && path.endsWith('memory.oom.group')) {
-        failMemory = false
-        throw new Error('Test memory quota failure')
-      }
-      if (failCpu && path.endsWith('cpu.max')) {
-        failCpu = false
-        throw new Error('Test CPU quota failure')
-      }
-      writeFileSync(path, data)
-    },
   }
 }
 

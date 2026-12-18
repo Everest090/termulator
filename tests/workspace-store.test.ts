@@ -89,6 +89,36 @@ function uploadRequest(name: string, data: string): Request {
   return new Request('http://upload.test/', { method: 'POST', body: form })
 }
 
+const DEEP_TREE_SCRIPT = `import os, sys
+home, name, max_depth, mode = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+os.chdir(home)
+if mode == "create":
+    for _ in range(max_depth):
+        os.mkdir(name)
+        os.chdir(name)
+    open("file.txt", "w").write("x")
+else:
+    depth = 0
+    while depth < max_depth and os.listdir(".") == [name]:
+        os.chdir(name)
+        depth += 1
+    for entry in os.listdir("."):
+        if os.path.isfile(entry):
+            os.unlink(entry)
+    for _ in range(depth):
+        os.chdir("..")
+        os.rmdir(name)
+`
+
+function runDeepTreeMode(
+  mode: 'create' | 'cleanup',
+  home: string,
+  name: string,
+  depth: number,
+) {
+  return Bun.spawnSync(['python3', '-c', DEEP_TREE_SCRIPT, home, name, String(depth), mode])
+}
+
 test('a pinned /root handle cannot be redirected by a symlink swap', async () => {
   const temp = makeTempRoot('ws-pin-')
   const instanceRoot = join(temp, 'instance')
@@ -358,28 +388,14 @@ test('zip download rejects paths that do not fit a zip entry name', async () => 
   const home = join(temp, 'instance', 'root')
   try {
     mkdirSync(home, { recursive: true })
-    const create = Bun.spawnSync([
-      'python3',
-      '-c',
-      'import os, sys\nos.chdir(sys.argv[1])\nname = sys.argv[2]\nfor _ in range(int(sys.argv[3])):\n    os.mkdir(name)\n    os.chdir(name)\nopen("file.txt", "w").write("x")\n',
-      home,
-      name,
-      String(depth),
-    ])
+    const create = runDeepTreeMode('create', home, name, depth)
     expect(create.exitCode).toBe(0)
     const local = buildWorkspaceZip(home)
     expect(local).toMatchObject({ ok: false, status: 413 })
     if (!local.ok) expect(local.message).toContain('path is too long')
   } finally {
     if (existsSync(home)) {
-      const cleanup = Bun.spawnSync([
-        'python3',
-        '-c',
-        'import os, sys\nhome, name, max_depth = sys.argv[1], sys.argv[2], int(sys.argv[3])\nos.chdir(home)\ndepth = 0\nwhile depth < max_depth and os.listdir(".") == [name]:\n    os.chdir(name)\n    depth += 1\nfor entry in os.listdir("."):\n    if os.path.isfile(entry):\n        os.unlink(entry)\nfor _ in range(depth):\n    os.chdir("..")\n    os.rmdir(name)\n',
-        home,
-        name,
-        String(depth),
-      ])
+      const cleanup = runDeepTreeMode('cleanup', home, name, depth)
       expect(cleanup.exitCode).toBe(0)
     }
     removeTree(temp)

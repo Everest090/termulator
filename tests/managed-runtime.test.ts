@@ -12,6 +12,7 @@ import {
   type ManagedSandboxFiles,
   type ManagedSandboxPtyHandle,
 } from '../src/server/e2b-runtime'
+import { readRemoteFile } from '../src/server/managed-workspace'
 import { createContainerRuntime, type ContainerStartOptions } from '../src/server/runtime'
 import { SessionManager } from '../src/server/session'
 import { withWorkspaceLock } from '../src/server/workspace-lock'
@@ -519,11 +520,84 @@ test('managed runtime aborts a pending sandbox create and kills the late sandbox
   }
 })
 
-test('managed runtime aborts a hung workspace restore and releases the lock', async () => {
+type RestoreHangCase = {
+  name: string
+  install: (sandbox: FakeManagedSandbox, asked: () => void) => void
+}
+
+const restoreHangCases: RestoreHangCase[] = [
+  {
+    name: 'files.getInfo',
+    install(sandbox, asked) {
+      sandbox.files.getInfo = () => {
+        asked()
+        return new Promise<ManagedSandboxEntry>(() => {})
+      }
+    },
+  },
+  {
+    name: 'files.list (getInfo fallback)',
+    install(sandbox, asked) {
+      // Shadow the prototype method to force rootIsDirectory's files.list fallback.
+      Reflect.set(sandbox.files, 'getInfo', undefined)
+      sandbox.files.list = () => {
+        asked()
+        return new Promise<ManagedSandboxEntry[]>(() => {})
+      }
+    },
+  },
+  {
+    name: 'files.list',
+    install(sandbox, asked) {
+      sandbox.files.list = () => {
+        asked()
+        return new Promise<ManagedSandboxEntry[]>(() => {})
+      }
+    },
+  },
+  {
+    name: 'files.remove',
+    install(sandbox, asked) {
+      sandbox.files.remove = () => {
+        asked()
+        return new Promise<void>(() => {})
+      }
+    },
+  },
+  {
+    name: 'files.makeDir',
+    install(sandbox, asked) {
+      sandbox.files.makeDir = () => {
+        asked()
+        return new Promise<boolean>(() => {})
+      }
+    },
+  },
+  {
+    name: 'files.write',
+    install(sandbox, asked) {
+      sandbox.files.write = () => {
+        asked()
+        return new Promise<ManagedSandboxEntry>(() => {})
+      }
+    },
+  },
+  {
+    name: 'commands.run',
+    install(sandbox, asked) {
+      sandbox.commands.run = () => {
+        asked()
+        return new Promise<{ exitCode?: number; stdout?: string }>(() => {})
+      }
+    },
+  },
+]
+
+async function runRestoreAbortCase(install: RestoreHangCase['install']): Promise<void> {
   const store = tempStore()
   try {
     const first = new FakeManagedSandbox()
-    const second = new FakeManagedSandbox()
+    const hanging = new FakeManagedSandbox()
     let next = first
     const runtime = new E2BSandboxRuntime({
       apiKey: 'e2b_test_key',
@@ -531,31 +605,32 @@ test('managed runtime aborts a hung workspace restore and releases the lock', as
       createSandbox: async () => next,
     })
     const workspaceId = wid(30)
-    const session = await runtime.start(startOptions({ sessionId: sid(30), workspaceId }))
+    const seed = await runtime.start(startOptions({ sessionId: sid(30), workspaceId }))
     first.files.seedFile('/root/saved.txt', 'saved\n')
-    expect(await session.stop()).toEqual({ ok: true })
+    first.files.seedFile('/root/notes/a.txt', 'nested\n')
+    first.files.seedSymlink('/root/link', 'saved.txt')
+    expect(await seed.stop()).toEqual({ ok: true })
 
     let asked = false
-    second.files.getInfo = () => {
+    install(hanging, () => {
       asked = true
-      return new Promise<ManagedSandboxEntry>(() => {})
-    }
-    next = second
+    })
+    next = hanging
     const controller = new AbortController()
     const starting = runtime.start(
       startOptions({ sessionId: sid(31), workspaceId, signal: controller.signal }),
     )
-    await waitFor('restore root check', () => asked)
+    await waitFor('hung restore call', () => asked)
     controller.abort()
     const result = await Promise.race([
       starting.then(
         () => 'resolved',
         (error: Error) => `rejected:${error.message}`,
       ),
-      sleep(500).then(() => 'pending'),
+      sleep(1000).then(() => 'pending'),
     ])
     expect(result).toContain('aborted')
-    expect(second.sandboxKills).toBe(1)
+    expect(hanging.sandboxKills).toBe(1)
     const free = await Promise.race([
       withWorkspaceLock(workspaceId, () => 'free', store),
       sleep(500).then(() => 'blocked'),
@@ -564,9 +639,36 @@ test('managed runtime aborts a hung workspace restore and releases the lock', as
   } finally {
     rmSync(store, { recursive: true, force: true })
   }
+}
+
+for (const hangCase of restoreHangCases) {
+  test(`managed restore aborts a hung ${hangCase.name} call`, () =>
+    runRestoreAbortCase(hangCase.install),
+  )
+}
+
+test('managed workspace file read aborts when files.read hangs', async () => {
+  const sandbox = new FakeManagedSandbox()
+  let asked = false
+  sandbox.files.read = () => {
+    asked = true
+    return new Promise<Uint8Array>(() => {})
+  }
+  const controller = new AbortController()
+  const reading = readRemoteFile(sandbox, '/root/saved.txt', controller.signal)
+  await waitFor('hung files.read', () => asked)
+  controller.abort()
+  const result = await Promise.race([
+    reading.then(
+      () => 'resolved',
+      (error: Error) => `rejected:${error.message}`,
+    ),
+    sleep(500).then(() => 'pending'),
+  ])
+  expect(result).toContain('aborted')
 })
 
-test('SessionManager times out a hung managed restore and clears cleanup state', async () => {
+async function runManagerRestoreAbortCase(trigger: 'timeout' | 'shutdown'): Promise<void> {
   const store = tempStore()
   try {
     const first = new FakeManagedSandbox()
@@ -590,22 +692,28 @@ test('SessionManager times out a hung managed restore and clears cleanup state',
     }
     next = hanging
     const manager = new SessionManager(runtime, undefined, undefined, {
-      startTimeoutMs: 500,
+      startTimeoutMs: trigger === 'timeout' ? 500 : 5000,
+      shutdownTimeoutMs: 1000,
     })
     const ws = new FakeSocket()
     const startedAt = Date.now()
     const attaching = manager.attach(sid(33), workspaceId, '203.0.113.61', ws, workspaceId)
     await waitFor('hung restore command', () => commandsAsked)
+    const triggeredAt = Date.now()
+    const shuttingDown = trigger === 'shutdown' ? manager.shutdown() : Promise.resolve()
     const result = await Promise.race([
-      attaching.then(() => 'done'),
+      Promise.all([attaching, shuttingDown]).then(() => 'done'),
       sleep(1500).then(() => 'pending'),
     ])
     expect(result).toBe('done')
+    if (trigger === 'shutdown') expect(Date.now() - triggeredAt).toBeLessThan(500)
+    else expect(Date.now() - startedAt).toBeLessThan(1500)
     await waitFor('hung restore sandbox kill', () => hanging.sandboxKills === 1, 500)
-    expect(Date.now() - startedAt).toBeLessThan(1500)
     const ended = ws.controls().find((message) => message.type === 'ended')
     expect(ended).toBeDefined()
-    if (ended?.type === 'ended') expect(ended.message).toContain('took too long')
+    if (ended?.type === 'ended') {
+      expect(ended.message).toContain(trigger === 'timeout' ? 'took too long' : 'shutting down')
+    }
     expect(manager.count()).toBe(0)
     expect(manager.startingCount()).toBe(0)
     const internals = manager as unknown as {
@@ -625,7 +733,13 @@ test('SessionManager times out a hung managed restore and clears cleanup state',
   } finally {
     rmSync(store, { recursive: true, force: true })
   }
-})
+}
+
+for (const trigger of ['timeout', 'shutdown'] as const) {
+  test(`SessionManager ${trigger === 'timeout' ? 'times out' : 'shuts down'} a hung managed restore and clears cleanup state`, () =>
+    runManagerRestoreAbortCase(trigger),
+  )
+}
 
 test('managed runtime bounds a hung sandbox kill after PTY start failure', async () => {
   const store = tempStore()

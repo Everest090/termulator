@@ -144,7 +144,7 @@ async function rootIsDirectory(
   }
 }
 
-async function readRemoteFile(
+export async function readRemoteFile(
   sandbox: ManagedSandbox,
   path: string,
   signal?: AbortSignal,

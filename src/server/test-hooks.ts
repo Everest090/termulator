@@ -1,4 +1,5 @@
-import { writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 
 /** Test-only environment hooks. Keep all of them here and out of runtime code. */
 
@@ -17,12 +18,18 @@ export function testSandboxCpuSeconds(): number {
 
 export function testQuotaOptions(): {
   writeFile?: (path: string, data: string) => void
+  mkdir?: (path: string) => void
 } {
   let failMemory = process.env.TERMINAL_TEST_SANDBOX_MEMORY_CGROUP_FAIL_ONCE === '1'
   let failCpu = process.env.TERMINAL_TEST_SANDBOX_CPU_CGROUP_FAIL_ONCE === '1'
-  if (!failMemory && !failCpu) return {}
-  return {
-    writeFile(path, data) {
+  const conflictManager =
+    process.env.TERMINAL_TEST_SANDBOX_CGROUP_MANAGER_EEXIST === '1'
+  const options: {
+    writeFile?: (path: string, data: string) => void
+    mkdir?: (path: string) => void
+  } = {}
+  if (failMemory || failCpu) {
+    options.writeFile = (path, data) => {
       if (failMemory && path.endsWith('memory.oom.group')) {
         failMemory = false
         throw new Error('Test memory quota failure')
@@ -32,8 +39,20 @@ export function testQuotaOptions(): {
         throw new Error('Test CPU quota failure')
       }
       writeFileSync(path, data)
-    },
+    }
   }
+  if (conflictManager) {
+    options.mkdir = (path) => {
+      // Simulate another server creating the shared manager folder first.
+      mkdirSync(path)
+      writeFileSync(join(path, 'cgroup.controllers'), 'cpu memory pids\n')
+      writeFileSync(join(path, 'cgroup.subtree_control'), '\n')
+      const error = new Error('already exists') as NodeJS.ErrnoException
+      error.code = 'EEXIST'
+      throw error
+    }
+  }
+  return options
 }
 
 export function testFailSandboxAfterQuota(): boolean {

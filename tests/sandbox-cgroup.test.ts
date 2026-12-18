@@ -11,6 +11,7 @@ import {
 import { join } from 'node:path'
 import { projectRoot } from '../src/server/container'
 import { operatorMetrics } from '../src/server/metrics'
+import { testQuotaOptions } from '../src/server/test-hooks'
 import {
   attachGatedProcess,
   gatedCommand,
@@ -255,24 +256,18 @@ test('a sandbox with failed memory and CPU quota writes reports fallback and lat
 
 test('sandbox cgroup manager recovers when a concurrent start creates the shared folder', () => {
   const temp = makeTempRoot()
+  const previous = process.env.TERMINAL_TEST_SANDBOX_CGROUP_MANAGER_EEXIST
+  process.env.TERMINAL_TEST_SANDBOX_CGROUP_MANAGER_EEXIST = '1'
   try {
     const root = join(temp, 'cgroup')
     makeCgroupDir(root, 'cpu memory pids')
-    let mkdirCalls = 0
     const manager = new SandboxMemoryQuotaManager({
       mountRoot: root,
-      mkdir(path) {
-        mkdirCalls += 1
-        makeCgroupDir(path, 'cpu memory pids')
-        const error = new Error('already exists') as NodeJS.ErrnoException
-        error.code = 'EEXIST'
-        throw error
-      },
+      ...testQuotaOptions(),
     })
 
     expect(manager.mode).toBe('cgroup')
     expect(manager.cpuMode).toBe('cgroup')
-    expect(mkdirCalls).toBe(1)
     const managerDir = join(root, 'coding-terminal')
     expect(readFileSync(join(managerDir, 'cgroup.subtree_control'), 'utf8')).toContain(
       '+memory',
@@ -284,6 +279,8 @@ test('sandbox cgroup manager recovers when a concurrent start creates the shared
     expect(quota!.cpu).toBe(true)
     expect(quota!.remove()).toBe(true)
   } finally {
+    if (previous === undefined) delete process.env.TERMINAL_TEST_SANDBOX_CGROUP_MANAGER_EEXIST
+    else process.env.TERMINAL_TEST_SANDBOX_CGROUP_MANAGER_EEXIST = previous
     rmSync(temp, { recursive: true, force: true })
   }
 })

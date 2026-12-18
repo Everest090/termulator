@@ -1,5 +1,5 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { projectRoot, rootfsReady } from '../src/server/container'
 import type { ServerMessage } from '../src/shared/types'
@@ -228,14 +228,14 @@ test('aborted local sandbox start clears the reported quota mode', () =>
   }),
 )
 
-test('cancelled pending local start clears the reported quota mode', async () => {
+async function expectCancelClearsQuota(name: string, keepCgroup = false): Promise<void> {
   if (!rootfsReady()) {
     throw new Error(
       'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
     )
   }
 
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-quota-start-cancel-'))
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', `e2e-${name}-`))
   const workspacesDir = join(tempRoot, 'workspaces')
   const cgroupDir = makeFakeCgroupDir(tempRoot)
   const servers: SharedServer[] = []
@@ -244,7 +244,7 @@ test('cancelled pending local start clears the reported quota mode', async () =>
     const server = await startSharedStoreServer(
       tempRoot,
       workspacesDir,
-      'quota-start-cancel',
+      name,
       servers,
       {
         TERMINAL_DISABLE_SANDBOX_CGROUPS: '0',
@@ -268,6 +268,7 @@ test('cancelled pending local start clears the reported quota mode', async () =>
     sockets.push(socket)
     const cgroupPath = join(cgroupDir, `sandbox-${socket.sessionId}`)
     await waitFor('pending start cgroup folder', () => existsSync(cgroupPath))
+    if (keepCgroup) writeFileSync(join(cgroupPath, 'keep'), 'x')
     expect(socket.controls.some((m) => m.type === 'ready')).toBe(false)
 
     const end = await fetch(`${server.base}/api/session/end`, {
@@ -289,11 +290,22 @@ test('cancelled pending local start clears the reported quota mode', async () =>
       message: 'You ended this session. Start a new session to continue.',
     })
     expect(await socket.closed).toEqual({ code: 1000, reason: 'stopped' })
-    expect(existsSync(cgroupPath)).toBe(false)
-    expect(await getHealth()).toMatchObject({
+    expect(existsSync(cgroupPath)).toBe(keepCgroup)
+    const health = await waitFor(
+      'quota fallback health after cgroup removal attempt',
+      async () => {
+        const current = await getHealth()
+        return current.sandboxMemoryQuota === 'per-process' &&
+          current.sandboxCpuQuota === 'per-process'
+          ? current
+          : false
+      },
+    )
+    expect(health).toMatchObject({
       sandboxMemoryQuota: 'per-process',
       sandboxCpuQuota: 'per-process',
     })
+    expect(existsSync(cgroupPath)).toBe(keepCgroup)
   } finally {
     for (const socket of sockets) socket.close()
     for (const server of servers) {
@@ -304,4 +316,12 @@ test('cancelled pending local start clears the reported quota mode', async () =>
     }
     rmSync(tempRoot, { recursive: true, force: true })
   }
-})
+}
+
+test('cancelled pending local start clears the reported quota mode', () =>
+  expectCancelClearsQuota('quota-start-cancel'),
+)
+
+test('cancelled pending local start clears quota mode when cgroup removal fails', () =>
+  expectCancelClearsQuota('quota-start-cancel-remove-fail', true),
+)

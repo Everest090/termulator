@@ -20,8 +20,9 @@ bun run typecheck
 bun run test       # end-to-end check of a real terminal session
 ```
 
-`bun run test` sets up the image if needed and runs `tests/e2e.test.ts`,
-`tests/workspace.test.ts`, `tests/workspace-store.test.ts`, `tests/files.test.ts`,
+`bun run test` sets up the image if needed and runs the end-to-end tests in
+`tests/e2e-*.test.ts`, `tests/workspace.test.ts`, `tests/workspace-store.test.ts`,
+`tests/files.test.ts`,
 `tests/runtime.test.ts`, `tests/managed-runtime.test.ts`, `tests/auth.test.ts`,
 `tests/races.test.ts`, `tests/observability.test.ts`, `tests/sandbox-cpu.test.ts`,
 `tests/sandbox-memory.test.ts` and `tests/e2b-smoke.test.ts`. The E2B smoke
@@ -593,9 +594,12 @@ use the memory fallback. Set `TERMINAL_TEST_SANDBOX_CPU_CGROUP_FAIL_ONCE=1`
 to make the first sandbox use the CPU fallback. Set
 `TERMINAL_TEST_SANDBOX_FAIL_AFTER_QUOTA=1` to make a local sandbox start fail
 after quota creation. Set `TERMINAL_TEST_SANDBOX_ABORT_AFTER_QUOTA=1` to make
-a local sandbox start abort after quota creation. The end-to-end tests use
-these settings and the cgroup switch to test the fallback paths, the CPU
-limit stop message, and the saved `/root` files. On a Linux host that can
+a local sandbox start abort after quota creation. Set
+`TERMINAL_TEST_SANDBOX_PAUSE_AFTER_QUOTA=1` to make a local sandbox start wait
+after quota creation until it is cancelled. All test-only environment settings
+live in `src/server/test-hooks.ts`. The end-to-end tests use these settings
+and the cgroup switch to test the fallback paths, the CPU limit stop message,
+and the saved `/root` files. On a Linux host that can
 write cgroup v2 with the memory and CPU controllers, the real cgroup tests
 also run memory and CPU enforcement checks. The CPU test also needs at least
 two CPUs. Other hosts skip those tests.

@@ -22,11 +22,6 @@ export type ManagedSandboxPtyHandle = {
   wait(): Promise<{ exitCode?: number }>
 }
 
-export type ManagedSandboxInputHandle = {
-  send(data: string | Uint8Array): Promise<void>
-  close(): Promise<void>
-}
-
 export type ManagedSandboxEntry = {
   name: string
   type?: string
@@ -75,7 +70,7 @@ export type ManagedSandbox = {
       cwd?: string
       user?: string
     }): Promise<ManagedSandboxPtyHandle>
-    streamInput(pid: number, opts?: { timeoutMs?: number }): ManagedSandboxInputHandle
+    sendInput(pid: number, data: Uint8Array): Promise<void>
     resize(pid: number, size: { cols: number; rows: number }): Promise<void>
     kill(pid: number): Promise<boolean>
   }
@@ -213,7 +208,6 @@ export class E2BSandboxRuntime implements ContainerRuntime {
 
     let stopping = false
     let handle: ManagedSandboxPtyHandle
-    let input: ManagedSandboxInputHandle
     try {
       throwIfAborted(signal)
       handle = await abortable(
@@ -230,10 +224,6 @@ export class E2BSandboxRuntime implements ContainerRuntime {
         }),
         signal,
       )
-      throwIfAborted(signal)
-      // The input stream has its own 60 second default timeout. Keep it open
-      // for the whole session, just like the PTY itself.
-      input = sandbox.pty.streamInput(handle.pid, { timeoutMs: 0 })
       throwIfAborted(signal)
     } catch (error) {
       await sandbox.kill().catch(() => {})
@@ -256,6 +246,10 @@ export class E2BSandboxRuntime implements ContainerRuntime {
     const workspace = sandbox.files
       ? createManagedWorkspace(sandbox, workspaceId, this.workspacesDir)
       : undefined
+    const textEncoder = new TextEncoder()
+    // E2B's streaming input buffers in Bun until close, so send each write as
+    // a direct request and chain them to keep input in order.
+    let inputQueue: Promise<void> = Promise.resolve()
 
     const session: ContainerSession = {
       homeDir: null,
@@ -264,7 +258,11 @@ export class E2BSandboxRuntime implements ContainerRuntime {
       ...(workspace ? { workspace } : {}),
       write(data: string) {
         if (stopping || data.length === 0) return
-        void input.send(data).catch(() => {})
+        const bytes = textEncoder.encode(data)
+        inputQueue = inputQueue.then(async () => {
+          if (stopping) return
+          await sandbox.pty.sendInput(handle.pid, bytes).catch(() => {})
+        })
       },
       resize(nextCols: number, nextRows: number) {
         if (stopping) return
@@ -278,7 +276,6 @@ export class E2BSandboxRuntime implements ContainerRuntime {
           workspaceId,
           async () => {
             stopping = true
-            void input.close().catch(() => {})
             try {
               await sandbox.pty.kill(handle.pid)
             } catch {}

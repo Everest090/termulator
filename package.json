@@ -8,8 +8,9 @@
     "start": "bun run src/server/index.ts",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
+    "check": "bash scripts/check-local.sh",
     "test": "bash scripts/setup-rootfs.sh && bun test",
-    "test:e2b": "E2B_SMOKE=1 bun test tests/e2b-smoke.test.ts"
+    "test:e2b": "E2B_SMOKE=1 bun test tests/e2b-smoke.test.ts tests/e2b-server.test.ts"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",

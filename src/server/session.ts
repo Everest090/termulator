@@ -33,7 +33,7 @@ const SWEEP_MS = 5_000
 const OUTPUT_LIMIT_MESSAGE =
   'This session made too much output and was stopped. Start a new session.'
 const START_TIMEOUT_MESSAGE =
-  'Starting the container took too long and was stopped. Please try again.'
+  'Starting the sandbox took too long and was stopped. Please try again.'
 
 type EndReason = SessionEndReason
 
@@ -340,7 +340,7 @@ export class SessionManager {
       }
       this.sendJson(ws, {
         type: 'error',
-        message: 'Could not start a container on the server. Please try again.',
+        message: 'Could not start a sandbox on the server. Please try again.',
       })
       ws.close(1011, 'Start failed')
       return

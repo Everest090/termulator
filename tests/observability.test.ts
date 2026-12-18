@@ -318,6 +318,110 @@ test('prune removals write audit events and add metrics by reason', async () => 
   }
 })
 
+test('metrics can require a bearer token', async () => {
+  const token = 'metrics-test-token-0123456789'
+  const { base, stop } = await startTestServer('observability-metrics-token-', {
+    TERMINAL_METRICS_TOKEN: token,
+  })
+  try {
+    const missing = await fetch(`${base}/api/metrics`)
+    expect(missing.status).toBe(401)
+    expect(missing.headers.get('www-authenticate')).toBe('Bearer')
+
+    const wrong = await fetch(`${base}/api/metrics`, {
+      headers: { Authorization: 'Bearer wrong-token' },
+    })
+    expect(wrong.status).toBe(401)
+
+    const allowed = await fetch(`${base}/api/metrics`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+    expect(allowed.status).toBe(200)
+    const body = (await allowed.json()) as { ok: boolean; runtime: string }
+    expect(body.ok).toBe(true)
+    expect(body.runtime).toBe('local')
+
+    const lowerScheme = await fetch(`${base}/api/metrics`, {
+      headers: { Authorization: `bearer ${token}` },
+    })
+    expect(lowerScheme.status).toBe(200)
+  } finally {
+    await stop()
+  }
+})
+
+test('managed runtime health reports a missing E2B key without failing HTTP', async () => {
+  const { base, stop } = await startTestServer('observability-managed-health-', {
+    CONTAINER_RUNTIME: 'managed',
+    E2B_API_KEY: '',
+  })
+  try {
+    const healthResponse = await fetch(`${base}/api/health`)
+    expect(healthResponse.status).toBe(200)
+    expect(await healthResponse.json()).toMatchObject({
+      ok: true,
+      runtime: 'managed',
+      containerImageReady: false,
+      authConfigured: true,
+      signInRequired: true,
+      sandboxMemoryQuota: 'managed',
+      sandboxCpuQuota: 'managed',
+    })
+
+    const me = (await (await fetch(`${base}/api/auth/me`)).json()) as {
+      configured: boolean
+      signedIn: boolean
+    }
+    expect(me).toEqual({ configured: true, signedIn: false })
+  } finally {
+    await stop()
+  }
+})
+
+async function startTestServer(
+  prefix: string,
+  envOverrides: Record<string, string> = {},
+): Promise<{ base: string; stop: () => Promise<void> }> {
+  const port = await freePort()
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', prefix))
+  const base = `http://127.0.0.1:${port}`
+  const proc = Bun.spawn([process.execPath, 'src/server/index.ts'], {
+    cwd: projectRoot,
+    env: {
+      ...process.env,
+      ...authTestEnv(),
+      ...envOverrides,
+      PORT: String(port),
+      TERMINAL_INSTANCES_DIR: join(tempRoot, 'instances'),
+      TERMINAL_WORKSPACES_DIR: join(tempRoot, 'workspaces'),
+    },
+    stdout: 'ignore',
+    stderr: 'ignore',
+  })
+  const stop = async () => {
+    try {
+      proc.kill()
+    } catch {}
+    await proc.exited
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
+  try {
+    await waitFor('server health', async () => {
+      try {
+        const response = await fetch(`${base}/api/health`)
+        if (!response.ok) return false
+        return Boolean(((await response.json()) as { ok?: boolean }).ok)
+      } catch {
+        return false
+      }
+    })
+  } catch (error) {
+    await stop()
+    throw error
+  }
+  return { base, stop }
+}
+
 async function freePort(): Promise<number> {
   const probe = Bun.serve({
     hostname: '127.0.0.1',

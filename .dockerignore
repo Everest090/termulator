@@ -1,0 +1,12 @@
+.git
+.github
+.env
+.env.*
+.runtime
+dist
+node_modules
+freebuff-sites-build
+tests
+scripts
+README.md
+DEPLOY.md

@@ -88,7 +88,7 @@ function workspaceDisplay(usage: WorkspaceUsage): {
 }
 
 const STATUS_LABEL: Record<Status, string> = {
-  connecting: 'Starting container',
+  connecting: 'Starting sandbox',
   reconnecting: 'Reconnecting',
   ready: 'Connected',
   ended: 'Session ended',
@@ -217,17 +217,37 @@ function App() {
   const reconnectNowRef = useRef<(() => void) | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const terminalEndedRef = useRef(false)
+  const usageRefreshPausedRef = useRef(false)
   const [auth, setAuth] = useState<AuthState>({ status: 'checking' })
   const [status, setStatus] = useState<Status>('connecting')
-  const [notice, setNotice] = useState('Starting your container…')
+  const [notice, setNotice] = useState('Starting your sandbox…')
   const [expiresAt, setExpiresAt] = useState<number | null>(null)
   const [now, setNow] = useState(() => Date.now())
   const [restarting, setRestarting] = useState(false)
   const [uploading, setUploading] = useState(false)
   const [downloading, setDownloading] = useState(false)
   const [usage, setUsage] = useState<WorkspaceUsage | null>(null)
+  const [runtimeName, setRuntimeName] = useState<'local' | 'managed' | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    const loadRuntime = async () => {
+      try {
+        const response = await fetch('/api/health', { cache: 'no-store' })
+        const body = (await response.json().catch(() => null)) as { runtime?: unknown } | null
+        if (!cancelled && (body?.runtime === 'local' || body?.runtime === 'managed')) {
+          setRuntimeName(body.runtime)
+        }
+      } catch {}
+    }
+    void loadRuntime()
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   const refreshUsage = useCallback(async () => {
+    if (usageRefreshPausedRef.current) return
     const token = tokenRef.current
     if (!token) return
     try {
@@ -492,7 +512,7 @@ function App() {
             setNotice(
               `The shell exited with code ${message.code}. Your files in /root are saved. Start a new session to continue.`,
             )
-            terminal.write('\r\n\x1b[33m[container stopped]\x1b[0m\r\n')
+            terminal.write('\r\n\x1b[33m[sandbox stopped]\x1b[0m\r\n')
           }
         } else if (message.type === 'ended') {
           terminalEndedRef.current = true
@@ -538,6 +558,7 @@ function App() {
 
   async function startNewSession() {
     if (restarting) return
+    usageRefreshPausedRef.current = true
     setRestarting(true)
     try {
       await fetch('/api/session/end', { method: 'POST' })
@@ -548,6 +569,7 @@ function App() {
   }
 
   async function signOut() {
+    usageRefreshPausedRef.current = true
     try {
       await fetch('/api/auth/sign-out', { method: 'POST' })
     } catch {
@@ -648,7 +670,7 @@ function App() {
         configured={auth.configured}
         onSignedIn={(email) => {
           setStatus('connecting')
-          setNotice('Starting your container…')
+          setNotice('Starting your sandbox…')
           setAuth({ status: 'signed-in', email })
         }}
       />
@@ -657,6 +679,19 @@ function App() {
 
   const remaining = expiresAt !== null ? expiresAt - now : null
   const workspaceView = usage ? workspaceDisplay(usage) : null
+  const terminalTitle =
+    runtimeName === 'local'
+      ? 'dev@box · Alpine Linux · isolated container'
+      : runtimeName === 'managed'
+        ? 'Managed cloud sandbox · isolated session'
+        : 'Isolated session'
+  const savedHint = (
+    <>
+      Files in <code>/root</code> are saved for your next session: up to 32 MB and 1,000 files
+      or folders, with 10 MB per file. Use <code>Upload files</code> to add files to{' '}
+      <code>/root</code>, or <code>Download zip</code> to get a copy.
+    </>
+  )
 
   return (
     <main className="app">
@@ -790,7 +825,7 @@ function App() {
             <i />
             <i />
           </span>
-          <span className="terminal-title">dev@box · Alpine Linux · isolated container</span>
+          <span className="terminal-title">{terminalTitle}</span>
         </div>
         <div
           className="terminal-host"
@@ -803,14 +838,25 @@ function App() {
         {notice}
       </p>
       <p className="hint">
-        Each account gets its own container with no network access. It stops after 15 minutes,
-        and gets one CPU core and 60 seconds of total CPU time. It has <code>python3</code>,{' '}
-        <code>node</code> and <code>npm</code>. Sample programs are ready: try{' '}
-        <code>python3 hello.py</code> or <code>node hello.js</code>, or edit them with{' '}
-        <code>vi hello.py</code>. Files in <code>/root</code> are saved for your next session: up
-        to 32 MB and 1,000 files or folders, with 10 MB per file. Use{' '}
-        <code>Upload files</code> to add files to <code>/root</code>, or{' '}
-        <code>Download zip</code> to get a copy.
+        {runtimeName === 'local' ? (
+          <>
+            Each account gets its own container with no network access. It stops after 15 minutes,
+            and gets one CPU core and 60 seconds of total CPU time. It has <code>python3</code>,{' '}
+            <code>node</code> and <code>npm</code>. Sample programs are ready: try{' '}
+            <code>python3 hello.py</code> or <code>node hello.js</code>, or edit them with{' '}
+            <code>vi hello.py</code>. {savedHint}
+          </>
+        ) : runtimeName === 'managed' ? (
+          <>
+            Each account gets its own isolated cloud sandbox with no network access. It stops
+            after 15 minutes. The available tools depend on the server template. {savedHint}
+          </>
+        ) : (
+          <>
+            Each account gets its own isolated sandbox with no network access. It stops after 15
+            minutes. {savedHint}
+          </>
+        )}
       </p>
     </main>
   )

@@ -17,17 +17,20 @@ bun install
 bun run build
 bun run dev        # downloads the container image, then serves on port 3000
 bun run typecheck
+bun run check      # fast local check to run before a push
 bun run test       # end-to-end check of a real terminal session
 ```
 
-`bun run test` sets up the image if needed and runs the end-to-end tests in
-`tests/e2e-*.test.ts`, `tests/workspace.test.ts`, `tests/workspace-store.test.ts`,
-`tests/files.test.ts`,
-`tests/runtime.test.ts`, `tests/managed-runtime.test.ts`, `tests/auth.test.ts`,
-`tests/races.test.ts`, `tests/observability.test.ts`, `tests/sandbox-cpu.test.ts`,
-`tests/sandbox-memory.test.ts` and `tests/e2b-smoke.test.ts`. The E2B smoke
-test is skipped unless `E2B_SMOKE=1`. Set `E2B_API_KEY` too so the test can
-run.
+`bun run check` validates the GitHub Actions workflow YAML, runs the typecheck,
+builds the client and runs the focused server tests. It does not download the
+container image or run the container end-to-end tests.
+
+To deploy with the managed E2B runtime, see [DEPLOY.md](DEPLOY.md). The repo
+includes a production `Dockerfile` and `.dockerignore`.
+
+`bun run test` sets up the image if needed and runs every test in `tests/`.
+The E2B tests are skipped unless `E2B_SMOKE=1`. Set `E2B_API_KEY` too so they
+can run.
 The tests start their own server on a free port with separate instance and
 workspace folders and their own test allowlist and sign-in code, so they can
 run while the dev server is running. They sign in, start a session, run a
@@ -49,9 +52,9 @@ that share one store. The managed runtime
 test uses a fake sandbox API factory and filesystem to check sign-in, the
 no-network create options, input, output, resize, stop and start failure, file
 uploads, zip downloads, usage, saved workspaces and restore without network
-calls. The opt-in E2B smoke test creates real E2B sandboxes and checks no
-network access, file upload and download, workspace save and restore, and
-crash cleanup.
+calls. The opt-in E2B tests create real E2B sandboxes and check no network
+access, file upload and download, workspace save and restore, crash cleanup,
+and a terminal session through the app server.
 The auth test checks the email allowlist, signed cookies, sign-out, sign-in
 failure rate limits, API rate limits, shared rate limit state, open local
 development and the closed managed runtime. The e2e test starts two servers on
@@ -363,29 +366,27 @@ message to start a session first. Set the same `TERMINAL_WORKSPACES_DIR` on
 servers that share a workspace folder. Sign-in and limits apply to both
 runtime paths.
 
-### Real E2B smoke test
+### Real E2B tests
 
-`tests/e2b-smoke.test.ts` is an opt-in test for the real E2B managed runtime.
-It is skipped in normal test runs. Set `E2B_API_KEY` (and optionally
-`E2B_TEMPLATE`) and run:
+`tests/e2b-smoke.test.ts` and `tests/e2b-server.test.ts` are opt-in tests for
+the real E2B managed runtime. The server test starts the app in managed mode
+and runs a terminal session over WebSocket. The tests are skipped in normal
+test runs. See [DEPLOY.md](DEPLOY.md) for where to find the key and template.
+Set `E2B_API_KEY` (and optionally `E2B_TEMPLATE`) and run:
 
 ```sh
 bun run test:e2b
 ```
 
-or:
-
-```sh
-E2B_SMOKE=1 bun test tests/e2b-smoke.test.ts
-```
-
-The test creates real E2B sandboxes and checks that outbound network access is
-blocked, file upload and zip download work, a saved workspace restores in a new
-sandbox, and a sandbox left by a simulated server crash ends at its timeout
-without changing the last saved workspace. It kills every sandbox it creates
-when it exits. `E2B_SMOKE_CRASH_TIMEOUT_MS` sets how long the crash sandbox
-lives (default `60000`, minimum `10000`). The test waits for that timeout plus
-one minute.
+The runtime test creates real E2B sandboxes and checks that outbound network
+access is blocked, file upload and zip download work, a saved workspace
+restores in a new sandbox, and a sandbox left by a simulated server crash ends
+at its timeout without changing the last saved workspace. The server test
+signs in, opens a terminal over WebSocket, runs a shell command, checks the
+output, ends the session, and checks the saved file and cleanup. The tests
+kill every sandbox they create when they exit. `E2B_SMOKE_CRASH_TIMEOUT_MS`
+sets how long the crash sandbox lives (default `60000`, minimum `10000`). The
+test waits for that timeout plus one minute.
 
 ### Sign-in allowlist
 
@@ -505,8 +506,9 @@ Operators can diagnose abuse and capacity from audit events and counters:
   workspace prune removals by reason with bytes removed, and sign-in failures
   by reason.
   Counters have fixed labels and do not include emails or IPs. Like
-  `/api/health`, this route needs no cookie; restrict it at a reverse proxy if
-  needed.
+  `/api/health`, this route needs no cookie. Set `TERMINAL_METRICS_TOKEN` to
+  require an `Authorization: Bearer <token>` header, or restrict it at a
+  reverse proxy if needed.
 
 The audit events are built in `src/server/audit.ts` and the counters live in
 `src/server/metrics.ts`. A server restart starts the counters again at zero.
@@ -665,8 +667,8 @@ download the zip from the saved workspace copy.
 The build output in `dist/` is a static Vite page, but the terminal needs the
 Bun server to start sandboxes. Freebuff Sites serves static files or Workers,
 so a published copy shows the page but cannot run a terminal. Cloudflare
-Workers also cannot run this server. For public hosting, the plan is to run
-this Bun server on a host for long-running processes, set
-`CONTAINER_RUNTIME=managed` with `E2B_API_KEY`, and set a strong
+Workers also cannot run this server. For public hosting, run this Bun server on a host for long-running processes,
+set `CONTAINER_RUNTIME=managed` with `E2B_API_KEY`, and set a strong
 `TERMINAL_SIGN_IN_CODE` and `TERMINAL_SESSION_SECRET` plus the allowed emails.
-Nothing is deployed yet.
+The `Dockerfile` and [DEPLOY.md](DEPLOY.md) cover the image, persistent disk,
+secrets, host requirements, and health checks. Nothing is deployed yet.

@@ -35,6 +35,9 @@ jobs:
   cgroup-v2:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      TERMINAL_SANDBOX_CGROUP_DIR: /sys/fs/cgroup/coding-terminal-ci
+      TERMINAL_TEST_REQUIRE_SANDBOX_CGROUP: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -48,11 +51,43 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
       - name: Set up delegated cgroup v2
-        run: sudo bash scripts/setup-ci-cgroup.sh
+        run: sudo bash scripts/setup-ci-cgroup.sh "$TERMINAL_SANDBOX_CGROUP_DIR"
       - name: Prepare sandbox root filesystem
         run: bash scripts/setup-rootfs.sh
       - name: Run real cgroup v2 e2e tests
-        env:
-          TERMINAL_SANDBOX_CGROUP_DIR: /sys/fs/cgroup/coding-terminal-ci
-          TERMINAL_TEST_REQUIRE_SANDBOX_CGROUP: '1'
         run: bun test tests/e2e-cgroup.test.ts
+
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build production image
+        run: docker build -t coding-terminal:ci .
+      - name: Test container startup and health check
+        run: |
+          set -euo pipefail
+          docker run -d --name coding-terminal-ci \
+            -p 127.0.0.1:3000:3000 \
+            -e E2B_API_KEY=ci-test-key \
+            -e TERMINAL_ALLOWED_EMAILS=ci@example.test \
+            -e TERMINAL_SIGN_IN_CODE=ci-sign-in-code \
+            -e TERMINAL_SESSION_SECRET=ci-session-secret-0123456789abcdef \
+            coding-terminal:ci
+          trap 'docker rm -f coding-terminal-ci >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/api/health > /tmp/health.json 2>/dev/null; then break; fi
+            sleep 1
+          done
+          cat /tmp/health.json
+          grep -Eq '"runtime": *"managed"' /tmp/health.json
+          grep -Eq '"containerImageReady": *true' /tmp/health.json
+          grep -Eq '"authConfigured": *true' /tmp/health.json
+          grep -Eq '"signInRequired": *true' /tmp/health.json
+          status=starting
+          for i in $(seq 1 45); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' coding-terminal-ci)
+            if [ "$status" = "healthy" ]; then break; fi
+            sleep 2
+          done
+          test "$status" = "healthy"

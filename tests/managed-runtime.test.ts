@@ -259,11 +259,11 @@ type PtyCreateOptions = Parameters<ManagedSandbox['pty']['create']>[0]
 
 class FakeManagedSandbox implements ManagedSandbox {
   created: PtyCreateOptions | null = null
-  inputs: (string | Uint8Array)[] = []
+  inputs: Uint8Array[] = []
   sizes: { cols: number; rows: number }[] = []
   ptyKills: number[] = []
-  streamInputTimeouts: (number | undefined)[] = []
-  inputCloses = 0
+  activeSends = 0
+  maxConcurrentSends = 0
   sandboxKills = 0
   killResult = true
   failPtyCreate = false
@@ -282,16 +282,12 @@ class FakeManagedSandbox implements ManagedSandbox {
       })
       return { pid: 77, wait: () => wait }
     },
-    streamInput: (_pid: number, opts?: { timeoutMs?: number }) => {
-      this.streamInputTimeouts.push(opts?.timeoutMs)
-      return {
-        send: async (data: string | Uint8Array): Promise<void> => {
-          this.inputs.push(data)
-        },
-        close: async (): Promise<void> => {
-          this.inputCloses += 1
-        },
-      }
+    sendInput: async (_pid: number, data: Uint8Array): Promise<void> => {
+      this.activeSends += 1
+      this.maxConcurrentSends = Math.max(this.maxConcurrentSends, this.activeSends)
+      await sleep(5)
+      this.inputs.push(new Uint8Array(data))
+      this.activeSends -= 1
     },
     resize: async (
       _pid: number,
@@ -457,7 +453,6 @@ test('managed runtime requires sign-in and runs a sandbox with no network', asyn
       user: 'root',
       timeoutMs: 0,
     })
-    expect(sandbox.streamInputTimeouts).toEqual([0])
     expect(session.homeDir).toBeNull()
     expect(session.sandboxMemoryQuota).toBe('managed')
     expect(session.sandboxCpuQuota).toBe('managed')
@@ -466,7 +461,8 @@ test('managed runtime requires sign-in and runs a sandbox with no network', asyn
     session.write('echo one\r')
     session.write('two\r')
     await waitFor('ordered input', () => sandbox.inputs.length === 2)
-    expect(sandbox.inputs).toEqual(['echo one\r', 'two\r'])
+    expect(sandbox.inputs.map((data) => decode(data))).toEqual(['echo one\r', 'two\r'])
+    expect(sandbox.maxConcurrentSends).toBe(1)
 
     session.resize(132, 43)
     await waitFor('PTY resize', () => sandbox.sizes.length === 1)
@@ -484,7 +480,6 @@ test('managed runtime requires sign-in and runs a sandbox with no network', asyn
     expect(await session.stop()).toEqual({ ok: true })
     expect(sandbox.ptyKills).toEqual([77])
     expect(sandbox.sandboxKills).toBe(1)
-    expect(sandbox.inputCloses).toBe(1)
     const saved = runtime.savedHomeDir(wid(1))
     expect(saved).not.toBeNull()
     expect(readFileSync(join(saved!, 'hello.py'), 'utf8')).toContain('hello from Python')
@@ -492,7 +487,7 @@ test('managed runtime requires sign-in and runs a sandbox with no network', asyn
     session.write('ignored\r')
     session.resize(100, 30)
     await sleep(20)
-    expect(sandbox.inputs).toHaveLength(2)
+    expect(sandbox.inputs.map((data) => decode(data))).toEqual(['echo one\r', 'two\r'])
     expect(sandbox.sizes).toEqual([{ cols: 132, rows: 43 }])
   } finally {
     rmSync(store, { recursive: true, force: true })
@@ -588,7 +583,7 @@ test('SessionManager runs managed sessions through the same interface', async ()
 
     manager.handleMessage(sid(1), JSON.stringify({ type: 'input', data: 'ls\r' }))
     await waitFor('managed input', () => first.inputs.length === 1)
-    expect(first.inputs[0]).toBe('ls\r')
+    expect(decode(first.inputs[0]!)).toBe('ls\r')
     first.emitOutput('managed output')
     expect(ws.output()).toContain('managed output')
 

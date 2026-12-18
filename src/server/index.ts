@@ -56,6 +56,7 @@ import { withWorkspaceLock } from './workspace-lock'
 import { defaultWorkspacesDir } from './workspace-store'
 
 const port = Number(process.env.PORT || 3000)
+const metricsToken = (process.env.TERMINAL_METRICS_TOKEN ?? '').trim()
 const clientDir = join(projectRoot, 'dist')
 const runtime = createContainerRuntime()
 const limitStore = new SharedLimitStore(defaultWorkspacesDir())
@@ -515,6 +516,14 @@ const server = Bun.serve<{
     if (url.pathname === '/api/metrics') {
       if (req.method !== 'GET' && req.method !== 'HEAD') {
         return json({ error: 'Method not allowed.' }, 405)
+      }
+      if (metricsToken) {
+        const authorization = (req.headers.get('authorization') ?? '').trim()
+        const match = /^Bearer\s+(.+)$/i.exec(authorization)
+        const supplied = match?.[1]?.trim() ?? ''
+        if (!tokensMatch(supplied, metricsToken)) {
+          return json({ error: 'Not authorized.' }, 401, [], { 'WWW-Authenticate': 'Bearer' })
+        }
       }
       return json({
         ok: true,

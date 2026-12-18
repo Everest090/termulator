@@ -234,7 +234,7 @@ test('SessionManager starts, writes to, resizes and stops containers through the
   expect(runtime.startCalls).toBe(3)
   expect(ws3.controls()).toContainEqual({
     type: 'error',
-    message: 'Could not start a container on the server. Please try again.',
+    message: 'Could not start a sandbox on the server. Please try again.',
   })
   expect(ws3.closed).toEqual({ code: 1011, reason: 'Start failed' })
   expect(manager.count()).toBe(0)

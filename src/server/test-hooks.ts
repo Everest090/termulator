@@ -90,3 +90,11 @@ export function testPauseSandboxAfterAttach(
     signal,
   )
 }
+
+/** Throws inside a request for the configured pathname, for error fallback tests. */
+export function testThrowOnRequest(pathname: string): void {
+  const target = process.env.TERMINAL_TEST_THROW_REQUEST_PATH?.trim()
+  if (target && target === pathname) {
+    throw new Error('Test request failure')
+  }
+}

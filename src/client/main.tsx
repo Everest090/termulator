@@ -11,6 +11,7 @@ import { Terminal as XTerm } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import type { ClientMessage, ServerMessage } from '../shared/types'
+import { resolveSessionResponse, type SessionResponseBody } from './session-response'
 import './style.css'
 
 type Status = 'connecting' | 'reconnecting' | 'ready' | 'ended' | 'error'
@@ -447,32 +448,21 @@ function App() {
       let token: string
       try {
         const response = await fetch('/api/session', { cache: 'no-store' })
-        if (response.status === 401) {
-          stopWithError('Your sign-in has expired. Reload the page to sign in again.')
+        const body =
+          response.status === 401
+            ? null
+            : ((await response.json().catch(() => null)) as SessionResponseBody | null)
+        const result = resolveSessionResponse(response.status, body)
+        if (result.kind === 'terminal') {
+          stopWithError(result.message)
           return
         }
-        const body = (await response.json().catch(() => null)) as {
-          token?: string
-          error?: string
-        } | null
-        if (!response.ok || !body?.token) {
-          if (response.status === 503) {
-            connecting = false
-            scheduleReconnect(
-              body?.error ||
-                'The server is temporarily unavailable. Reconnecting to your session…',
-            )
-            return
-          }
-          if (response.status >= 400 && response.status < 500) {
-            stopWithError(
-              body?.error || 'Could not start a session. Reload the page to try again.',
-            )
-            return
-          }
-          throw new Error(body?.error || 'No session token')
+        if (result.kind === 'retry') {
+          connecting = false
+          scheduleReconnect(result.notice)
+          return
         }
-        token = body.token
+        token = result.token
       } catch {
         connecting = false
         scheduleReconnect()

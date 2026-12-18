@@ -17,10 +17,11 @@ bun run typecheck
 step "Build"
 bun run build
 
-# Server and unit tests that do not need the local container image.
-step "Focused server tests"
+# Server, client and unit tests that do not need the local container image.
+step "Focused tests"
 bun test \
   tests/auth.test.ts \
+  tests/client-session.test.ts \
   tests/managed-runtime.test.ts \
   tests/observability.test.ts \
   tests/runtime.test.ts \

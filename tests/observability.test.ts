@@ -380,6 +380,71 @@ test('managed runtime health reports a missing E2B key without failing HTTP', as
   }
 })
 
+test('an unexpected request error returns safe JSON 500 and logs the error', async () => {
+  const port = await freePort()
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'observability-request-error-'))
+  const base = `http://127.0.0.1:${port}`
+  const proc = Bun.spawn([process.execPath, 'src/server/index.ts'], {
+    cwd: projectRoot,
+    env: {
+      ...process.env,
+      ...authTestEnv(),
+      PORT: String(port),
+      TERMINAL_TEST_THROW_REQUEST_PATH: '/api/test-request-error',
+      TERMINAL_INSTANCES_DIR: join(tempRoot, 'instances'),
+      TERMINAL_WORKSPACES_DIR: join(tempRoot, 'workspaces'),
+    },
+    stdout: 'ignore',
+    stderr: 'pipe',
+  })
+  let stderr = ''
+  const decoder = new TextDecoder()
+  const readStderr = (async () => {
+    const reader = proc.stderr.getReader()
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value) stderr += decoder.decode(value, { stream: true })
+      }
+    } catch {}
+  })()
+  try {
+    await waitFor('server health', async () => {
+      try {
+        const response = await fetch(`${base}/api/health`)
+        return response.ok && Boolean(((await response.json()) as { ok?: boolean }).ok)
+      } catch {
+        return false
+      }
+    })
+
+    const response = await fetch(`${base}/api/test-request-error`)
+    expect(response.status).toBe(500)
+    expect(response.headers.get('content-type')).toContain('application/json')
+    const text = await response.text()
+    expect(text.trimStart().startsWith('<')).toBe(false)
+    expect(JSON.parse(text)).toEqual({
+      error: 'The server could not complete this request. Please try again.',
+    })
+    expect(text).not.toContain('Test request failure')
+    expect(text).not.toContain('src/server')
+    expect(text).not.toContain('index.ts')
+    expect(text).not.toContain(projectRoot)
+
+    await waitFor('request error log', () =>
+      stderr.includes('Request failed: Test request failure'),
+    )
+  } finally {
+    try {
+      proc.kill('SIGKILL')
+    } catch {}
+    await proc.exited
+    await readStderr
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
+})
+
 test('health reports an unwritable workspace store and session limits return JSON 503', async () => {
   const port = await freePort()
   const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'observability-readonly-'))

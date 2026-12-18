@@ -44,6 +44,7 @@ import {
   SESSION_TTL_MS,
   SessionManager,
 } from './session'
+import { testThrowOnRequest } from './test-hooks'
 import { MAX_UPLOAD_BODY_BYTES, readBodyLimited, saveUploads } from './upload'
 import {
   measureUsage,
@@ -395,6 +396,7 @@ const server = Bun.serve<SocketData>({
   maxRequestBodySize: MAX_UPLOAD_BODY_BYTES,
   async fetch(req, srv) {
     const url = new URL(req.url)
+    testThrowOnRequest(url.pathname)
 
     if (url.pathname === '/api/auth/me') {
       if (req.method !== 'GET') return json({ error: 'Method not allowed.' }, 405)

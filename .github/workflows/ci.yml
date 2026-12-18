@@ -27,6 +27,8 @@ jobs:
         run: bash scripts/setup-rootfs.sh
       - name: Typecheck
         run: bun run typecheck
+      - name: Build client
+        run: bun run build
       - name: Run full test suite
         run: bun test
 

@@ -44,6 +44,10 @@ export function testAbortSandboxAfterQuota(): boolean {
   return process.env.TERMINAL_TEST_SANDBOX_ABORT_AFTER_QUOTA === '1'
 }
 
+export function testRequireSandboxCgroup(): boolean {
+  return process.env.TERMINAL_TEST_REQUIRE_SANDBOX_CGROUP === '1'
+}
+
 export function testPauseSandboxAfterQuota(
   signal?: AbortSignal,
 ): Promise<void> {

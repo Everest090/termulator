@@ -4,6 +4,7 @@ import { availableParallelism } from 'node:os'
 import { join } from 'node:path'
 import { projectRoot, rootfsReady } from '../src/server/container'
 import { sandboxCgroups } from '../src/server/sandbox-cgroup'
+import { testRequireSandboxCgroup } from '../src/server/test-hooks'
 import type { ServerMessage } from '../src/shared/types'
 import {
   FILL_MEMORY_AND_ALLOCATE,
@@ -18,9 +19,10 @@ import {
 
 setDefaultTimeout(60_000)
 
+const requireCgroup = testRequireSandboxCgroup()
 const memoryCgroupMode = sandboxCgroups.mode
 
-test.skipIf(memoryCgroupMode !== 'cgroup')(
+test.skipIf(!requireCgroup && memoryCgroupMode !== 'cgroup')(
   'real-sandbox cgroup memory OOM stops the session with the memory limit message',
   async () => {
   if (!rootfsReady()) {
@@ -28,6 +30,7 @@ test.skipIf(memoryCgroupMode !== 'cgroup')(
       'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
     )
   }
+  if (requireCgroup) expect(memoryCgroupMode).toBe('cgroup')
 
   const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-cgroup-memory-'))
   const workspacesDir = join(tempRoot, 'workspaces')
@@ -159,13 +162,17 @@ test.skipIf(memoryCgroupMode !== 'cgroup')(
 const cpuCgroupCapable =
   sandboxCgroups.cpuMode === 'cgroup' && availableParallelism() >= 2
 
-test.skipIf(!cpuCgroupCapable)(
+test.skipIf(!requireCgroup && !cpuCgroupCapable)(
   'real-sandbox cgroup CPU bandwidth caps parallel workers',
   async () => {
     if (!rootfsReady()) {
       throw new Error(
         'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
       )
+    }
+    if (requireCgroup) {
+      expect(sandboxCgroups.cpuMode).toBe('cgroup')
+      expect(availableParallelism()).toBeGreaterThanOrEqual(2)
     }
 
     const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-cgroup-cpu-'))

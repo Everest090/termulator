@@ -596,8 +596,10 @@ to make the first sandbox use the CPU fallback. Set
 after quota creation. Set `TERMINAL_TEST_SANDBOX_ABORT_AFTER_QUOTA=1` to make
 a local sandbox start abort after quota creation. Set
 `TERMINAL_TEST_SANDBOX_PAUSE_AFTER_QUOTA=1` to make a local sandbox start wait
-after quota creation until it is cancelled. All test-only environment settings
-live in `src/server/test-hooks.ts`. The end-to-end tests use these settings
+after quota creation until it is cancelled. Set
+`TERMINAL_TEST_REQUIRE_SANDBOX_CGROUP=1` to make the real cgroup tests fail
+instead of skip when cgroup mode is unavailable. All test-only environment
+settings live in `src/server/test-hooks.ts`. The end-to-end tests use these settings
 and the cgroup switch to test the fallback paths, the CPU limit stop message,
 and the saved `/root` files. On a Linux host that can
 write cgroup v2 with the memory and CPU controllers, the real cgroup tests

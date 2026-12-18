@@ -51,11 +51,6 @@ jobs:
         run: bash scripts/setup-rootfs.sh
       - name: Run real cgroup v2 e2e tests
         env:
-          NO_COLOR: '1'
           TERMINAL_SANDBOX_CGROUP_DIR: /sys/fs/cgroup/coding-terminal-ci
-        run: |
-          set -euo pipefail
-          log="$RUNNER_TEMP/cgroup-e2e.log"
-          bun test tests/e2e-cgroup.test.ts 2>&1 | tee "$log"
-          grep -F "(pass) real-sandbox cgroup memory OOM stops the session with the memory limit message" "$log"
-          grep -F "(pass) real-sandbox cgroup CPU bandwidth caps parallel workers" "$log"
+          TERMINAL_TEST_REQUIRE_SANDBOX_CGROUP: '1'
+        run: bun test tests/e2e-cgroup.test.ts

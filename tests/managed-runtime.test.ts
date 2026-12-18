@@ -566,6 +566,95 @@ test('managed runtime aborts a hung workspace restore and releases the lock', as
   }
 })
 
+test('SessionManager times out a hung managed restore and clears cleanup state', async () => {
+  const store = tempStore()
+  try {
+    const first = new FakeManagedSandbox()
+    const hanging = new FakeManagedSandbox()
+    let next = first
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      createSandbox: async () => next,
+    })
+    const workspaceId = wid(31)
+    const seed = await runtime.start(startOptions({ sessionId: sid(32), workspaceId }))
+    first.files.seedFile('/root/saved.txt', 'saved\n')
+    first.files.seedSymlink('/root/link', 'saved.txt')
+    expect(await seed.stop()).toEqual({ ok: true })
+
+    let commandsAsked = false
+    hanging.commands.run = () => {
+      commandsAsked = true
+      return new Promise<{ exitCode?: number; stdout?: string }>(() => {})
+    }
+    next = hanging
+    const manager = new SessionManager(runtime, undefined, undefined, {
+      startTimeoutMs: 500,
+    })
+    const ws = new FakeSocket()
+    const startedAt = Date.now()
+    const attaching = manager.attach(sid(33), workspaceId, '203.0.113.61', ws, workspaceId)
+    await waitFor('hung restore command', () => commandsAsked)
+    const result = await Promise.race([
+      attaching.then(() => 'done'),
+      sleep(1500).then(() => 'pending'),
+    ])
+    expect(result).toBe('done')
+    await waitFor('hung restore sandbox kill', () => hanging.sandboxKills === 1, 500)
+    expect(Date.now() - startedAt).toBeLessThan(1500)
+    const ended = ws.controls().find((message) => message.type === 'ended')
+    expect(ended).toBeDefined()
+    if (ended?.type === 'ended') expect(ended.message).toContain('took too long')
+    expect(manager.count()).toBe(0)
+    expect(manager.startingCount()).toBe(0)
+    const internals = manager as unknown as {
+      pendingCleanup: Set<Promise<void>>
+      cleaning: Set<string>
+    }
+    await waitFor(
+      'cleanup state to clear',
+      () => internals.pendingCleanup.size === 0 && internals.cleaning.size === 0,
+    )
+    const free = await Promise.race([
+      withWorkspaceLock(workspaceId, () => 'free', store),
+      sleep(500).then(() => 'blocked'),
+    ])
+    expect(free).toBe('free')
+    await manager.shutdown()
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('managed runtime bounds a hung sandbox kill after PTY start failure', async () => {
+  const store = tempStore()
+  try {
+    const sandbox = new FakeManagedSandbox()
+    sandbox.failPtyCreate = true
+    sandbox.kill = () => {
+      sandbox.sandboxKills += 1
+      return new Promise<boolean>(() => {})
+    }
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      createSandbox: async () => sandbox,
+    })
+    const result = await Promise.race([
+      runtime.start(startOptions()).then(
+        () => 'resolved',
+        (error: Error) => `rejected:${error.message}`,
+      ),
+      sleep(2500).then(() => 'pending'),
+    ])
+    expect(result).toBe('rejected:PTY start failed')
+    expect(sandbox.sandboxKills).toBe(1)
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
 test('managed runtime kills the sandbox when PTY start fails', async () => {
   const store = tempStore()
   try {

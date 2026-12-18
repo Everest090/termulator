@@ -39,6 +39,8 @@ export type SandboxMemoryQuotaOptions = {
   managerDir?: string
   /** Test override for writing cgroup control files. */
   writeFile?: (path: string, data: string) => void
+  /** Test override for creating the shared manager folder. */
+  mkdir?: (path: string) => void
 }
 
 type ManagerInfo = {
@@ -114,7 +116,8 @@ function detectManager(options: SandboxMemoryQuotaOptions): ManagerInfo | null {
   const manager = join(mountRoot, MANAGER_NAME)
   if (!existsSync(manager)) {
     try {
-      mkdirSync(manager)
+      const createManager = options.mkdir ?? mkdirSync
+      createManager(manager)
     } catch (error) {
       // Another server process may create the sharing folder first.
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') return null

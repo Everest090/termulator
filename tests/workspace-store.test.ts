@@ -353,6 +353,37 @@ test('zip download rejects paths that do not fit a zip entry name', async () => 
   })
   expect(zip).toMatchObject({ ok: false, status: 413 })
   if (!zip.ok) expect(zip.message).toContain('path is too long')
+
+  const temp = makeTempRoot('ws-zip-long-')
+  const home = join(temp, 'instance', 'root')
+  try {
+    mkdirSync(home, { recursive: true })
+    const create = Bun.spawnSync([
+      'python3',
+      '-c',
+      'import os, sys\nos.chdir(sys.argv[1])\nname = sys.argv[2]\nfor _ in range(int(sys.argv[3])):\n    os.mkdir(name)\n    os.chdir(name)\nopen("file.txt", "w").write("x")\n',
+      home,
+      name,
+      String(depth),
+    ])
+    expect(create.exitCode).toBe(0)
+    const local = buildWorkspaceZip(home)
+    expect(local).toMatchObject({ ok: false, status: 413 })
+    if (!local.ok) expect(local.message).toContain('path is too long')
+  } finally {
+    if (existsSync(home)) {
+      const cleanup = Bun.spawnSync([
+        'python3',
+        '-c',
+        'import os, sys\nhome, name, max_depth = sys.argv[1], sys.argv[2], int(sys.argv[3])\nos.chdir(home)\ndepth = 0\nwhile depth < max_depth and os.listdir(".") == [name]:\n    os.chdir(name)\n    depth += 1\nfor entry in os.listdir("."):\n    if os.path.isfile(entry):\n        os.unlink(entry)\nfor _ in range(depth):\n    os.chdir("..")\n    os.rmdir(name)\n',
+        home,
+        name,
+        String(depth),
+      ])
+      expect(cleanup.exitCode).toBe(0)
+    }
+    removeTree(temp)
+  }
 })
 
 test('workspaceStoreReady checks workspace, lock and limit folder writes', () => {

@@ -17,6 +17,7 @@ import { withWorkspaceLock } from './workspace-lock'
 const STOP_FAILED =
   'The managed sandbox could not be stopped cleanly. It will end at its time limit.'
 const MAX_QUEUED_INPUT_BYTES = 64 * 1024
+const START_CLEANUP_TIMEOUT_MS = 1000
 
 export type ManagedSandboxPtyHandle = {
   readonly pid: number
@@ -102,6 +103,23 @@ async function createE2BSandbox(
     ? await Sandbox.create(template, createOptions)
     : await Sandbox.create(createOptions)
   return sandbox as unknown as ManagedSandbox
+}
+
+async function killSandbox(sandbox: ManagedSandbox): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | null = null
+  try {
+    const attempt = Promise.resolve()
+      .then(() => sandbox.kill())
+      .catch(() => false)
+    await Promise.race([
+      attempt,
+      new Promise<false>((resolve) => {
+        timer = setTimeout(() => resolve(false), START_CLEANUP_TIMEOUT_MS)
+      }),
+    ])
+  } finally {
+    if (timer !== null) clearTimeout(timer)
+  }
 }
 
 function exitCodeFromError(error: unknown): number {
@@ -203,7 +221,7 @@ export class E2BSandboxRuntime implements ContainerRuntime {
       )
       throwIfAborted(signal)
     } catch (error) {
-      await sandbox.kill().catch(() => {})
+      await killSandbox(sandbox)
       throw error
     }
 
@@ -227,7 +245,7 @@ export class E2BSandboxRuntime implements ContainerRuntime {
       )
       throwIfAborted(signal)
     } catch (error) {
-      await sandbox.kill().catch(() => {})
+      await killSandbox(sandbox)
       throw error
     }
 

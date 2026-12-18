@@ -128,6 +128,9 @@ export class LocalContainerRuntime implements ContainerRuntime {
     let terminal: Bun.Terminal
     try {
       throwIfAborted(signal)
+      if (process.env.TERMINAL_TEST_SANDBOX_FAIL_AFTER_QUOTA === '1') {
+        throw new Error('Test sandbox start failure')
+      }
       terminal = new Bun.Terminal({
         cols,
         rows,

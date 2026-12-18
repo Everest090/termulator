@@ -811,6 +811,14 @@ function readSessionAuditEvents(auditLog: string, sessionId: string) {
 const FILL_DISK = `i=1; while [ $i -le 30 ]; do dd if=/dev/zero of=/tmp/diskfill$i bs=1M count=9 2>/dev/null || break; i=$((i+1)); done`
 const FILL_MEMORY_AND_ALLOCATE = `i=1; while [ $i -le 12 ]; do dd if=/dev/zero of=/tmp/memfill$i bs=1M count=9 2>/dev/null; i=$((i+1)); done; exec python3 -c 'import time; x=bytearray(430*1024*1024); x[::4096]=b"X"*((len(x)+4095)//4096); time.sleep(30)'`
 
+function makeFakeCgroupDir(tempRoot: string): string {
+  const dir = join(tempRoot, 'cgroup')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'cgroup.controllers'), 'cpu memory\n')
+  writeFileSync(join(dir, 'cgroup.subtree_control'), '\n')
+  return dir
+}
+
 test('quota fallback matches ready and health, then a later sandbox restores cgroups', async () => {
   if (!rootfsReady()) {
     throw new Error(
@@ -820,10 +828,7 @@ test('quota fallback matches ready and health, then a later sandbox restores cgr
 
   const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-quota-fallback-'))
   const workspacesDir = join(tempRoot, 'workspaces')
-  const cgroupDir = join(tempRoot, 'cgroup')
-  mkdirSync(cgroupDir, { recursive: true })
-  writeFileSync(join(cgroupDir, 'cgroup.controllers'), 'cpu memory\n')
-  writeFileSync(join(cgroupDir, 'cgroup.subtree_control'), '\n')
+  const cgroupDir = makeFakeCgroupDir(tempRoot)
   const servers: SharedServer[] = []
   const sockets: TerminalSocket[] = []
   try {
@@ -867,6 +872,64 @@ test('quota fallback matches ready and health, then a later sandbox restores cgr
     await waitForGenericExit(fallback, 'fallback session', 0)
 
     await openAndCheck('cgroup', 'cgroup')
+  } finally {
+    for (const socket of sockets) socket.close()
+    for (const server of servers) {
+      try {
+        server.proc.kill('SIGKILL')
+      } catch {}
+      await server.proc.exited
+    }
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
+})
+
+test('failed local sandbox start clears the reported quota mode', async () => {
+  if (!rootfsReady()) {
+    throw new Error(
+      'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
+    )
+  }
+
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-quota-start-failure-'))
+  const workspacesDir = join(tempRoot, 'workspaces')
+  const cgroupDir = makeFakeCgroupDir(tempRoot)
+  const servers: SharedServer[] = []
+  const sockets: TerminalSocket[] = []
+  try {
+    const server = await startSharedStoreServer(
+      tempRoot,
+      workspacesDir,
+      'quota-start-failure',
+      servers,
+      {
+        TERMINAL_DISABLE_SANDBOX_CGROUPS: '0',
+        TERMINAL_SANDBOX_CGROUP_DIR: cgroupDir,
+        TERMINAL_TEST_SANDBOX_FAIL_AFTER_QUOTA: '1',
+      },
+    )
+    const getHealth = async () =>
+      (await (await fetch(`${server.base}/api/health`)).json()) as {
+        sandboxMemoryQuota: string
+        sandboxCpuQuota: string
+      }
+    expect(await getHealth()).toMatchObject({
+      sandboxMemoryQuota: 'cgroup',
+      sandboxCpuQuota: 'cgroup',
+    })
+
+    const jar: CookieJar = new Map()
+    expect((await signIn(server.base, jar, 'alice@example.test')).status).toBe(200)
+    const socket = await connectSocket(server.base, server.port, jar)
+    sockets.push(socket)
+    expect(await waitForStart(socket)).toEqual({
+      ok: false,
+      message: 'Could not start a container on the server. Please try again.',
+    })
+    expect(await getHealth()).toMatchObject({
+      sandboxMemoryQuota: 'per-process',
+      sandboxCpuQuota: 'per-process',
+    })
   } finally {
     for (const socket of sockets) socket.close()
     for (const server of servers) {

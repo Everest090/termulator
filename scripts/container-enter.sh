@@ -13,6 +13,17 @@ DISK_BYTES="$7"
 ENTRY_LIMIT="$8"
 CPU_SECONDS="${9:-60}"
 
+case "$0" in
+  */*) SCRIPT_DIR="${0%/*}" ;;
+  *) SCRIPT_DIR=. ;;
+esac
+. "$SCRIPT_DIR/chroot-path.sh"
+CHROOT="$(resolve_chroot || true)"
+if [ -z "$CHROOT" ] || [ ! -x "$CHROOT" ]; then
+  echo "Container error: the chroot command is missing." >&2
+  exit 1
+fi
+
 # Do not let bind mounts spread back to the host mount namespace.
 mount --make-rprivate / 2>/dev/null || true
 
@@ -201,7 +212,7 @@ status=0
   --fsize=10485760:10485760 \
   --cpu="$CPU_SECONDS:$CPU_SECONDS" \
   --core=0:0 \
-  /usr/sbin/chroot "$ROOT" /usr/bin/env -i \
+  "$CHROOT" "$ROOT" /usr/bin/env -i \
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   HOME=/root TERM=xterm-256color LANG=C.UTF-8 \
   ENV=/.coding-terminal-shell-env \

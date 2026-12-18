@@ -13,6 +13,8 @@ STAMP=".coding-terminal-ready"
 VERSION="3.20.3"
 URL="https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/alpine-minirootfs-${VERSION}-x86_64.tar.gz"
 
+. "$ROOT/scripts/chroot-path.sh"
+
 rootfs_ready() {
   [ -f "$ROOTFS/$STAMP" ] &&
     [ -x "$ROOTFS/bin/busybox" ] &&
@@ -26,6 +28,11 @@ if rootfs_ready; then
   rm -rf "$BACKUP"
   echo "Using the container root filesystem already in .runtime/rootfs."
 else
+  CHROOT="$(resolve_chroot || true)"
+  if [ -z "$CHROOT" ] || [ ! -x "$CHROOT" ]; then
+    echo "Setup failed: the chroot command is missing." >&2
+    exit 1
+  fi
   echo "Downloading Alpine ${VERSION} root filesystem..."
   mkdir -p "$RUNTIME"
   tmp="$(mktemp -d)"
@@ -40,7 +47,7 @@ else
   # user namespace, so it needs no root access on this host and the container
   # still has no network when it runs.
   cp /etc/resolv.conf "$STAGING/etc/resolv.conf" 2>/dev/null || true
-  TOOLS_ROOT="$STAGING" /usr/bin/unshare \
+  CHROOT="$CHROOT" TOOLS_ROOT="$STAGING" /usr/bin/unshare \
     --user --map-root-user --mount --pid --fork -- \
     /bin/sh -s <<'EOS'
 set -e
@@ -51,7 +58,7 @@ for dev in null zero full random urandom tty; do
   mount --bind "/dev/$dev" "$ROOT/dev/$dev"
 done
 mount -t proc proc "$ROOT/proc"
-exec /usr/sbin/chroot "$ROOT" /usr/bin/env -i \
+exec "$CHROOT" "$ROOT" /usr/bin/env -i \
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root \
   /sbin/apk add --no-cache python3 nodejs npm
 EOS

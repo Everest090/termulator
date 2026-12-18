@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { projectRoot } from '../src/server/container'
 import { TEMPLATE_CHECK_REQUIRED_TOOLS } from '../src/server/e2b-runtime'
 import { TEST_SKIP_E2B_RESET_WARNING } from '../src/server/test-hooks'
@@ -338,6 +338,79 @@ test('CI health, log, user, lock, and page checks match the Dockerfile and serve
   expect(restore).toContain(
     'grep -Fxq restored-write /data/workspaces/ci-restored/root/write-check.txt',
   )
+})
+
+test('rootfs setup and sandbox launcher resolve chroot on Ubuntu 24.04 and 26.04', () => {
+  const setup = scriptText('setup-rootfs.sh')
+  const enter = scriptText('container-enter.sh')
+  const helper = scriptText('chroot-path.sh')
+
+  for (const script of [setup, enter]) {
+    expect(script).not.toContain('/usr/sbin/chroot "$ROOT"')
+    expect(script).not.toContain('exec /usr/sbin/chroot')
+    expect(script).not.toContain('command -v chroot')
+    expect(script).toContain('resolve_chroot')
+    expect(script).toContain('chroot-path.sh')
+    expect(script).toContain('the chroot command is missing')
+  }
+  expect(setup.indexOf('resolve_chroot')).toBeLessThan(setup.indexOf('curl -fsSL'))
+  expect(setup).toContain('CHROOT="$CHROOT" TOOLS_ROOT="$STAGING" /usr/bin/unshare')
+  expect(setup).toContain('exec "$CHROOT" "$ROOT" /usr/bin/env -i')
+  expect(enter).toContain('"$CHROOT" "$ROOT" /usr/bin/env -i')
+  expect(helper.indexOf('/usr/bin/chroot')).toBeLessThan(helper.indexOf('/usr/sbin/chroot'))
+  expect(helper).not.toContain('command -v')
+
+  // Exercise the shared resolver with fake Ubuntu 24.04 and 26.04 layouts.
+  const helperPath = join(projectRoot, 'scripts', 'chroot-path.sh')
+  const tempDir = mkdtempSync(join(tmpdir(), 'coding-terminal-chroot-'))
+  try {
+    const makeRoot = (name: string, paths: string[]) => {
+      const root = join(tempDir, name)
+      for (const path of paths) {
+        const file = join(root, path)
+        mkdirSync(dirname(file), { recursive: true })
+        writeFileSync(file, '#!/bin/sh\n', { mode: 0o755 })
+        chmodSync(file, 0o755)
+      }
+      return root
+    }
+    const runResolve = (root?: string) => {
+      const script = root === undefined
+        ? '. "$1"; resolve_chroot'
+        : '. "$1"; resolve_chroot "$2"'
+      const args = root === undefined
+        ? ['sh', '-c', script, 'sh', helperPath]
+        : ['sh', '-c', script, 'sh', helperPath, root]
+      const result = Bun.spawnSync(args)
+      return {
+        exitCode: result.exitCode,
+        stdout: result.stdout.toString().trim(),
+      }
+    }
+
+    const ubuntu26 = makeRoot('ubuntu26', ['usr/bin/chroot'])
+    expect(runResolve(ubuntu26)).toEqual({
+      exitCode: 0,
+      stdout: join(ubuntu26, 'usr/bin/chroot'),
+    })
+    const ubuntu24 = makeRoot('ubuntu24', ['usr/sbin/chroot'])
+    expect(runResolve(ubuntu24)).toEqual({
+      exitCode: 0,
+      stdout: join(ubuntu24, 'usr/sbin/chroot'),
+    })
+    const both = makeRoot('both', ['usr/sbin/chroot', 'usr/bin/chroot'])
+    expect(runResolve(both)).toEqual({
+      exitCode: 0,
+      stdout: join(both, 'usr/bin/chroot'),
+    })
+    const missing = makeRoot('missing', [])
+    const missingResult = runResolve(missing)
+    expect(missingResult.exitCode).not.toBe(0)
+    expect(missingResult.stdout).toBe('')
+    expect(runResolve().exitCode).toBe(0)
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true })
+  }
 })
 
 test('backup and restore scripts are single-sourced and shared by CI and DEPLOY.md', () => {

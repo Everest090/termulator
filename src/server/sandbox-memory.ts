@@ -10,8 +10,8 @@ import {
   SANDBOX_MEMORY_WATCHDOG_INTERVAL_MS,
 } from './sandbox-limits'
 import {
+  createSandboxProcessKiller,
   isSessionLeader,
-  processBelongsToSandbox,
   readProcessParentPid,
   readProcessStartTime,
 } from './sandbox-process'
@@ -47,6 +47,7 @@ export type SandboxMemoryWatchOptions = {
   intervalMs?: number
   procRoot?: string
   statfs?: SandboxMemoryStatfs
+  /** Test override for the kill call. */
   kill?: (pid: number, signal?: NodeJS.Signals | number) => unknown
   /**
    * Called after the watchdog kills a process to bring memory under the cap.
@@ -220,12 +221,13 @@ export function startSandboxMemoryWatch(
   const maxBytes = Math.max(1, options.maxBytes ?? SANDBOX_MAX_MEMORY_BYTES)
   const procRoot = options.procRoot ?? '/proc'
   const statfs = options.statfs ?? ((path: string) => statfsSync(path))
-  const kill =
-    options.kill ??
-    ((pid: number, signal?: NodeJS.Signals | number) => {
-      process.kill(pid, signal)
-    })
   const rootStartTime = readProcessStartTime(procRoot, options.pid)
+  const kill = createSandboxProcessKiller({
+    rootPid: options.pid,
+    procRoot,
+    rootStartTime,
+    kill: options.kill,
+  })
   let stopped = false
   let timer: ReturnType<typeof setTimeout> | null = null
 
@@ -270,21 +272,10 @@ export function startSandboxMemoryWatch(
         )
         for (const proc of processes) {
           if (remaining <= maxBytes) break
-          if (
-            !processBelongsToSandbox(
-              options.pid,
-              proc.pid,
-              procRoot,
-              rootStartTime,
-            )
-          ) {
-            continue
-          }
-          try {
-            kill(proc.pid, 'SIGKILL')
+          if (kill(proc.pid, 'SIGKILL')) {
             remaining -= proc.rssBytes
             options.onKill?.(proc.pid, critical.has(proc.pid))
-          } catch {}
+          }
         }
       }
       schedule()

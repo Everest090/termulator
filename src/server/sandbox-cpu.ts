@@ -5,7 +5,7 @@ import {
   SANDBOX_CPU_WATCHDOG_INTERVAL_MS,
   SANDBOX_MAX_CPU_SECONDS,
 } from './sandbox-limits'
-import { processBelongsToSandbox, readProcessStartTime } from './sandbox-process'
+import { createSandboxProcessKiller, readProcessStartTime } from './sandbox-process'
 
 /** Linux /proc stat reports CPU time in USER_HZ, which is 100 on Linux. */
 const PROC_TICKS_PER_SECOND = 100
@@ -34,6 +34,7 @@ export type SandboxCpuWatchOptions = {
   maxCpuMs?: number
   burstCpuMs?: number
   procRoot?: string
+  /** Test override for the kill call. */
   kill?: (pid: number, signal?: NodeJS.Signals | number) => unknown
   /** Runs before each sandbox membership check in the kill loop. Test hook. */
   beforeKill?: () => void
@@ -155,13 +156,14 @@ export function startSandboxCpuWatch(
   let totalCpuMs = 0
   let budgetMs = burstCpuMs
   const previousSelf = new Map<number, number>()
-  const kill =
-    options.kill ??
-    ((pid: number, signal?: NodeJS.Signals | number) => {
-      process.kill(pid, signal)
-    })
   const procRoot = options.procRoot ?? '/proc'
   const rootStartTime = readProcessStartTime(procRoot, options.pid)
+  const kill = createSandboxProcessKiller({
+    rootPid: options.pid,
+    procRoot,
+    rootStartTime,
+    kill: options.kill,
+  })
 
   const clearTimer = () => {
     if (timer !== null) clearTimeout(timer)
@@ -248,20 +250,9 @@ export function startSandboxCpuWatch(
         for (const item of usage) {
           if (removedMs >= overage) break
           options.beforeKill?.()
-          if (
-            !processBelongsToSandbox(
-              options.pid,
-              item.pid,
-              procRoot,
-              rootStartTime,
-            )
-          ) {
-            continue
-          }
-          try {
-            kill(item.pid, 'SIGKILL')
+          if (kill(item.pid, 'SIGKILL')) {
             removedMs += item.deltaMs
-          } catch {}
+          }
         }
         if (removedMs > 0) budgetMs = Math.min(burstCpuMs, budgetMs + removedMs)
       }

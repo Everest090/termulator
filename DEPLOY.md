@@ -55,7 +55,7 @@ command line in production.
 | `TERMINAL_SESSION_SECRET` | Yes | **Yes** | Long random value; keep it stable across restarts |
 | `TERMINAL_WORKSPACES_DIR` | Recommended | No | Absolute path on the persistent disk |
 | `TERMINAL_HOST` | Optional | No | `0.0.0.0` in a container; `127.0.0.1` behind a proxy |
-| `PORT` | Optional | No | Default `3000` |
+| `PORT` | Optional | No | Whole number from `1` to `65535`; default `3000` |
 | `TERMINAL_MAX_SESSIONS` | Optional | No | Positive whole number, default `10` |
 | `TERMINAL_AUDIT_LOG` | Optional | No | File path on a writable volume, or unset/`-` for stdout |
 | `TERMINAL_METRICS_TOKEN` | Optional | **Yes** | Bearer token that protects `GET /api/metrics` |

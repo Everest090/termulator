@@ -306,12 +306,12 @@ stop saves `/root` while the sandbox is alive.
 These limits guard against mistakes and simple abuse. They do not make a
 hardened sandbox.
 
-## Public hosting preparation
+## Public hosting
 
-The app-side work for hosting is started, but nothing is deployed. The app has
-allowlist sign-in and abuse limits. Phase 1 puts sandbox start, input/output
-and stop behind one interface and adds the managed sandbox API path beside the
-local development runtime.
+The app supports hosting as a long-running Bun process, though this repository
+does not deploy it. It has allowlist sign-in, abuse limits and two sandbox
+backends behind one interface: the local development runtime and the managed
+E2B runtime. [DEPLOY.md](DEPLOY.md) covers the production image and settings.
 
 ### Sandbox interface
 
@@ -342,7 +342,7 @@ The sandbox interface has two implementations:
 - `LocalContainerRuntime` in `src/server/local-runtime.ts` keeps the
   namespace and chroot path for local development. It is the default.
 - `E2BSandboxRuntime` in `src/server/e2b-runtime.ts` is the managed sandbox
-  API path from Phase 1. It uses the E2B SDK to start a cloud sandbox, open a
+  backend. It uses the E2B SDK to start a cloud sandbox, open a
   PTY shell in `/root` as root, send input, stream output, resize, and stop.
   The creator sets `allowInternetAccess: false` and
   `network.allowPublicTraffic: false`, so the sandbox has no outbound internet

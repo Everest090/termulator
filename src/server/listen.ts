@@ -1,5 +1,21 @@
 import { isIP } from 'node:net'
 
+export const DEFAULT_PORT = 3000
+
+/** Parses PORT and rejects values that cannot be a TCP port. */
+export function parsePort(value: string | undefined): number {
+  const trimmed = value?.trim() ?? ''
+  if (!trimmed) return DEFAULT_PORT
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error('PORT must be a whole number from 1 to 65535.')
+  }
+  const parsed = Number(trimmed)
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 65535) {
+    throw new Error('PORT must be a whole number from 1 to 65535.')
+  }
+  return parsed
+}
+
 export type ListenHost = {
   hostname: string
   loopbackOnly: boolean

@@ -17,7 +17,7 @@ import {
   RateLimiter,
   SharedLimitStore,
 } from '../src/server/limits'
-import { isLoopbackHost, resolveListenHost } from '../src/server/listen'
+import { isLoopbackHost, parsePort, resolveListenHost } from '../src/server/listen'
 import {
   absorbCookies,
   authTestEnv,
@@ -250,6 +250,58 @@ test('open local development listens on loopback unless TERMINAL_HOST overrides 
   expect(isLoopbackHost('0.0.0.0')).toBe(false)
   expect(isLoopbackHost('192.168.1.10')).toBe(false)
   expect(isLoopbackHost('example.test')).toBe(false)
+})
+
+test('PORT accepts only a whole number from 1 to 65535', () => {
+  expect(parsePort(undefined)).toBe(3000)
+  expect(parsePort('')).toBe(3000)
+  expect(parsePort('  ')).toBe(3000)
+  expect(parsePort(' 3000 ')).toBe(3000)
+  expect(parsePort('1')).toBe(1)
+  expect(parsePort('65535')).toBe(65535)
+  for (const bad of ['0', '65536', '-1', '1.5', 'abc', '3000abc']) {
+    expect(() => parsePort(bad)).toThrow('PORT must be a whole number from 1 to 65535.')
+  }
+})
+
+test('server refuses an invalid PORT value at startup', async () => {
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-port-'))
+  const proc = Bun.spawn([process.execPath, 'src/server/index.ts'], {
+    cwd: projectRoot,
+    env: {
+      ...process.env,
+      ...authTestEnv(),
+      PORT: 'not-a-number',
+      TERMINAL_INSTANCES_DIR: join(tempRoot, 'instances'),
+      TERMINAL_WORKSPACES_DIR: join(tempRoot, 'workspaces'),
+    },
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  try {
+    const result = await Promise.race([
+      proc.exited.then((code) => ({ code })),
+      sleep(5000).then(() => 'timeout' as const),
+    ])
+    if (result === 'timeout') {
+      try {
+        proc.kill('SIGKILL')
+      } catch {}
+      await proc.exited
+      throw new Error('Server did not reject the invalid PORT value')
+    }
+    expect(result.code).not.toBe(0)
+    const stderr = await new Response(proc.stderr).text()
+    expect(stderr).toContain('PORT must be a whole number from 1 to 65535.')
+  } finally {
+    if (proc.exitCode === null) {
+      try {
+        proc.kill('SIGKILL')
+      } catch {}
+      await proc.exited
+    }
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
 })
 
 test('allowlist sign-in gates the app and rate-limits failed attempts', async () => {

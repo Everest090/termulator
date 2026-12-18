@@ -380,7 +380,7 @@ test('managed runtime health reports a missing E2B key without failing HTTP', as
   }
 })
 
-test('health reports when the workspace store cannot be written', async () => {
+test('health reports an unwritable workspace store and session limits return JSON 503', async () => {
   const port = await freePort()
   const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'observability-readonly-'))
   const store = join(tempRoot, 'workspaces')
@@ -392,6 +392,7 @@ test('health reports when the workspace store cannot be written', async () => {
     env: {
       ...process.env,
       ...authTestEnv(),
+      TERMINAL_LOCAL_OPEN: '1',
       PORT: String(port),
       TERMINAL_INSTANCES_DIR: join(tempRoot, 'instances'),
       TERMINAL_WORKSPACES_DIR: store,
@@ -414,6 +415,15 @@ test('health reports when the workspace store cannot be written', async () => {
       ok: true,
       workspaceStoreReady: false,
       runtime: 'local',
+    })
+
+    const session = await fetch(`${base}/api/session`)
+    expect(session.status).toBe(503)
+    expect(session.headers.get('content-type')).toContain('application/json')
+    const sessionText = await session.text()
+    expect(sessionText.trimStart().startsWith('<')).toBe(false)
+    expect(JSON.parse(sessionText)).toEqual({
+      error: 'Could not check request limits. Please try again.',
     })
   } finally {
     try {

@@ -28,7 +28,7 @@ import {
   SharedLimitStore,
   SIGN_IN_WINDOW_MS,
 } from './limits'
-import { resolveListenHost } from './listen'
+import { parsePort, resolveListenHost } from './listen'
 import { operatorMetrics } from './metrics'
 import { createContainerRuntime } from './runtime'
 import { sandboxCgroups } from './sandbox-cgroup'
@@ -56,7 +56,7 @@ import {
 import { withWorkspaceLock } from './workspace-lock'
 import { defaultWorkspacesDir } from './workspace-store'
 
-const port = Number(process.env.PORT || 3000)
+const port = parsePort(process.env.PORT)
 const metricsToken = (process.env.TERMINAL_METRICS_TOKEN ?? '').trim()
 const clientDir = join(projectRoot, 'dist')
 const runtime = createContainerRuntime()
@@ -269,6 +269,14 @@ async function discardBody(req: Request): Promise<void> {
   }
 }
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function logError(scope: string, error: unknown): void {
+  console.error(`${scope}: ${errorMessage(error)}`)
+}
+
 function recordSignInFailure(
   reason: SignInFailureReason,
   ip: string,
@@ -305,32 +313,37 @@ function signInRateLimitResponse(
 }
 
 async function checkApiRateLimit(email: string, ip: string): Promise<Response | null> {
-  const retry = await blockedRetrySeconds(apiLimitsByUser, email, apiLimitsByIp, ip)
-  if (retry !== null) {
-    return json(
-      { error: 'Too many requests. Wait a moment and try again.' },
-      429,
-      [],
-      { 'Retry-After': String(Math.max(1, retry)) },
-    )
-  }
-  const [userTaken, ipTaken] = await Promise.all([
-    apiLimitsByUser.take(email),
-    apiLimitsByIp.take(ip),
-  ])
-  if (!userTaken || !ipTaken) {
-    const [userRetry, ipRetry] = await Promise.all([
-      apiLimitsByUser.retryAfterSeconds(email),
-      apiLimitsByIp.retryAfterSeconds(ip),
+  try {
+    const retry = await blockedRetrySeconds(apiLimitsByUser, email, apiLimitsByIp, ip)
+    if (retry !== null) {
+      return json(
+        { error: 'Too many requests. Wait a moment and try again.' },
+        429,
+        [],
+        { 'Retry-After': String(Math.max(1, retry)) },
+      )
+    }
+    const [userTaken, ipTaken] = await Promise.all([
+      apiLimitsByUser.take(email),
+      apiLimitsByIp.take(ip),
     ])
-    return json(
-      { error: 'Too many requests. Wait a moment and try again.' },
-      429,
-      [],
-      { 'Retry-After': String(Math.max(1, userRetry, ipRetry)) },
-    )
+    if (!userTaken || !ipTaken) {
+      const [userRetry, ipRetry] = await Promise.all([
+        apiLimitsByUser.retryAfterSeconds(email),
+        apiLimitsByIp.retryAfterSeconds(ip),
+      ])
+      return json(
+        { error: 'Too many requests. Wait a moment and try again.' },
+        429,
+        [],
+        { 'Retry-After': String(Math.max(1, userRetry, ipRetry)) },
+      )
+    }
+    return null
+  } catch (error) {
+    logError('Could not check request limits', error)
+    return json({ error: 'Could not check request limits. Please try again.' }, 503)
   }
-  return null
 }
 
 function serveStatic(req: Request, pathname: string): Response {
@@ -368,12 +381,14 @@ function serveStatic(req: Request, pathname: string): Response {
   return new Response(readFileSync(file), { headers })
 }
 
-const server = Bun.serve<{
+type SocketData = {
   sessionId: string
   workspaceId: string
   ip: string
   userKey: string
-}>({
+}
+
+const server = Bun.serve<SocketData>({
   port,
   hostname: listen.hostname,
   // The upload handler also enforces this while streaming the request body.
@@ -403,7 +418,8 @@ const server = Bun.serve<{
       let ipRetry: number
       try {
         ipRetry = await signInFailuresByIp.retryAfterSeconds(ip)
-      } catch {
+      } catch (error) {
+        logError('Could not check sign-in attempts', error)
         return json({ error: 'Could not check sign-in attempts. Please try again.' }, 503)
       }
       if (ipRetry > 0) {
@@ -418,7 +434,9 @@ const server = Bun.serve<{
       }
       const bodyBytes = await readBodyLimited(req, MAX_SIGN_IN_BODY_BYTES)
       if (!bodyBytes) {
-        await Promise.resolve(signInFailuresByIp.record(ip)).catch(() => {})
+        await Promise.resolve(signInFailuresByIp.record(ip)).catch((error) =>
+          logError('Could not record sign-in failure', error),
+        )
         recordSignInFailure('body-too-large', ip, null)
         return json({ error: 'Request body is too large.' }, 413)
       }
@@ -429,7 +447,9 @@ const server = Bun.serve<{
         if (!parsed || typeof parsed !== 'object') throw new Error('bad body')
         body = parsed as Record<string, unknown>
       } catch {
-        await Promise.resolve(signInFailuresByIp.record(ip)).catch(() => {})
+        await Promise.resolve(signInFailuresByIp.record(ip)).catch((error) =>
+          logError('Could not record sign-in failure', error),
+        )
         recordSignInFailure('bad-request', ip, null)
         return json({ error: 'Send JSON with email and code.' }, 400)
       }
@@ -447,7 +467,8 @@ const server = Bun.serve<{
           signInFailuresByIp,
           ip,
         )
-      } catch {
+      } catch (error) {
+        logError('Could not check sign-in attempts', error)
         return json({ error: 'Could not check sign-in attempts. Please try again.' }, 503)
       }
       if (retry !== null) {
@@ -458,14 +479,14 @@ const server = Bun.serve<{
         await Promise.all([
           signInFailuresByIp.record(ip),
           signInFailuresByEmail.record(emailKey),
-        ])
+        ]).catch((error) => logError('Could not record sign-in failure', error))
         recordSignInFailure('wrong-credentials', ip, attemptedEmail)
         return json({ error: result.error }, 401)
       }
       await Promise.all([
         signInFailuresByIp.reset(ip),
         signInFailuresByEmail.reset(emailKey),
-      ])
+      ]).catch((error) => logError('Could not reset sign-in failures', error))
 
       const previousUser = currentUser(req)
       const previousSession = sessionIdFrom(req)
@@ -756,6 +777,13 @@ const server = Bun.serve<{
     }
 
     return serveStatic(req, url.pathname)
+  },
+  error(error) {
+    logError('Request failed', error)
+    return json(
+      { error: 'The server could not complete this request. Please try again.' },
+      500,
+    )
   },
   websocket: {
     idleTimeout: 0,

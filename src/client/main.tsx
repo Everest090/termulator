@@ -383,7 +383,16 @@ function App() {
       reconnectTimer = null
     }
 
-    const scheduleReconnect = () => {
+    const stopWithError = (message: string) => {
+      connecting = false
+      if (disposed) return
+      terminalEndedRef.current = true
+      clearReconnectTimer()
+      setStatus('error')
+      setNotice(message)
+    }
+
+    const scheduleReconnect = (reason?: string) => {
       if (disposed || terminalEndedRef.current) return
       if (reconnectDeadline === 0) reconnectDeadline = Date.now() + RECONNECT_WINDOW_MS
       const remaining = reconnectDeadline - Date.now()
@@ -404,7 +413,7 @@ function App() {
           ? 'reconnecting'
           : current,
       )
-      setNotice('Connection lost. Reconnecting to your session…')
+      setNotice(reason ?? 'Connection lost. Reconnecting to your session…')
       const delay =
         RECONNECT_DELAYS_MS[Math.min(reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)]!
       reconnectAttempt += 1
@@ -439,17 +448,30 @@ function App() {
       try {
         const response = await fetch('/api/session', { cache: 'no-store' })
         if (response.status === 401) {
-          connecting = false
-          if (!disposed) {
-            terminalEndedRef.current = true
-            clearReconnectTimer()
-            setStatus('error')
-            setNotice('Your sign-in has expired. Reload the page to sign in again.')
-          }
+          stopWithError('Your sign-in has expired. Reload the page to sign in again.')
           return
         }
-        const body = (await response.json()) as { token?: string }
-        if (!response.ok || !body.token) throw new Error('No session token')
+        const body = (await response.json().catch(() => null)) as {
+          token?: string
+          error?: string
+        } | null
+        if (!response.ok || !body?.token) {
+          if (response.status === 503) {
+            connecting = false
+            scheduleReconnect(
+              body?.error ||
+                'The server is temporarily unavailable. Reconnecting to your session…',
+            )
+            return
+          }
+          if (response.status >= 400 && response.status < 500) {
+            stopWithError(
+              body?.error || 'Could not start a session. Reload the page to try again.',
+            )
+            return
+          }
+          throw new Error(body?.error || 'No session token')
+        }
         token = body.token
       } catch {
         connecting = false

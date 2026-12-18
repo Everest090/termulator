@@ -3,11 +3,13 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  E2B_APP_TAG,
   E2BSandboxRuntime,
   type ManagedSandbox,
   type ManagedSandboxFactory,
 } from '../src/server/e2b-runtime'
 import type { ContainerSession } from '../src/server/runtime'
+import { E2B_STOP_HEADROOM_MS } from '../src/server/session-config'
 
 const smokeRequested = process.env.E2B_SMOKE === '1'
 const MAIN_TIMEOUT_MS = 120_000
@@ -30,9 +32,14 @@ function envMs(name: string, fallback: number): number {
 const crashTimeoutMs = smokeRequested
   ? envMs('E2B_SMOKE_CRASH_TIMEOUT_MS', DEFAULT_CRASH_TIMEOUT_MS)
   : DEFAULT_CRASH_TIMEOUT_MS
-const crashCleanupTimeoutMs = crashTimeoutMs + 60_000
+// The runtime extends a ready sandbox by the stop/save headroom.
+const crashSandboxLifetimeMs = crashTimeoutMs + E2B_STOP_HEADROOM_MS
+const crashCleanupTimeoutMs = crashSandboxLifetimeMs + 60_000
 setDefaultTimeout(
-  MAIN_TIMEOUT_MS * 2 + crashTimeoutMs + crashCleanupTimeoutMs + API_REQUEST_TIMEOUT_MS * 2,
+  MAIN_TIMEOUT_MS * 2 +
+    crashSandboxLifetimeMs +
+    crashCleanupTimeoutMs +
+    API_REQUEST_TIMEOUT_MS * 2,
 )
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
@@ -242,6 +249,38 @@ test.skipIf(!smokeRequested)(
       expect(cleaned).toBe(true)
       expect(readFileSync(join(saved!, 'smoke-upload.txt'), 'utf8')).toBe(uploadedText)
       expect(existsSync(join(saved!, 'crash-only.txt'))).toBe(false)
+
+      // reset() lists sandboxes tagged for this app and kills an orphan.
+      const { Sandbox } = await import('e2b')
+      const orphanSessionId = crypto.randomUUID()
+      const orphanOptions = {
+        apiKey,
+        metadata: { app: E2B_APP_TAG, sessionId: orphanSessionId, workspaceId },
+        timeoutMs: 60_000,
+        allowInternetAccess: false as const,
+        network: { allowPublicTraffic: false },
+      }
+      const orphan = template
+        ? await Sandbox.create(template, orphanOptions)
+        : await Sandbox.create(orphanOptions)
+      created.push({
+        sessionId: orphanSessionId,
+        sandbox: orphan as unknown as SmokeSandbox,
+      })
+      await runtime.reset()
+      const orphanGone = await waitFor(
+        'tagged orphan sandbox reclamation',
+        async () => {
+          try {
+            await orphan.getInfo({ requestTimeoutMs: API_REQUEST_TIMEOUT_MS })
+            return false
+          } catch (error) {
+            return isSandboxGone(error)
+          }
+        },
+        15_000,
+      )
+      expect(orphanGone).toBe(true)
     } catch (error) {
       didFail = true
       throw error

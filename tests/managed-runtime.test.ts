@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildWorkspaceZip } from '../src/server/archive'
 import {
+  E2B_APP_TAG,
   E2BSandboxRuntime,
   type ManagedSandbox,
   type ManagedSandboxCommands,
@@ -11,14 +12,22 @@ import {
   type ManagedSandboxEntry,
   type ManagedSandboxFiles,
   type ManagedSandboxPtyHandle,
+  type ManagedSandboxSummary,
 } from '../src/server/e2b-runtime'
 import { readRemoteFile } from '../src/server/managed-workspace'
 import { createContainerRuntime, type ContainerStartOptions } from '../src/server/runtime'
+import {
+  E2B_STARTUP_HEADROOM_MS,
+  E2B_STOP_HEADROOM_MS,
+  SESSION_TTL_MS,
+  SHUTDOWN_TIMEOUT_MS,
+} from '../src/server/session-config'
+import { SessionLimiter } from '../src/server/limits'
 import { SessionManager } from '../src/server/session'
 import { withWorkspaceLock } from '../src/server/workspace-lock'
 import type { ServerMessage } from '../src/shared/types'
 
-setDefaultTimeout(15_000)
+setDefaultTimeout(30_000)
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 const encode = (text: string) => new TextEncoder().encode(text)
@@ -264,6 +273,9 @@ class FakeManagedSandbox implements ManagedSandbox {
   inputs: Uint8Array[] = []
   sizes: { cols: number; rows: number }[] = []
   ptyKills: number[] = []
+  setTimeoutCalls: number[] = []
+  ptyKillDelayMs = 0
+  sandboxKillDelayMs = 0
   activeSends = 0
   maxConcurrentSends = 0
   sandboxKills = 0
@@ -298,12 +310,18 @@ class FakeManagedSandbox implements ManagedSandbox {
       this.sizes.push(size)
     },
     kill: async (pid: number): Promise<boolean> => {
+      if (this.ptyKillDelayMs > 0) await sleep(this.ptyKillDelayMs)
       this.ptyKills.push(pid)
       return true
     },
   }
 
+  async setTimeout(timeoutMs: number): Promise<void> {
+    this.setTimeoutCalls.push(timeoutMs)
+  }
+
   async kill(): Promise<boolean> {
+    if (this.sandboxKillDelayMs > 0) await sleep(this.sandboxKillDelayMs)
     this.sandboxKills += 1
     return this.killResult
   }
@@ -405,6 +423,7 @@ test('managed runtime requires sign-in and runs a sandbox with no network', asyn
       apiKey: 'e2b_test_key',
       template: 'coding-template',
       workspacesDir: store,
+      listSandboxes: async () => [],
       createSandbox: async (options) => {
         apiCalls.push(options)
         return sandbox
@@ -434,20 +453,20 @@ test('managed runtime requires sign-in and runs a sandbox with no network', asyn
       }),
     )
 
-    expect(apiCalls).toEqual([
-      {
-        apiKey: 'e2b_test_key',
-        template: 'coding-template',
-        timeoutMs: 900_000,
-        allowInternetAccess: false,
-        network: { allowPublicTraffic: false },
-        metadata: {
-          app: 'coding-terminal',
-          sessionId: sid(1),
-          workspaceId: wid(1),
-        },
+    expect(apiCalls).toHaveLength(1)
+    expect(apiCalls[0]).toMatchObject({
+      apiKey: 'e2b_test_key',
+      template: 'coding-template',
+      timeoutMs: 900_000 + E2B_STARTUP_HEADROOM_MS + E2B_STOP_HEADROOM_MS,
+      allowInternetAccess: false,
+      network: { allowPublicTraffic: false },
+      metadata: {
+        app: E2B_APP_TAG,
+        sessionId: sid(1),
+        workspaceId: wid(1),
       },
-    ])
+    })
+    expect(apiCalls[0]!.idempotencyKey).toMatch(/^[a-z0-9-]{1,255}$/)
     expect(sandbox.created).toMatchObject({
       cols: 120,
       rows: 40,
@@ -455,6 +474,7 @@ test('managed runtime requires sign-in and runs a sandbox with no network', asyn
       user: 'root',
       timeoutMs: 0,
     })
+    expect(sandbox.setTimeoutCalls).toEqual([900_000 + E2B_STOP_HEADROOM_MS])
     expect(session.homeDir).toBeNull()
     expect(session.sandboxMemoryQuota).toBe('managed')
     expect(session.sandboxCpuQuota).toBe('managed')
@@ -753,6 +773,7 @@ test('managed runtime bounds a hung sandbox kill after PTY start failure', async
     const runtime = new E2BSandboxRuntime({
       apiKey: 'e2b_test_key',
       workspacesDir: store,
+      controlTimeoutMs: 50,
       createSandbox: async () => sandbox,
     })
     const result = await Promise.race([
@@ -915,6 +936,7 @@ test('managed stop bounds a hung sandbox kill', async () => {
     const runtime = new E2BSandboxRuntime({
       apiKey: 'e2b_test_key',
       workspacesDir: store,
+      controlTimeoutMs: 50,
       createSandbox: async () => sandbox,
     })
     const session = await runtime.start(startOptions({ sessionId: sid(43), workspaceId: wid(43) }))
@@ -1294,6 +1316,532 @@ test('managed stop waits for a running workspace operation and saves its files',
   } finally {
     rmSync(store, { recursive: true, force: true })
   }
+})
+
+test('managed sandbox lifetime covers slow restore and PTY startup through the full TTL save', async () => {
+  const store = tempStore()
+  try {
+    let now = 1_000_000
+    let sandboxDeadline = 0
+    let createTimeout = 0
+    let starts = 0
+    let secondSandbox: FakeManagedSandbox | null = null
+    let advancedRestore = false
+    const sandboxes: FakeManagedSandbox[] = []
+    const workspaceId = wid(50)
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      createSandbox: async (options) => {
+        starts += 1
+        const startNumber = starts
+        createTimeout = options.timeoutMs
+        sandboxDeadline = now + options.timeoutMs
+        const sandbox = new FakeManagedSandbox()
+        const assertAlive = () => {
+          if (now >= sandboxDeadline) throw new Error('Sandbox expired')
+        }
+        sandbox.setTimeout = async (timeoutMs: number) => {
+          assertAlive()
+          sandbox.setTimeoutCalls.push(timeoutMs)
+          sandboxDeadline = now + timeoutMs
+        }
+        const files = sandbox.files
+        const getInfo = files.getInfo!.bind(files)
+        files.getInfo = async (path: string) => {
+          assertAlive()
+          return getInfo(path)
+        }
+        const list = files.list.bind(files)
+        files.list = async (path: string) => {
+          assertAlive()
+          if (startNumber === 2 && !advancedRestore) {
+            advancedRestore = true
+            now += E2B_STARTUP_HEADROOM_MS - 30_000
+          }
+          return list(path)
+        }
+        const read = files.read.bind(files)
+        files.read = async (path: string) => {
+          assertAlive()
+          return read(path)
+        }
+        const write = files.write.bind(files)
+        files.write = async (path: string, data: Uint8Array | string) => {
+          assertAlive()
+          return write(path, data)
+        }
+        const makeDir = files.makeDir.bind(files)
+        files.makeDir = async (path: string) => {
+          assertAlive()
+          return makeDir(path)
+        }
+        const remove = files.remove.bind(files)
+        files.remove = async (path: string) => {
+          assertAlive()
+          return remove(path)
+        }
+        const ptyCreate = sandbox.pty.create.bind(sandbox.pty)
+        sandbox.pty.create = async (opts) => {
+          if (startNumber === 2) now += E2B_STARTUP_HEADROOM_MS - 31_000
+          return ptyCreate(opts)
+        }
+        const ptyKill = sandbox.pty.kill.bind(sandbox.pty)
+        sandbox.pty.kill = async (pid: number) => {
+          assertAlive()
+          return ptyKill(pid)
+        }
+        const kill = sandbox.kill.bind(sandbox)
+        sandbox.kill = async () => {
+          assertAlive()
+          return kill()
+        }
+        sandboxes.push(sandbox)
+        if (startNumber === 2) secondSandbox = sandbox
+        return sandbox
+      },
+    })
+
+    // Seed a saved snapshot so the measured start runs a real restore.
+    const seed = await runtime.start(
+      startOptions({ sessionId: sid(50), workspaceId, timeoutMs: SESSION_TTL_MS }),
+    )
+    sandboxes[0]!.files.seedFile('/root/saved.txt', 'from before\n')
+    expect(await seed.stop()).toEqual({ ok: true })
+    expect(runtime.savedHomeDir(workspaceId)).not.toBeNull()
+
+    const manager = new SessionManager(runtime, new SessionLimiter(() => now), 10, {
+      now: () => now,
+    })
+    const ws = new FakeSocket()
+    await manager.attach(sid(51), workspaceId, '203.0.113.51', ws, workspaceId)
+    const ready = ws.controls().find(
+      (message): message is Extract<ServerMessage, { type: 'ready' }> =>
+        message.type === 'ready',
+    )
+    if (!ready) throw new Error('Expected ready message')
+    const sandbox = secondSandbox!
+    expect(createTimeout).toBe(
+      SESSION_TTL_MS + E2B_STARTUP_HEADROOM_MS + E2B_STOP_HEADROOM_MS,
+    )
+    expect(ready.expiresAt).toBe(now + SESSION_TTL_MS)
+    expect(sandbox.setTimeoutCalls).toEqual([SESSION_TTL_MS + E2B_STOP_HEADROOM_MS])
+    expect(sandboxDeadline).toBeGreaterThanOrEqual(
+      ready.expiresAt + E2B_STOP_HEADROOM_MS,
+    )
+    expect(sandbox.files.fileText('/root/saved.txt')).toBe('from before\n')
+
+    sandbox.files.seedFile('/root/final.txt', 'saved at ttl\n')
+    now = ready.expiresAt + 5_000
+    const sweep = (
+      manager as unknown as { sweep(at: number): void }
+    ).sweep.bind(manager)
+    sweep(now)
+    const ended = await waitFor('TTL ended message', () =>
+      ws.controls().find((message) => message.type === 'ended'),
+    )
+    expect(ended).toEqual({
+      type: 'ended',
+      message: expect.stringContaining('Your files in /root are saved.'),
+    })
+    await waitFor('TTL session removal', () => manager.count() === 0)
+    expect(sandbox.sandboxKills).toBe(1)
+    const saved = runtime.savedHomeDir(workspaceId)
+    expect(saved).not.toBeNull()
+    expect(readFileSync(join(saved!, 'final.txt'), 'utf8')).toBe('saved at ttl\n')
+    expect(readFileSync(join(saved!, 'saved.txt'), 'utf8')).toBe('from before\n')
+    await manager.shutdown()
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('managed start kills the sandbox when extending its lifetime fails', async () => {
+  const store = tempStore()
+  try {
+    const sandbox = new FakeManagedSandbox()
+    sandbox.setTimeout = async () => {
+      throw new Error('timeout update failed')
+    }
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      createSandbox: async () => sandbox,
+    })
+    await expect(runtime.start(startOptions())).rejects.toThrow('timeout update failed')
+    expect(sandbox.sandboxKills).toBe(1)
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('graceful shutdown waits for a managed workspace save longer than the old 10 second limit', async () => {
+  const store = tempStore()
+  try {
+    const sandbox = new FakeManagedSandbox()
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      createSandbox: async () => sandbox,
+    })
+    const manager = new SessionManager(runtime)
+    const workspaceId = wid(60)
+    const ws = new FakeSocket()
+    await manager.attach(sid(60), workspaceId, '203.0.113.60', ws, workspaceId)
+    expect(SHUTDOWN_TIMEOUT_MS).toBeGreaterThan(60_000)
+
+    sandbox.files.seedFile('/root/final.txt', 'saved on slow shutdown\n')
+    let saveStarted = false
+    const originalList = sandbox.files.list.bind(sandbox.files)
+    sandbox.files.list = async (path: string) => {
+      if (path === '/root' && !saveStarted) {
+        saveStarted = true
+        await sleep(10_500)
+      }
+      return originalList(path)
+    }
+
+    const startedAt = Date.now()
+    await manager.shutdown()
+    expect(saveStarted).toBe(true)
+    expect(Date.now() - startedAt).toBeGreaterThan(10_000)
+    expect(manager.shutdownTimedOut).toBe(false)
+    expect(sandbox.ptyKills).toEqual([77])
+    expect(sandbox.sandboxKills).toBe(1)
+    const saved = runtime.savedHomeDir(workspaceId)
+    expect(saved).not.toBeNull()
+    expect(readFileSync(join(saved!, 'final.txt'), 'utf8')).toBe(
+      'saved on slow shutdown\n',
+    )
+    const ended = ws.controls().find((message) => message.type === 'ended')
+    expect(ended?.type).toBe('ended')
+    if (ended?.type === 'ended') {
+      expect(ended.message).toContain('Your files in /root are saved.')
+    }
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('managed stop waits for a slow PTY kill response', async () => {
+  const store = tempStore()
+  try {
+    const sandbox = new FakeManagedSandbox()
+    sandbox.ptyKillDelayMs = 1_300
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      createSandbox: async () => sandbox,
+    })
+    const session = await runtime.start(
+      startOptions({ sessionId: sid(65), workspaceId: wid(65) }),
+    )
+    const startedAt = Date.now()
+    expect(await session.stop()).toEqual({ ok: true })
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(1_250)
+    expect(sandbox.ptyKills).toEqual([77])
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('managed stop waits for a slow sandbox kill response', async () => {
+  const store = tempStore()
+  try {
+    const sandbox = new FakeManagedSandbox()
+    sandbox.sandboxKillDelayMs = 1_300
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      createSandbox: async () => sandbox,
+    })
+    const session = await runtime.start(
+      startOptions({ sessionId: sid(66), workspaceId: wid(66) }),
+    )
+    const startedAt = Date.now()
+    expect(await session.stop()).toEqual({ ok: true })
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(1_250)
+    expect(sandbox.sandboxKills).toBe(1)
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('managed stop bounds a hung PTY kill and still saves and kills the sandbox', async () => {
+  const store = tempStore()
+  try {
+    const sandbox = new FakeManagedSandbox()
+    sandbox.pty.kill = (pid: number) => {
+      sandbox.ptyKills.push(pid)
+      return new Promise<boolean>(() => {})
+    }
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      controlTimeoutMs: 50,
+      createSandbox: async () => sandbox,
+    })
+    const session = await runtime.start(
+      startOptions({ sessionId: sid(67), workspaceId: wid(67) }),
+    )
+    sandbox.files.seedFile('/root/pty-hung.txt', 'saved after hung pty kill\n')
+    const startedAt = Date.now()
+    expect(await session.stop()).toEqual({ ok: true })
+    expect(Date.now() - startedAt).toBeLessThan(1_000)
+    expect(sandbox.ptyKills).toEqual([77])
+    expect(sandbox.sandboxKills).toBe(1)
+    const saved = runtime.savedHomeDir(wid(67))
+    expect(saved).not.toBeNull()
+    expect(readFileSync(join(saved!, 'pty-hung.txt'), 'utf8')).toBe(
+      'saved after hung pty kill\n',
+    )
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('managed create sends a unique valid idempotency key and tags each sandbox', async () => {
+  const store = tempStore()
+  try {
+    const calls: ManagedSandboxCreateOptions[] = []
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      createSandbox: async (options) => {
+        calls.push(options)
+        return new FakeManagedSandbox()
+      },
+    })
+    const first = await runtime.start(
+      startOptions({ sessionId: sid(80), workspaceId: wid(80) }),
+    )
+    expect(await first.stop()).toEqual({ ok: true })
+    const second = await runtime.start(
+      startOptions({ sessionId: sid(81), workspaceId: wid(81) }),
+    )
+    expect(await second.stop()).toEqual({ ok: true })
+
+    expect(calls).toHaveLength(2)
+    for (const call of calls) {
+      expect(call.idempotencyKey).toMatch(/^[a-z0-9-]{1,255}$/)
+      expect(call.metadata).toMatchObject({ app: E2B_APP_TAG })
+    }
+    expect(calls[0]!.idempotencyKey).not.toBe(calls[1]!.idempotencyKey)
+    expect(calls[0]!.metadata).toEqual({
+      app: E2B_APP_TAG,
+      sessionId: sid(80),
+      workspaceId: wid(80),
+    })
+    expect(calls[1]!.metadata).toEqual({
+      app: E2B_APP_TAG,
+      sessionId: sid(81),
+      workspaceId: wid(81),
+    })
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('managed reset and failed-create cleanup reclaim tagged sandboxes only', async () => {
+  const store = tempStore()
+  try {
+    const remote = new Map<string, ManagedSandboxSummary>()
+    const killed: string[] = []
+    const listCalls: { apiKey: string; metadata: Record<string, string> }[] = []
+    remote.set('old-a', {
+      sandboxId: 'old-a',
+      metadata: { app: E2B_APP_TAG, sessionId: sid(70), workspaceId: wid(70) },
+    })
+    remote.set('old-b', {
+      sandboxId: 'old-b',
+      metadata: { app: E2B_APP_TAG, sessionId: sid(71), workspaceId: wid(71) },
+    })
+    remote.set('unrelated', {
+      sandboxId: 'unrelated',
+      metadata: { app: 'other-app', sessionId: 'other-session' },
+    })
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      listSandboxes: async (apiKey, metadata) => {
+        listCalls.push({ apiKey, metadata })
+        // The real list API filters by metadata, but reset must still ignore an
+        // unrelated sandbox returned for an app-only query.
+        if (Object.keys(metadata).length === 1) return [...remote.values()]
+        return [...remote.values()].filter((item) =>
+          Object.entries(metadata).every(
+            ([key, value]) => item.metadata?.[key] === value,
+          ),
+        )
+      },
+      killSandboxById: async (_apiKey, sandboxId) => {
+        killed.push(sandboxId)
+        return remote.delete(sandboxId)
+      },
+      createSandbox: async (options) => {
+        // Simulate E2B creating a tagged sandbox but losing the create response.
+        remote.set('failed-create', {
+          sandboxId: 'failed-create',
+          metadata: { ...options.metadata },
+        })
+        throw new Error('create response lost')
+      },
+    })
+
+    await expect(
+      runtime.start(startOptions({ sessionId: sid(72), workspaceId: wid(72) })),
+    ).rejects.toThrow('create response lost')
+    expect(listCalls[0]).toEqual({
+      apiKey: 'e2b_test_key',
+      metadata: { app: E2B_APP_TAG, sessionId: sid(72) },
+    })
+    expect(killed).toContain('failed-create')
+    expect(remote.has('failed-create')).toBe(false)
+    expect(remote.has('old-a')).toBe(true)
+
+    await runtime.reset()
+    expect(listCalls.at(-1)).toEqual({
+      apiKey: 'e2b_test_key',
+      metadata: { app: E2B_APP_TAG },
+    })
+    expect(killed).toEqual(expect.arrayContaining(['old-a', 'old-b']))
+    expect(remote.has('old-a')).toBe(false)
+    expect(remote.has('old-b')).toBe(false)
+    expect(remote.has('unrelated')).toBe(true)
+    expect(killed).not.toContain('unrelated')
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('managed same-session retry reclaims an orphan before creating a replacement', async () => {
+  const store = tempStore()
+  try {
+    const remote = new Map<string, ManagedSandboxSummary>()
+    const killed: string[] = []
+    const listCalls: Record<string, string>[] = []
+    let listAttempt = 0
+    let createCalls = 0
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      listSandboxes: async (_apiKey, metadata) => {
+        listCalls.push(metadata)
+        listAttempt += 1
+        if (listAttempt === 1) throw new Error('list failed')
+        return [...remote.values()].filter((item) =>
+          Object.entries(metadata).every(
+            ([key, value]) => item.metadata?.[key] === value,
+          ),
+        )
+      },
+      killSandboxById: async (_apiKey, sandboxId) => {
+        killed.push(sandboxId)
+        return remote.delete(sandboxId)
+      },
+      createSandbox: async (options) => {
+        createCalls += 1
+        if (createCalls === 1) {
+          remote.set('orphan-1', {
+            sandboxId: 'orphan-1',
+            metadata: { ...options.metadata },
+          })
+          throw new Error('create response lost')
+        }
+        remote.set('fresh-1', {
+          sandboxId: 'fresh-1',
+          metadata: { ...options.metadata },
+        })
+        return new FakeManagedSandbox()
+      },
+    })
+    const warnings: unknown[][] = []
+    const originalWarn = console.warn
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args)
+    }
+    try {
+      const options = startOptions({ sessionId: sid(73), workspaceId: wid(73) })
+      await expect(runtime.start(options)).rejects.toThrow('create response lost')
+      expect(remote.has('orphan-1')).toBe(true)
+      expect(killed).toEqual([])
+      const session = await runtime.start(options)
+      expect(await session.stop()).toEqual({ ok: true })
+    } finally {
+      console.warn = originalWarn
+    }
+    expect(createCalls).toBe(2)
+    expect(killed).toEqual(['orphan-1'])
+    expect([...remote.keys()]).toEqual(['fresh-1'])
+    expect(listCalls).toEqual([
+      { app: E2B_APP_TAG, sessionId: sid(73) },
+      { app: E2B_APP_TAG, sessionId: sid(73) },
+    ])
+    expect(String(warnings[0]?.[0])).toContain('will retry before creating')
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('managed start does not create a duplicate when retry reclaim fails', async () => {
+  const store = tempStore()
+  try {
+    const remote = new Map<string, ManagedSandboxSummary>()
+    let createCalls = 0
+    let listCalls = 0
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      listSandboxes: async () => {
+        listCalls += 1
+        throw new Error('list failed')
+      },
+      killSandboxById: async () => {
+        throw new Error('kill should not run')
+      },
+      createSandbox: async (options) => {
+        createCalls += 1
+        remote.set('orphan-2', {
+          sandboxId: 'orphan-2',
+          metadata: { ...options.metadata },
+        })
+        throw new Error('create response lost')
+      },
+    })
+    const warnings: unknown[][] = []
+    const originalWarn = console.warn
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args)
+    }
+    try {
+      const options = startOptions({ sessionId: sid(74), workspaceId: wid(74) })
+      await expect(runtime.start(options)).rejects.toThrow('create response lost')
+      await expect(runtime.start(options)).rejects.toThrow('list failed')
+    } finally {
+      console.warn = originalWarn
+    }
+    expect(createCalls).toBe(1)
+    expect(listCalls).toBe(2)
+    expect([...remote.keys()]).toEqual(['orphan-2'])
+    expect(String(warnings[0]?.[0])).toContain('will retry before creating')
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('managed reset reports tagged sandboxes it could not reclaim', async () => {
+  const runtime = new E2BSandboxRuntime({
+    apiKey: 'e2b_test_key',
+    listSandboxes: async () => [
+      { sandboxId: 'stuck', metadata: { app: E2B_APP_TAG } },
+    ],
+    killSandboxById: async () => {
+      throw new Error('kill failed')
+    },
+  })
+  await expect(runtime.reset()).rejects.toThrow(
+    'Could not reclaim 1 E2B sandbox(es): stuck (kill failed)',
+  )
 })
 
 test('createContainerRuntime selects local or managed and rejects unknown names', () => {

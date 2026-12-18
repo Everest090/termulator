@@ -54,11 +54,11 @@ command line in production.
 | `TERMINAL_SIGN_IN_CODE` | Yes | **Yes** | Long random shared code |
 | `TERMINAL_SESSION_SECRET` | Yes | **Yes** | Long random value; keep it stable across restarts |
 | `TERMINAL_WORKSPACES_DIR` | Recommended | No | Absolute path on the persistent disk |
-| `TERMINAL_HOST` | Optional | No | `0.0.0.0` in a container; `127.0.0.1` behind a proxy |
+| `TERMINAL_HOST` | Optional | No | Keep `0.0.0.0` in the documented container setup; bind the published host port to `127.0.0.1` behind a proxy |
 | `PORT` | Optional | No | Whole number from `1` to `65535`; default `3000` |
 | `TERMINAL_MAX_SESSIONS` | Optional | No | Positive whole number, default `10` |
 | `TERMINAL_AUDIT_LOG` | Optional | No | File path on a writable volume, or unset/`-` for stdout |
-| `TERMINAL_METRICS_TOKEN` | Optional | **Yes** | Bearer token that protects `GET /api/metrics` |
+| `TERMINAL_METRICS_TOKEN` | Optional; set it to protect metrics | **Yes** | Bearer token required by `GET /api/metrics` when set |
 | `TRUST_PROXY` | Optional | No | Set to `1` only behind a trusted proxy that sets `X-Forwarded-For` |
 
 Do not set `TERMINAL_LOCAL_OPEN=1`. The managed runtime always requires
@@ -80,10 +80,24 @@ for each secret. `E2B_SMOKE` is only for the opt-in E2B tests.
   `Secure` flag.
 - The reverse proxy must pass WebSocket upgrades for `/ws`, accept request
   bodies of at least 33 MB, and allow idle connections longer than 15 minutes.
-- Give the process at least 15–30 seconds after `SIGTERM` to stop sessions and
-  save files. The server waits up to 10 seconds.
-- Start with one server instance. Multiple instances need the same shared
-  persistent workspace store and the same `TERMINAL_SESSION_SECRET`.
+- Give the process at least 75–90 seconds after `SIGTERM` to stop sessions
+  and save files. The server waits up to 70 seconds: 15 seconds to stop the
+  PTY, 30 seconds to save the workspace, 15 seconds to kill the sandbox and
+  10 seconds of margin. If the deadline is reached, the server logs an error
+  and exits with status 1.
+- Run one server instance. Live sessions, upload/download tokens and the
+  WebSocket token signing key are held in memory per process. A second
+  instance cannot see or stop sessions on the first, and tokens issued by one
+  instance are rejected by another. The sign-in cookie secret does not change
+  this.
+- Use one deployment per E2B project. On startup, the managed runtime lists
+  and kills every E2B sandbox tagged `app=coding-terminal` in the API key's
+  project. Startup fails if this reclamation fails. New sandboxes carry the
+  same tag plus the session and workspace IDs, and each create sends an
+  idempotency key. After a failed create, the server tries to reclaim any
+  sandbox tagged for that session. If that reclaim fails, the next start for
+  the session or workspace retries it before creating another sandbox, and
+  fails instead of creating a duplicate if the retry cannot finish.
 - Use a template that meets the requirements in [Get the E2B API key and
   template](#get-the-e2b-api-key-and-template). The app creates sandboxes with
   no internet access and no public traffic. Check that E2B quota and
@@ -176,12 +190,17 @@ the workspace store is not writable. Require all of these fields:
 }
 ```
 
-`containerImageReady` only checks that the E2B key is set. It does not call
-E2B. `workspaceStoreReady` checks that the workspace disk can create the
-folders and replace the files used by saves, locks and shared limits. It is
-`false` when the disk is missing, read-only, or full. The Docker health check
-requires this field, so check it in a separate readiness probe too. The E2B
-tests and a real session check E2B connectivity.
+In managed mode, `containerImageReady` only checks that `E2B_API_KEY` is not
+empty. It does not call E2B, validate the key or project, check that
+`E2B_TEMPLATE` exists, or check E2B quota, concurrency or reachability. The
+health route also returns 200 when the key is missing or the workspace store
+is not writable, so use the fields for readiness. `workspaceStoreReady` checks
+that the workspace disk can create the folders and replace the files used by
+saves, locks and shared limits. It is `false` when the disk is missing,
+read-only, or full. The Docker health check requires this field, so check it
+in a separate readiness probe too. Startup reclamation and a real session are
+the checks that call E2B. If the key is present but E2B rejects the key or is
+unreachable at startup, reclamation fails and the server does not start.
 
 **Sign-in configuration:** `GET /api/auth/me` without a cookie should return:
 
@@ -190,8 +209,12 @@ tests and a real session check E2B connectivity.
 ```
 
 **Metrics:** `GET /api/metrics` returns `"runtime": "managed"` and session
-counters. Set `TERMINAL_METRICS_TOKEN` to require
-`Authorization: Bearer <token>`. Without the header the route returns 401.
+counters. It needs no cookie. When `TERMINAL_METRICS_TOKEN` is unset, anyone
+who can reach the server can read it. For a public deployment, set
+`TERMINAL_METRICS_TOKEN` to a long random secret and send
+`Authorization: Bearer <token>`. A missing or wrong token returns 401 with
+`WWW-Authenticate: Bearer`. Restrict the route at the reverse proxy as well if
+it should not be public.
 
 **Logs:** Startup log must include `(runtime: managed)`. There must be no
 warning about missing sign-in settings or a missing `E2B_API_KEY`.

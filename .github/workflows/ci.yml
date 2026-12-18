@@ -67,9 +67,12 @@ jobs:
       - name: Test container startup and health check
         run: |
           set -euo pipefail
+          # The fake key cannot pass real E2B startup reclamation, so skip it
+          # for this image smoke test. Production startup still reclaims.
           docker run -d --name coding-terminal-ci \
             -p 127.0.0.1:3000:3000 \
             -e E2B_API_KEY=ci-test-key \
+            -e TERMINAL_TEST_SKIP_E2B_RESET=1 \
             -e TERMINAL_ALLOWED_EMAILS=ci@example.test \
             -e TERMINAL_SIGN_IN_CODE=ci-sign-in-code \
             -e TERMINAL_SESSION_SECRET=ci-session-secret-0123456789abcdef \

@@ -20,12 +20,10 @@ import {
 } from './runtime'
 import { SANDBOX_LIMIT_MESSAGES } from './sandbox-limits'
 import { MAX_SESSIONS } from './session-config'
+import { SHUTDOWN_TIMEOUT_MS, SESSION_TTL_MS, START_TIMEOUT_MS } from './timeouts'
 
 export { DEFAULT_MAX_SESSIONS, MAX_SESSIONS, parseMaxSessions } from './session-config'
-
-export const SESSION_TTL_MS = 15 * 60 * 1000
-export const START_TIMEOUT_MS = 60 * 1000
-export const SHUTDOWN_TIMEOUT_MS = 10 * 1000
+export { SHUTDOWN_TIMEOUT_MS, SESSION_TTL_MS, START_TIMEOUT_MS } from './timeouts'
 const DISCONNECT_GRACE_MS = 60 * 1000
 const MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 const MAX_INPUT_BYTES = 64 * 1024
@@ -87,6 +85,7 @@ export type SessionManagerOptions = {
   maxPendingOutputBytes?: number
   audit?: AuditLog
   metrics?: Metrics
+  now?: () => number
 }
 
 export class SessionManager {
@@ -97,11 +96,13 @@ export class SessionManager {
   private sweeper: ReturnType<typeof setInterval> | null = null
   private shuttingDown = false
   private shutdownPromise: Promise<void> | null = null
+  private _shutdownTimedOut = false
   private readonly startTimeoutMs: number
   private readonly shutdownTimeoutMs: number
   private readonly maxPendingOutputBytes: number
   private readonly audit: AuditLog
   private readonly metrics: Metrics
+  private readonly now: () => number
 
   constructor(
     private readonly runtime: ContainerRuntime = createContainerRuntime(),
@@ -114,6 +115,12 @@ export class SessionManager {
     this.maxPendingOutputBytes = options.maxPendingOutputBytes ?? MAX_OUTPUT_BYTES
     this.audit = options.audit ?? auditLog
     this.metrics = options.metrics ?? operatorMetrics
+    this.now = options.now ?? (() => Date.now())
+  }
+
+  /** True when shutdown returned at its deadline before all cleanup finished. */
+  get shutdownTimedOut(): boolean {
+    return this._shutdownTimedOut
   }
 
   count(): number {
@@ -219,7 +226,7 @@ export class SessionManager {
       workspaceId,
       userKey,
       ip,
-      startedAt: Date.now(),
+      startedAt: this.now(),
       closed: false,
       cancelMessage: null,
       done,
@@ -376,7 +383,7 @@ export class SessionManager {
     }
     this.finishPending(id, pending)
 
-    const startedAt = Date.now()
+    const startedAt = this.now()
     const active: Session = {
       id,
       workspaceId,
@@ -428,7 +435,7 @@ export class SessionManager {
     const session = this.sessions.get(id)
     if (session && session.socket === ws) {
       session.socket = null
-      session.idleSince = Date.now()
+      session.idleSince = this.now()
     }
   }
 
@@ -544,18 +551,25 @@ export class SessionManager {
       ...pending,
       ...cleanup,
     ])
+    this._shutdownTimedOut = false
     this.shutdownPromise = new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, this.shutdownTimeoutMs)
-      void work.then(
-        () => {
-          clearTimeout(timer)
-          resolve()
-        },
-        () => {
-          clearTimeout(timer)
-          resolve()
-        },
-      )
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const finish = () => {
+        if (settled) return
+        settled = true
+        if (timer !== null) clearTimeout(timer)
+        resolve()
+      }
+      timer = setTimeout(() => {
+        if (settled) return
+        this._shutdownTimedOut = true
+        console.error(
+          `Shutdown timed out after ${this.shutdownTimeoutMs} ms with session cleanup still running. Some workspace files may not be saved.`,
+        )
+        finish()
+      }, this.shutdownTimeoutMs)
+      void work.then(finish, finish)
     })
     return this.shutdownPromise
   }
@@ -574,7 +588,7 @@ export class SessionManager {
       pending.timer = null
     }
     pending.abort.abort()
-    const durationMs = Math.max(0, Date.now() - pending.startedAt)
+    const durationMs = Math.max(0, this.now() - pending.startedAt)
     if (options.limit) {
       this.recordLimitStop(
         pending.id,
@@ -667,7 +681,7 @@ export class SessionManager {
   private onExit(session: Session, code: number): void {
     if (session.done) return
     session.finished = true
-    const durationMs = Math.max(0, Date.now() - session.startedAt)
+    const durationMs = Math.max(0, this.now() - session.startedAt)
     const socket = session.socket
     session.socket = null
     session.done = (async () => {
@@ -696,7 +710,7 @@ export class SessionManager {
   ): Promise<void> {
     if (session.done) return session.done
     session.finished = true
-    const durationMs = Math.max(0, Date.now() - session.startedAt)
+    const durationMs = Math.max(0, this.now() - session.startedAt)
     const socket = session.socket
     session.socket = null
     session.done = (async () => {
@@ -803,7 +817,7 @@ export class SessionManager {
       : `${message} Your files in /root are saved.`
   }
 
-  private sweep(now = Date.now()): void {
+  private sweep(now = this.now()): void {
     const pruned = this.limiter.prune(now)
     if (pruned instanceof Promise) void pruned.catch(() => {})
     for (const session of [...this.sessions.values()]) {

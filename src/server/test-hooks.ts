@@ -91,6 +91,11 @@ export function testPauseSandboxAfterAttach(
   )
 }
 
+/** Skips managed startup reclamation for image smoke tests with a fake E2B key. */
+export function testSkipE2BReset(): boolean {
+  return process.env.TERMINAL_TEST_SKIP_E2B_RESET === '1'
+}
+
 /** Throws inside a request for the configured pathname, for error fallback tests. */
 export function testThrowOnRequest(pathname: string): void {
   const target = process.env.TERMINAL_TEST_THROW_REQUEST_PATH?.trim()

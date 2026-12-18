@@ -44,7 +44,7 @@ import {
   SESSION_TTL_MS,
   SessionManager,
 } from './session'
-import { testThrowOnRequest } from './test-hooks'
+import { testSkipE2BReset, testThrowOnRequest } from './test-hooks'
 import { MAX_UPLOAD_BODY_BYTES, readBodyLimited, saveUploads } from './upload'
 import {
   measureUsage,
@@ -71,7 +71,7 @@ const auth = new AllowlistAuth()
 const localOpen =
   runtime.name === 'local' && (!auth.configured() || process.env.TERMINAL_LOCAL_OPEN === '1')
 const listen = resolveListenHost(process.env, localOpen)
-await manager.reset()
+if (runtime.name !== 'managed' || !testSkipE2BReset()) await manager.reset()
 await pruneWorkspaces()
 manager.startSweeper()
 const WORKSPACE_CLEANUP_MS = 60 * 60 * 1000
@@ -842,7 +842,7 @@ async function shutdown(): Promise<void> {
   clearInterval(rateLimitCleanup)
   await manager.shutdown()
   server.stop(true)
-  process.exit(0)
+  process.exit(manager.shutdownTimedOut ? 1 : 0)
 }
 process.on('SIGINT', () => void shutdown())
 process.on('SIGTERM', () => void shutdown())

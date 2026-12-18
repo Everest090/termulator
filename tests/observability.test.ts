@@ -500,6 +500,35 @@ test('health reports an unwritable workspace store and session limits return JSO
   }
 })
 
+test('managed server health works when the container smoke check skips E2B reset', async () => {
+  const server = await startTestServer('managed-smoke-', {
+    CONTAINER_RUNTIME: 'managed',
+    E2B_API_KEY: 'ci-test-key',
+    E2B_API_URL: 'http://127.0.0.1:9',
+    TERMINAL_TEST_SKIP_E2B_RESET: '1',
+  })
+  try {
+    const healthResponse = await fetch(`${server.base}/api/health`)
+    expect(healthResponse.status).toBe(200)
+    expect(await healthResponse.json()).toMatchObject({
+      ok: true,
+      containerImageReady: true,
+      workspaceStoreReady: true,
+      runtime: 'managed',
+      authConfigured: true,
+      signInRequired: true,
+    })
+    const meResponse = await fetch(`${server.base}/api/auth/me`)
+    expect(meResponse.status).toBe(200)
+    expect(await meResponse.json()).toEqual({
+      configured: true,
+      signedIn: false,
+    })
+  } finally {
+    await server.stop()
+  }
+})
+
 async function startTestServer(
   prefix: string,
   envOverrides: Record<string, string> = {},

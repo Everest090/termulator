@@ -706,11 +706,20 @@ test('shutdown returns at its deadline when a start is hung', async () => {
   const ws = new FakeSocket()
   const attaching = manager.attach(sid(1), wid(1), '203.0.113.40', ws, 'alice@example.test')
 
+  const errors: unknown[][] = []
+  const originalError = console.error
+  console.error = (...args: unknown[]) => {
+    errors.push(args)
+  }
   const result = await Promise.race([
     manager.shutdown().then(() => 'done'),
     sleep(500).then(() => 'timeout'),
-  ])
+  ]).finally(() => {
+    console.error = originalError
+  })
   expect(result).toBe('done')
+  expect(manager.shutdownTimedOut).toBe(true)
+  expect(String(errors[0]?.[0])).toContain('Shutdown timed out')
   expect(runtime.lastStartOptions?.signal?.aborted).toBe(true)
 
   // The late start result still stops its container and frees the slot.

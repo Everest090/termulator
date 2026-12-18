@@ -25,6 +25,9 @@ bun run test       # end-to-end check of a real terminal session
 builds the client and runs the focused server tests. It does not download the
 container image or run the container end-to-end tests.
 
+With `bun run dev` running, `curl http://127.0.0.1:3000/api/health` must return
+HTTP 200 with `"ok": true`.
+
 To deploy with the managed E2B runtime, see [DEPLOY.md](DEPLOY.md). The repo
 includes a production `Dockerfile` and `.dockerignore`.
 
@@ -58,8 +61,9 @@ and a terminal session through the app server.
 The auth test checks the email allowlist, signed cookies, sign-out, sign-in
 failure rate limits, API rate limits, shared rate limit state, open local
 development and the closed managed runtime. The e2e test starts two servers on
-one workspace store and checks that they share live session slots, the global
-session limit, API request limits and sign-in failure limits. The race test
+one workspace store and checks that their shared limit store enforces live
+session slots, the global session limit, API request limits and sign-in
+failure limits. The race test
 checks HTTP pending-start cancellation on
 sign-out, sign-in and session end, plus lock contention for upload, download,
 usage, save, prune and server shutdown. The sandbox-cgroup test checks cgroup
@@ -151,8 +155,8 @@ shared use.
   workspace store.
 - `src/server/limits.ts` — per-account and per-IP live session limits, start
   rate limits, sign-in failure limits, HTTP API rate limits, plus client IP
-  selection. Server processes that use the same workspace store share these
-  counts through `.limits/state.json` under the workspace lock.
+  selection. These counts live in `.limits/state.json` in the workspace store
+  under the workspace lock, so a restart keeps its limits.
 - `src/server/audit.ts` — JSON-line audit events for sessions, limit stops,
   workspace prune removals and sign-in failures.
 - `src/server/metrics.ts` — in-memory counters for the same events, served at
@@ -163,10 +167,10 @@ shared use.
 - `src/server/workspace-lock.ts` — one lock per workspace ID and workspace
   store folder. It uses an in-process queue plus a lock entry inside the store.
   Upload, download, usage, stop/save, cleanup and prune work for the same
-  workspace run one at a time, across server processes too. Work for other
-  workspaces does not wait.
-- `src/server/workspace-store.ts` — picks the saved workspace folder, shared by
-  server processes that set the same `TERMINAL_WORKSPACES_DIR`.
+  workspace run one at a time. The lock entry also guards against a leftover
+  process after a restart. Work for other workspaces does not wait.
+- `src/server/workspace-store.ts` — picks the saved workspace folder. Run one
+  app server instance on that folder.
 - `src/server/container.ts` — low-level local helpers: builds the `unshare`
   command, tracks instance folders, and stops stale launchers.
 - `scripts/setup-rootfs.sh` — downloads the base image, installs `python3`,
@@ -204,7 +208,7 @@ The server enforces these limits:
 - A session stops 60 seconds after the browser disconnects.
 - A pending sandbox start stops after 60 seconds if it is not ready. It releases its slot at once and stops any sandbox that finishes later.
 - A session stops when its total output passes 64 MB. Output sent before the session is ready counts toward this limit.
-- On server shutdown, the server rejects new terminal connections, cancels pending starts, and waits up to 10 seconds for active and starting sessions to stop.
+- On server shutdown, the server rejects new terminal connections, cancels pending starts, and waits up to 70 seconds for active and starting sessions to stop and save files. If that deadline is reached, it logs an error and exits with status 1.
 - The server allows 10 live sessions at once by default. Set
   `TERMINAL_MAX_SESSIONS` to a positive whole number to change this.
 - One signed-in email can have 1 live session, and one IP address can have 2
@@ -215,13 +219,13 @@ The server enforces these limits:
   minutes.
 - Signed-in HTTP API requests are limited to 60 per account and 120 per IP
   address in 60 seconds.
-- These limits apply to all server processes that use the same workspace
-  store. They keep live session slots, start counts, sign-in failures and API
-  request counts in `<workspace store>/.limits/state.json`, and every change
-  runs under the store lock. A live slot left by a server on the same host is
-  cleared at once after the process stops. A slot from another host expires
-  after 16 minutes without a check-in from its server. Servers with different
-  workspace stores keep separate limits.
+- The shared limit store keeps live session slots, start counts, sign-in
+  failures and API request counts in `<workspace store>/.limits/state.json`,
+  and every change runs under the store lock. A live slot left by a server on
+  the same host is cleared at once after the process stops. A slot from
+  another host expires after 16 minutes without a check-in from its server.
+  Limit sharing does not make live terminal sessions or WebSocket tokens work
+  across server processes; run one server instance per deployment.
 - The app requires sign-in with an email allowlist and a shared sign-in code
   on the managed runtime and when sign-in is configured. There is no public
   anonymous access. Local development on the local runtime can run open. See
@@ -332,8 +336,10 @@ methods:
 - `stop()` on the handle — stop the sandbox. Both backends save workspace
   files before the sandbox is removed. It is safe to call more than once and
   returns the same result.
-- `reset()` — save and remove sandboxes left by an earlier server run, when
-  the backend supports it.
+- `reset()` — remove sandboxes left by an earlier server run. The local
+  backend saves and removes its leftover containers. The managed backend lists
+  and kills every E2B sandbox tagged `app=coding-terminal`, then fails startup
+  if any tagged sandbox cannot be reclaimed.
 - `savedHomeDir(workspaceId)` — local saved folder for workspace downloads,
   or `null` when no saved copy exists.
 
@@ -347,9 +353,13 @@ The sandbox interface has two implementations:
   The creator sets `allowInternetAccess: false` and
   `network.allowPublicTraffic: false`, so the sandbox has no outbound internet
   and no public traffic. It needs sign-in to E2B: set `E2B_API_KEY` on the
-  server. `E2B_TEMPLATE` selects the sandbox template if set. The sandbox
-  lifetime follows the 15 minute session limit, so a sandbox left by a server
-  crash ends at that limit.
+  server. `E2B_TEMPLATE` selects the sandbox template if set. Each create
+  includes 60 seconds of startup headroom plus 60 seconds of stop/save
+  headroom. After restore and PTY setup, the runtime resets the sandbox
+  timeout to the full session limit plus 60 seconds so the final workspace
+  save can finish at the 15 minute boundary. A sandbox left by a server crash
+  ends at that extended limit, and the next server start kills any tagged
+  sandbox that is still running.
 
 `createContainerRuntime()` picks the backend from `CONTAINER_RUNTIME`. The
 default is `local`. Use `CONTAINER_RUNTIME=managed` (or `e2b`) for the managed
@@ -362,9 +372,10 @@ When a managed session stops, the server copies `/root` into the workspace
 store with the same snapshot and limit checks as the local path.
 The next session for that account restores the saved files into the new
 sandbox. A managed workspace with no live session and no saved copy returns a
-message to start a session first. Set the same `TERMINAL_WORKSPACES_DIR` on
-servers that share a workspace folder. Sign-in and limits apply to both
-runtime paths.
+message to start a session first. Run one server instance for a deployment:
+live sessions, upload/download tokens and the WebSocket token key are held in
+memory per process, so a second instance cannot see or stop the first
+instance's sessions. Sign-in and limits apply to both runtime paths.
 
 ### Real E2B tests
 
@@ -380,13 +391,14 @@ bun run test:e2b
 
 The runtime test creates real E2B sandboxes and checks that outbound network
 access is blocked, file upload and zip download work, a saved workspace
-restores in a new sandbox, and a sandbox left by a simulated server crash ends
-at its timeout without changing the last saved workspace. The server test
-signs in, opens a terminal over WebSocket, runs a shell command, checks the
-output, ends the session, and checks the saved file and cleanup. The tests
-kill every sandbox they create when they exit. `E2B_SMOKE_CRASH_TIMEOUT_MS`
-sets how long the crash sandbox lives (default `60000`, minimum `10000`). The
-test waits for that timeout plus one minute.
+restores in a new sandbox, a sandbox left by a simulated server crash ends
+at its timeout without changing the last saved workspace, and `reset()`
+reclaims a tagged orphan sandbox. The server test signs in, opens a terminal
+over WebSocket, runs a shell command, checks the output, ends the session, and
+checks the saved file and cleanup. The tests kill every sandbox they create
+when they exit. `E2B_SMOKE_CRASH_TIMEOUT_MS` sets the crash session timeout
+(default `60000`, minimum `10000`). The sandbox lives that long plus the
+60 second stop/save headroom, and the test waits for it to end.
 
 ### Sign-in allowlist
 
@@ -399,6 +411,8 @@ the server environment):
   non-loopback address, such as `0.0.0.0`, only as an explicit override when
   you mean to allow access from other machines. On a closed server the
   default is `0.0.0.0`.
+- `PORT` — port for the HTTP server. The default is `3000`. Must be a whole
+  number from `1` to `65535`.
 - `TERMINAL_ALLOWED_EMAILS` — comma-separated email addresses that may sign
   in. Matching ignores case and surrounding spaces.
 - `TERMINAL_SIGN_IN_CODE` — shared sign-in code. Use a long random value.
@@ -411,9 +425,9 @@ the server environment):
   on the managed runtime.
 - `TERMINAL_MAX_SESSIONS` — maximum live sessions on the whole server. The
   default is `10`. Must be a positive whole number.
-- `TERMINAL_WORKSPACES_DIR` — folder for the shared workspace store. Set the
-  same path on server processes that share saved files. The default is
-  `.runtime/workspaces` under the project.
+- `TERMINAL_WORKSPACES_DIR` — folder for the persistent workspace store. Use
+  one server instance for this folder. The default is `.runtime/workspaces`
+  under the project.
 - `TERMINAL_AUDIT_LOG` — optional file for audit events, one JSON object per
   line. When it is not set, or set to `-`, audit events go to stdout.
 
@@ -509,14 +523,14 @@ Operators can diagnose abuse and capacity from audit events and counters:
   workspace prune removals by reason with bytes removed, and sign-in failures
   by reason.
   Counters have fixed labels and do not include emails or IPs. Like
-  `/api/health`, this route needs no cookie. Set `TERMINAL_METRICS_TOKEN` to
-  require an `Authorization: Bearer <token>` header, or restrict it at a
-  reverse proxy if needed.
+  `/api/health`, this route needs no cookie. When `TERMINAL_METRICS_TOKEN` is
+  unset, anyone who can reach the server can read `/api/metrics`. Set it to a
+  long random value to require `Authorization: Bearer <token>`; requests with
+  no token or a wrong token get 401. Keep the route behind the reverse proxy
+  as well.
 
 The audit events are built in `src/server/audit.ts` and the counters live in
 `src/server/metrics.ts`. A server restart starts the counters again at zero.
-Shared audit logs collect events from each server process that uses the same
-file.
 
 ## Tools inside the container
 
@@ -601,26 +615,29 @@ to make the first sandbox use the CPU fallback. Set
 after quota creation. Set `TERMINAL_TEST_SANDBOX_PAUSE_AFTER_QUOTA=1` to make
 a local sandbox start wait after quota creation until it is cancelled. Set
 `TERMINAL_TEST_SANDBOX_PAUSE_AFTER_ATTACH=1` to make a local sandbox start
-wait after the process is attached to its cgroup until it is cancelled. Set
-`TERMINAL_TEST_REQUIRE_SANDBOX_CGROUP=1` to make the real cgroup tests fail
-instead of skip when cgroup mode is unavailable. All test-only environment
-settings live in `src/server/test-hooks.ts`. The end-to-end tests use these settings
+wait after the process is attached to its cgroup until it is cancelled. Set `TERMINAL_TEST_REQUIRE_SANDBOX_CGROUP=1` to make the real cgroup tests fail
+instead of skip when cgroup mode is unavailable. The container smoke test sets
+`TERMINAL_TEST_SKIP_E2B_RESET=1` to skip managed startup reclamation because
+its fake E2B key cannot pass real reclamation. All test-only environment
+settings live in
+`src/server/test-hooks.ts`. The end-to-end tests use these settings
 and the cgroup switch to test the fallback paths, the CPU limit stop message,
 and the saved `/root` files. On a Linux host that can
 write cgroup v2 with the memory and CPU controllers, the real cgroup tests
 also run memory, CPU bandwidth, and total CPU time enforcement checks. The CPU
 bandwidth test also needs at least two CPUs. Other hosts skip those tests.
 
-Set `TERMINAL_WORKSPACES_DIR` to use one workspace store from more than one
-server process. All processes must use the same folder. Lock entries live in a
-`.locks` folder inside the store. Each lock is a folder with one owner file
-named by a unique token, so one process can remove a dead owner without
-deleting a newer live lock. A process waits for another process that holds the
-same workspace lock. A stale lock from a dead process on the same host is
-removed. A lock on another host expires 15 minutes after it was created.
-Overlapping server processes also keep leftover instance folders that
-belong to another live server process, so a restart does not remove a running
-session or race its saved files.
+Set `TERMINAL_WORKSPACES_DIR` to choose the workspace store for the server
+instance. Run one app server instance per deployment. Live sessions,
+upload/download tokens and the WebSocket signing key are kept in memory in one
+process, so a second instance cannot share them.
+
+Lock entries live in a `.locks` folder inside the store. Each lock is a folder
+with one owner file named by a unique token, so a stale lock can be removed
+without deleting a live lock. A stale lock from a stopped process on the same
+host is removed. A lock on another host expires 15 minutes after it was
+created. The store also keeps leftover instance folders for local recovery.
+Tests use two processes against one store only to check the shared limit store.
 
 ## Upload and download files
 

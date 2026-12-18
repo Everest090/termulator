@@ -51,6 +51,8 @@ function startServer(port: number, tempRoot: string) {
       PORT: String(port),
       TERMINAL_INSTANCES_DIR: join(tempRoot, 'instances'),
       TERMINAL_WORKSPACES_DIR: join(tempRoot, 'workspaces'),
+      // This hook must only skip managed reclamation, never local crash recovery.
+      TERMINAL_TEST_SKIP_E2B_RESET: '1',
     },
     stdout: 'ignore',
     stderr: 'ignore',

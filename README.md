@@ -272,13 +272,15 @@ shell uses an EXIT trap for `exit`, `command exit`, EOF (Ctrl-D), and removing
 or changing aliases. Non-interactive shells do not read `ENV`, so `/bin/sh`
 wraps `-c` command forms, including combined flags such as `-ec`, script files,
 and stdin scripts such as `sh -s` or `sh < script.sh`. It loads an `exit` alias
-that writes the marker; script failures and limit hits stay unmarked for the
-probes. This covers a shell replaced with `exec`, such as
-`exec /bin/sh -ec 'exit 2'` or `exec /bin/sh script.sh`. A program started
-with `exec` that exits without a shell exit builtin, such as `exec false`,
-still stays classified by the active limit probes. Non-interactive `command
-exit`, `/bin/ash`, and direct `/bin/busybox sh` calls still skip the wrapper
-marker.
+and a `command` alias that write the marker, so `command exit N` also writes
+it; script failures and limit hits stay unmarked for the probes. This covers
+a shell replaced with `exec`, such as `exec /bin/sh -ec 'exit 2'` or
+`exec /bin/sh script.sh`. A program started with `exec` that exits without a
+shell exit builtin, such as `exec false`, still stays classified by the active
+limit probes. Non-interactive `/bin/ash` and direct `/bin/busybox sh` calls
+still skip the wrapper marker. A non-interactive script can also skip it with
+`unalias exit` or `unalias command`. An `exit` in a subshell writes the marker
+before the main shell exits, so a later limit hit can look deliberate.
 
 The base image is stored once on host disk (about 115 MB) and mounted as a
 shared read-only lower layer when overlayfs is allowed in the sandbox user

@@ -60,10 +60,10 @@ mount --bind "$LIMIT_FLAGS" "$ROOT/.limit-flags" 2>/dev/null || true
 # A normal shell exit writes this host file. The interactive shell uses an
 # EXIT trap for exit, command exit, EOF (Ctrl-D), and unalias. Non-interactive
 # shells do not read ENV, so /bin/sh wraps command strings, script files and
-# stdin scripts and loads an exit alias that writes the same marker only when
-# the shell calls `exit`. The wrapper then skips limit probes, so a deliberate
-# shell exit keeps the generic exit message even when a disk or process limit
-# is active.
+# stdin scripts and loads exit and command aliases that write the same marker
+# only when the shell calls `exit` or `command exit`. The wrapper then skips
+# limit probes, so a deliberate shell exit keeps the generic exit message even
+# when a disk or process limit is active.
 EXPLICIT_EXIT="$INSTANCE/explicit-exit"
 : > "$EXPLICIT_EXIT"
 : > "$ROOT/.coding-terminal-explicit-exit"
@@ -71,13 +71,24 @@ mount --bind "$EXPLICIT_EXIT" "$ROOT/.coding-terminal-explicit-exit" 2>/dev/null
 cat > "$ROOT/.coding-terminal-shell-env" <<'ENVEOF'
 ct_exit() {
   st=$?
-  echo explicit > /.coding-terminal-explicit-exit
-  if [ "$#" -gt 0 ]; then command exit "$@"; fi
-  command exit "$st"
+  echo explicit 2>/dev/null > /.coding-terminal-explicit-exit || :
+  if [ "$#" -gt 0 ]; then \command exit "$@"; fi
+  \command exit "$st"
+}
+ct_command() {
+  st=$?
+  if [ "${1:-}" != exit ]; then
+    \command "$@"
+    return
+  fi
+  shift
+  if [ "$#" -eq 0 ]; then set -- "$st"; fi
+  ct_exit "$@"
 }
 alias exit=ct_exit
 case $- in
-  *i*) trap 'echo explicit > /.coding-terminal-explicit-exit' 0 ;;
+  *i*) trap 'echo explicit 2>/dev/null > /.coding-terminal-explicit-exit || :' 0 ;;
+  *) alias command=ct_command ;;
 esac
 ENVEOF
 chmod 644 "$ROOT/.coding-terminal-shell-env"

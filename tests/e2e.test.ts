@@ -1401,6 +1401,13 @@ test('deliberate exit with a full disk or full process table shows the generic e
       'full disk piped stdin script',
       `exec /bin/busybox sh -c "echo 'exit 2' | /bin/sh"`,
     )
+    await runCase(
+      fillDisk,
+      'DISK-FULL',
+      2,
+      'full disk non-interactive command exit',
+      "exec /bin/sh -c 'command exit 2'",
+    )
   } finally {
     for (const socket of sockets) socket.close()
     for (const server of servers) {

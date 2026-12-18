@@ -207,12 +207,12 @@ test.skipIf(!requireCgroup && !cpuCgroupCapable)(
       socket.ws.send(
         JSON.stringify({
           type: 'input',
-          data: `start=$(date +%s); for i in 1 2 3 4; do (python3 -c 'import time; s=time.process_time(); exec("while time.process_time()-s<1: pass")' && echo "CPU-DONE-$i") & done; wait; end=$(date +%s); echo "CPU-WALL-$((end-start))"; echo "${tag}-END"\r`,
+          data: `T=${tag}; start=$(date +%s); for i in 1 2 3 4; do (python3 -c 'import time; s=time.process_time(); exec("while time.process_time()-s<1: pass")' && echo "CPU-DONE-$i") & done; wait; end=$(date +%s); echo "CPU-WALL-$((end-start))"; echo "CPU-$T-END"\r`,
         }),
       )
       await waitFor(
         'real cgroup CPU command',
-        () => socket.output().includes(`${tag}-END`),
+        () => socket.output().includes(`CPU-${tag}-END`),
         30_000,
       )
       const output = socket.output()
@@ -337,7 +337,7 @@ test.skipIf(!requireCgroup && !cpuQuotaCapable)(
       reopened.ws.send(
         JSON.stringify({
           type: 'input',
-          data: `cat /root/cpu-cap.txt; echo REOPEN-${marker}-END\r`,
+          data: `cat /root/cpu-cap.txt; echo "REOPEN-$(cat /root/cpu-cap.txt)-END"\r`,
         }),
       )
       await waitFor(

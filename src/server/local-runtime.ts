@@ -164,7 +164,10 @@ export class LocalContainerRuntime implements ContainerRuntime {
       removeInstance(sessionId)
       throw error
     }
-    if (signal?.aborted) {
+    if (
+      signal?.aborted ||
+      process.env.TERMINAL_TEST_SANDBOX_ABORT_AFTER_QUOTA === '1'
+    ) {
       try {
         proc.kill('SIGKILL')
       } catch {}

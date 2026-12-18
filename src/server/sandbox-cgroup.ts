@@ -216,9 +216,9 @@ export class SandboxMemoryQuotaManager {
         )
         cpu = true
       } catch {
-        // Keep the memory cgroup. CPU falls back to the host watchdog.
+        // Keep the memory cgroup. CPU falls back to the host watchdog for this
+        // sandbox only. Later sandboxes still try the CPU cgroup.
         cpu = false
-        this.resolved = { ...info, cpu: false }
       }
     }
     if (!memory && !cpu) {
@@ -248,15 +248,18 @@ export class SandboxMemoryQuotaManager {
 }
 
 function testQuotaOptions(): SandboxMemoryQuotaOptions {
-  if (process.env.TERMINAL_TEST_SANDBOX_MEMORY_CGROUP_FAIL_ONCE !== '1') {
-    return {}
-  }
-  let remaining = 1
+  let failMemory = process.env.TERMINAL_TEST_SANDBOX_MEMORY_CGROUP_FAIL_ONCE === '1'
+  let failCpu = process.env.TERMINAL_TEST_SANDBOX_CPU_CGROUP_FAIL_ONCE === '1'
+  if (!failMemory && !failCpu) return {}
   return {
     writeFile(path, data) {
-      if (remaining > 0 && path.endsWith('memory.oom.group')) {
-        remaining -= 1
+      if (failMemory && path.endsWith('memory.oom.group')) {
+        failMemory = false
         throw new Error('Test memory quota failure')
+      }
+      if (failCpu && path.endsWith('cpu.max')) {
+        failCpu = false
+        throw new Error('Test CPU quota failure')
       }
       writeFileSync(path, data)
     },

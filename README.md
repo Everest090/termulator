@@ -589,9 +589,12 @@ until a later sandbox uses cgroups again. Set
 the host watchdogs. For tests, set `TERMINAL_TEST_SANDBOX_CPU_SECONDS` to
 lower the total CPU time cap. Set
 `TERMINAL_TEST_SANDBOX_MEMORY_CGROUP_FAIL_ONCE=1` to make the first sandbox
-use the memory fallback. Set `TERMINAL_TEST_SANDBOX_FAIL_AFTER_QUOTA=1` to
-make a local sandbox start fail after quota creation. The end-to-end tests
-use these settings and the cgroup switch to test the fallback paths, the CPU
+use the memory fallback. Set `TERMINAL_TEST_SANDBOX_CPU_CGROUP_FAIL_ONCE=1`
+to make the first sandbox use the CPU fallback. Set
+`TERMINAL_TEST_SANDBOX_FAIL_AFTER_QUOTA=1` to make a local sandbox start fail
+after quota creation. Set `TERMINAL_TEST_SANDBOX_ABORT_AFTER_QUOTA=1` to make
+a local sandbox start abort after quota creation. The end-to-end tests use
+these settings and the cgroup switch to test the fallback paths, the CPU
 limit stop message, and the saved `/root` files.
 
 Set `TERMINAL_WORKSPACES_DIR` to use one workspace store from more than one

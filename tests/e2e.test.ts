@@ -884,14 +884,14 @@ test('quota fallback matches ready and health, then a later sandbox restores cgr
   }
 })
 
-test('failed local sandbox start clears the reported quota mode', async () => {
+test('CPU quota fallback matches ready status and health', async () => {
   if (!rootfsReady()) {
     throw new Error(
       'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
     )
   }
 
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-quota-start-failure-'))
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-cpu-quota-fallback-'))
   const workspacesDir = join(tempRoot, 'workspaces')
   const cgroupDir = makeFakeCgroupDir(tempRoot)
   const servers: SharedServer[] = []
@@ -900,12 +900,86 @@ test('failed local sandbox start clears the reported quota mode', async () => {
     const server = await startSharedStoreServer(
       tempRoot,
       workspacesDir,
-      'quota-start-failure',
+      'cpu-quota-fallback',
       servers,
       {
         TERMINAL_DISABLE_SANDBOX_CGROUPS: '0',
         TERMINAL_SANDBOX_CGROUP_DIR: cgroupDir,
-        TERMINAL_TEST_SANDBOX_FAIL_AFTER_QUOTA: '1',
+        TERMINAL_TEST_SANDBOX_CPU_CGROUP_FAIL_ONCE: '1',
+      },
+    )
+    const getHealth = async () =>
+      (await (await fetch(`${server.base}/api/health`)).json()) as {
+        sandboxMemoryQuota: string
+        sandboxCpuQuota: string
+      }
+    expect(await getHealth()).toMatchObject({
+      sandboxMemoryQuota: 'cgroup',
+      sandboxCpuQuota: 'cgroup',
+    })
+
+    const openAndCheck = async (memoryQuota: string, cpuQuota: string) => {
+      const socket = await openAliceSession(server, sockets)
+      const ready = socket.controls.find(
+        (m): m is Extract<ServerMessage, { type: 'ready' }> => m.type === 'ready',
+      )
+      if (!ready) throw new Error('Ready status message was not sent')
+      expect(ready).toEqual(
+        expect.objectContaining({
+          type: 'ready',
+          sandboxMemoryQuota: memoryQuota,
+          sandboxCpuQuota: cpuQuota,
+        }),
+      )
+      expect(await getHealth()).toMatchObject({
+        sandboxMemoryQuota: ready.sandboxMemoryQuota,
+        sandboxCpuQuota: ready.sandboxCpuQuota,
+      })
+      return socket
+    }
+
+    const fallback = await openAndCheck('cgroup', 'per-process')
+    fallback.ws.send(JSON.stringify({ type: 'input', data: 'exit 0\r' }))
+    await waitForGenericExit(fallback, 'CPU fallback session', 0)
+
+    await openAndCheck('cgroup', 'cgroup')
+  } finally {
+    for (const socket of sockets) socket.close()
+    for (const server of servers) {
+      try {
+        server.proc.kill('SIGKILL')
+      } catch {}
+      await server.proc.exited
+    }
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
+})
+
+async function expectStartClearsQuota(
+  name: string,
+  testEnv: Record<string, string>,
+): Promise<void> {
+  if (!rootfsReady()) {
+    throw new Error(
+      'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
+    )
+  }
+
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', `e2e-${name}-`))
+  const workspacesDir = join(tempRoot, 'workspaces')
+  const cgroupDir = makeFakeCgroupDir(tempRoot)
+  const servers: SharedServer[] = []
+  const sockets: TerminalSocket[] = []
+  try {
+    const server = await startSharedStoreServer(
+      tempRoot,
+      workspacesDir,
+      name,
+      servers,
+      {
+        TERMINAL_DISABLE_SANDBOX_CGROUPS: '0',
+        TERMINAL_SANDBOX_CGROUP_DIR: cgroupDir,
+        ...testEnv,
       },
     )
     const getHealth = async () =>
@@ -940,7 +1014,19 @@ test('failed local sandbox start clears the reported quota mode', async () => {
     }
     rmSync(tempRoot, { recursive: true, force: true })
   }
-})
+}
+
+test('failed local sandbox start clears the reported quota mode', () =>
+  expectStartClearsQuota('quota-start-failure', {
+    TERMINAL_TEST_SANDBOX_FAIL_AFTER_QUOTA: '1',
+  }),
+)
+
+test('aborted local sandbox start clears the reported quota mode', () =>
+  expectStartClearsQuota('quota-start-abort', {
+    TERMINAL_TEST_SANDBOX_ABORT_AFTER_QUOTA: '1',
+  }),
+)
 
 test('two servers share live session limits and rate limits', async () => {
   if (!rootfsReady()) {

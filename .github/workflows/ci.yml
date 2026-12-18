@@ -91,3 +91,23 @@ jobs:
             sleep 2
           done
           test "$status" = "healthy"
+          docker logs coding-terminal-ci > /tmp/container.log 2>&1
+          grep -Fq 'Coding terminal server listening on http://localhost:3000 (runtime: managed)' /tmp/container.log
+          if grep -Fq 'Sign-in is not configured.' /tmp/container.log; then
+            echo 'Found missing sign-in warning in startup log' >&2
+            exit 1
+          fi
+          if grep -Fq 'Managed sandboxes need sign-in.' /tmp/container.log; then
+            echo 'Found missing E2B key warning in startup log' >&2
+            exit 1
+          fi
+          test "$(docker exec coding-terminal-ci id -u)" = "1000"
+          test "$(docker exec coding-terminal-ci id -un)" = "bun"
+          docker exec coding-terminal-ci sh -eu -c '
+            probe=/data/workspaces/.ci-write-check
+            printf "%s\n" ci-write-ok > "$probe"
+            grep -Fxq ci-write-ok "$probe"
+            rm -f "$probe"
+          '
+          curl -fsS http://127.0.0.1:3000/ > /tmp/page.html
+          grep -Fq '<title>Coding Terminal</title>' /tmp/page.html

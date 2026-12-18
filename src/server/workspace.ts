@@ -9,14 +9,15 @@ import {
   readFileSync,
   readlinkSync,
   renameSync,
-  rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
 import { auditLog, type AuditLog, type PruneRemovalReason } from './audit'
 import { operatorMetrics, type Metrics } from './metrics'
 import { PinnedDir, readFdLimited } from './pinned-dir'
+import { removeTree } from './remove-tree'
 import { withWorkspaceLock } from './workspace-lock'
 import { defaultWorkspacesDir } from './workspace-store'
 
@@ -71,8 +72,9 @@ export function measurePinnedHome(
 }
 
 function measureDir(dir: PinnedDir, totals: Totals): void {
-  for (const name of dir.list()) {
+  for (const entry of dir.listEntries()) {
     countEntry(totals)
+    const name = entry.name ?? entry.raw
     const stat = dir.lstat(name)
     if (stat.isDirectory()) {
       const child = dir.openChildDir(name)
@@ -122,13 +124,14 @@ export function measureUsage(homeDir: string): WorkspaceUsage | null {
 }
 
 function scanUsage(dir: PinnedDir, usage: WorkspaceUsage): void {
-  for (const name of dir.list()) {
+  for (const entry of dir.listEntries()) {
     if (usage.overBytes || usage.overEntries) return
     usage.entries += 1
     if (usage.entries > WORKSPACE_MAX_ENTRIES) {
       usage.overEntries = true
       return
     }
+    const name = entry.name ?? entry.raw
     const stat = dir.lstat(name)
     if (stat.isDirectory()) {
       const child = dir.openChildDir(name)
@@ -164,16 +167,65 @@ export function workspaceLimitMessage(reason: LimitReason): string {
 export const WORKSPACE_SAVE_FAILED = 'Your files could not be saved.'
 
 /**
+ * Checks that the workspace store can create the folders and replace files
+ * used by saves, locks and shared limits. Docker health checks use this to
+ * catch a missing, read-only or full persistent disk.
+ */
+function removeQuietly(path: string): void {
+  try {
+    unlinkSync(path)
+  } catch {}
+}
+
+function probeStoreDir(dir: string): void {
+  mkdirSync(dir, { recursive: true })
+  const temp = join(dir, `.health-${process.pid}-${crypto.randomUUID()}.tmp`)
+  const moved = `${temp}.moved`
+  writeFileSync(temp, 'ok', { mode: 0o600 })
+  try {
+    renameSync(temp, moved)
+  } catch (error) {
+    removeQuietly(temp)
+    throw error
+  }
+  try {
+    unlinkSync(moved)
+  } catch (error) {
+    removeQuietly(moved)
+    throw error
+  }
+}
+
+export function workspaceStoreReady(dir = defaultWorkspacesDir()): boolean {
+  try {
+    for (const subdir of [dir, join(dir, '.locks'), join(dir, '.limits')]) {
+      probeStoreDir(subdir)
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
  * Copies one pinned folder tree while checking the workspace limits. Regular
  * files, folders and symlinks are kept; other file types are skipped. Folder
  * modes are applied after their contents are copied so read-only folders work.
  */
-function snapshotDir(srcDir: PinnedDir, destDir: string, totals: Totals): void {
+function childPath(parent: string | Buffer, name: string | Buffer): string | Buffer {
+  if (typeof parent === 'string' && typeof name === 'string') return join(parent, name)
+  const base = typeof parent === 'string' ? Buffer.from(parent) : parent
+  const leaf = typeof name === 'string' ? Buffer.from(name) : name
+  return Buffer.concat([base, Buffer.from('/'), leaf])
+}
+
+function snapshotDir(srcDir: PinnedDir, destDir: string | Buffer, totals: Totals): void {
   const dirMode = srcDir.stat().mode & 0o777
   mkdirSync(destDir, { recursive: true })
-  for (const name of srcDir.list()) {
+  for (const entry of srcDir.listEntries()) {
     countEntry(totals)
-    const dest = join(destDir, name)
+    const name = entry.name ?? entry.raw
+    const dest = childPath(destDir, name)
     const stat = srcDir.lstat(name)
     if (stat.isDirectory()) {
       const child = srcDir.openChildDir(name)
@@ -183,7 +235,7 @@ function snapshotDir(srcDir: PinnedDir, destDir: string, totals: Totals): void {
         child.close()
       }
     } else if (stat.isSymbolicLink()) {
-      symlinkSync(srcDir.readlink(name), dest)
+      symlinkSync(srcDir.readlinkRaw(name), dest)
     } else if (stat.isFile()) {
       if (stat.size > WORKSPACE_FILE_MAX_BYTES) throw new LimitError('file-size')
       const opened = srcDir.openRegularFile(name)
@@ -203,14 +255,17 @@ function snapshotDir(srcDir: PinnedDir, destDir: string, totals: Totals): void {
 }
 
 /** Copies a saved snapshot back into a new container. */
-function copyTree(src: string, dest: string): void {
+function copyTree(src: string | Buffer, dest: string | Buffer): void {
   const stat = lstatSync(src)
   if (stat.isDirectory()) {
     mkdirSync(dest, { recursive: true })
-    for (const name of readdirSync(src)) copyTree(join(src, name), join(dest, name))
+    for (const value of readdirSync(src, { encoding: 'buffer' })) {
+      const name = Buffer.from(value)
+      copyTree(childPath(src, name), childPath(dest, name))
+    }
     chmodSync(dest, stat.mode & 0o777)
   } else if (stat.isSymbolicLink()) {
-    symlinkSync(readlinkSync(src), dest)
+    symlinkSync(Buffer.from(readlinkSync(src, { encoding: 'buffer' })), dest)
   } else if (stat.isFile()) {
     copyFileSync(src, dest)
     chmodSync(dest, stat.mode & 0o777)
@@ -261,14 +316,14 @@ export function saveWorkspace(
     staging = null
     if (backup) {
       try {
-        rmSync(backup, { recursive: true, force: true })
+        removeTree(backup)
       } catch {}
     }
     return { ok: true }
   } catch (error) {
     if (staging) {
       try {
-        rmSync(staging, { recursive: true, force: true })
+        removeTree(staging)
       } catch {}
     }
     if (error instanceof LimitError) {
@@ -306,7 +361,7 @@ export function restoreWorkspace(
   const saved = savedWorkspaceRoot(id, dir)
   if (!saved) return false
   const dest = join(instanceRoot, 'root')
-  rmSync(dest, { recursive: true, force: true })
+  removeTree(dest)
   copyTree(saved, dest)
   return true
 }
@@ -373,7 +428,7 @@ export async function pruneWorkspaces(
               renameSync(path, target)
             } else {
               const bytes = savedBytes(path)
-              rmSync(path, { recursive: true, force: true })
+              removeTree(path)
               recordRemoval('backup', id, bytes)
             }
           } catch {}
@@ -383,7 +438,7 @@ export async function pruneWorkspaces(
         await withCleanupLock(id, dir, () => {
           try {
             if (existsSync(path) && now - lstatSync(path).mtimeMs > TMP_TTL_MS) {
-              rmSync(path, { recursive: true, force: true })
+              removeTree(path)
               recordRemoval('temporary', id)
             }
           } catch {}
@@ -404,7 +459,7 @@ export async function pruneWorkspaces(
             if (!stat.isDirectory()) return
             if (now - stat.mtimeMs > WORKSPACE_TTL_MS) {
               const bytes = savedBytes(path)
-              rmSync(path, { recursive: true, force: true })
+              removeTree(path)
               recordRemoval('expired', name, bytes)
               return
             }
@@ -438,7 +493,7 @@ export async function pruneWorkspaces(
             const stat = lstatSync(item.path)
             // Skip a workspace that changed after the scan.
             if (!stat.isDirectory() || stat.mtimeMs !== item.savedAt) return
-            rmSync(item.path, { recursive: true, force: true })
+            removeTree(item.path)
             removed = true
             didRemove = true
           } catch {}

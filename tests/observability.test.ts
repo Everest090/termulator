@@ -1,5 +1,6 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -362,6 +363,7 @@ test('managed runtime health reports a missing E2B key without failing HTTP', as
       ok: true,
       runtime: 'managed',
       containerImageReady: false,
+      workspaceStoreReady: true,
       authConfigured: true,
       signInRequired: true,
       sandboxMemoryQuota: 'managed',
@@ -375,6 +377,51 @@ test('managed runtime health reports a missing E2B key without failing HTTP', as
     expect(me).toEqual({ configured: true, signedIn: false })
   } finally {
     await stop()
+  }
+})
+
+test('health reports when the workspace store cannot be written', async () => {
+  const port = await freePort()
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'observability-readonly-'))
+  const store = join(tempRoot, 'workspaces')
+  mkdirSync(store, { recursive: true })
+  chmodSync(store, 0o500)
+  const base = `http://127.0.0.1:${port}`
+  const proc = Bun.spawn([process.execPath, 'src/server/index.ts'], {
+    cwd: projectRoot,
+    env: {
+      ...process.env,
+      ...authTestEnv(),
+      PORT: String(port),
+      TERMINAL_INSTANCES_DIR: join(tempRoot, 'instances'),
+      TERMINAL_WORKSPACES_DIR: store,
+    },
+    stdout: 'ignore',
+    stderr: 'ignore',
+  })
+  try {
+    await waitFor('server health', async () => {
+      try {
+        const response = await fetch(`${base}/api/health`)
+        return response.ok && Boolean(((await response.json()) as { ok?: boolean }).ok)
+      } catch {
+        return false
+      }
+    })
+    const response = await fetch(`${base}/api/health`)
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({
+      ok: true,
+      workspaceStoreReady: false,
+      runtime: 'local',
+    })
+  } finally {
+    try {
+      proc.kill('SIGKILL')
+    } catch {}
+    await proc.exited
+    chmodSync(store, 0o700)
+    rmSync(tempRoot, { recursive: true, force: true })
   }
 })
 
@@ -481,6 +528,13 @@ test('sign-in failures use audit logs and the metrics endpoint', async () => {
       TEST_SIGN_IN_CODE,
     )
     expect(blocked.status).toBe(429)
+    const blockedAgain = await signIn(
+      base,
+      new Map<string, string>(),
+      'alice@example.test',
+      TEST_SIGN_IN_CODE,
+    )
+    expect(blockedAgain.status).toBe(429)
 
     const metricsResponse = await fetch(`${base}/api/metrics`)
     expect(metricsResponse.status).toBe(200)

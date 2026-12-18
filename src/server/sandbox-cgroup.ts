@@ -115,8 +115,9 @@ function detectManager(options: SandboxMemoryQuotaOptions): ManagerInfo | null {
   if (!existsSync(manager)) {
     try {
       mkdirSync(manager)
-    } catch {
-      return null
+    } catch (error) {
+      // Another server process may create the sharing folder first.
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') return null
     }
   }
   return prepareManager(

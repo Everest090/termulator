@@ -16,6 +16,7 @@ import { withWorkspaceLock } from './workspace-lock'
 
 const STOP_FAILED =
   'The managed sandbox could not be stopped cleanly. It will end at its time limit.'
+const MAX_QUEUED_INPUT_BYTES = 64 * 1024
 
 export type ManagedSandboxPtyHandle = {
   readonly pid: number
@@ -188,13 +189,13 @@ export class E2BSandboxRuntime implements ContainerRuntime {
 
     try {
       throwIfAborted(signal)
+      if (!sandbox.files) throw new Error('Managed sandbox file access is not available')
       await withWorkspaceLock(
         workspaceId,
         async () => {
           throwIfAborted(signal)
           if (!savedWorkspaceRoot(workspaceId, this.workspacesDir)) return
-          if (!sandbox.files) throw new Error('Managed sandbox file access is not available')
-          await restoreSandboxWorkspace(sandbox, workspaceId, this.workspacesDir)
+          await restoreSandboxWorkspace(sandbox, workspaceId, this.workspacesDir, signal)
           throwIfAborted(signal)
         },
         this.workspacesDir,
@@ -243,26 +244,32 @@ export class E2BSandboxRuntime implements ContainerRuntime {
     )
 
     let stopPromise: Promise<ContainerStopResult> | null = null
-    const workspace = sandbox.files
-      ? createManagedWorkspace(sandbox, workspaceId, this.workspacesDir)
-      : undefined
+    const workspace = createManagedWorkspace(sandbox, workspaceId, this.workspacesDir)
     const textEncoder = new TextEncoder()
     // E2B's streaming input buffers in Bun until close, so send each write as
-    // a direct request and chain them to keep input in order.
+    // a direct request and chain them to keep input in order. Bound the queued
+    // bytes so a fast client cannot grow memory while requests are in flight.
     let inputQueue: Promise<void> = Promise.resolve()
+    let queuedInputBytes = 0
 
     const session: ContainerSession = {
       homeDir: null,
       sandboxMemoryQuota: 'managed',
       sandboxCpuQuota: 'managed',
-      ...(workspace ? { workspace } : {}),
+      workspace,
       write(data: string) {
         if (stopping || data.length === 0) return
         const bytes = textEncoder.encode(data)
-        inputQueue = inputQueue.then(async () => {
-          if (stopping) return
-          await sandbox.pty.sendInput(handle.pid, bytes).catch(() => {})
-        })
+        if (queuedInputBytes + bytes.byteLength > MAX_QUEUED_INPUT_BYTES) return
+        queuedInputBytes += bytes.byteLength
+        inputQueue = inputQueue
+          .then(async () => {
+            if (stopping) return
+            await sandbox.pty.sendInput(handle.pid, bytes).catch(() => {})
+          })
+          .finally(() => {
+            queuedInputBytes -= bytes.byteLength
+          })
       },
       resize(nextCols: number, nextRows: number) {
         if (stopping) return
@@ -272,27 +279,24 @@ export class E2BSandboxRuntime implements ContainerRuntime {
       },
       stop: () => {
         if (stopPromise) return stopPromise
+        stopping = true
         stopPromise = withWorkspaceLock<ContainerStopResult>(
           workspaceId,
           async () => {
-            stopping = true
             try {
               await sandbox.pty.kill(handle.pid)
             } catch {}
-            let saved: { ok: true } | { ok: false; message: string } | null = null
-            if (sandbox.files) {
-              saved = await saveSandboxWorkspace(
-                sandbox,
-                workspaceId,
-                this.workspacesDir,
-              )
-            }
+            const saved = await saveSandboxWorkspace(
+              sandbox,
+              workspaceId,
+              this.workspacesDir,
+            )
             try {
               if (!(await sandbox.kill())) return { ok: false, message: STOP_FAILED }
             } catch {
               return { ok: false, message: STOP_FAILED }
             }
-            if (saved && !saved.ok) return { ok: false, message: saved.message }
+            if (!saved.ok) return { ok: false, message: saved.message }
             return { ok: true }
           },
           this.workspacesDir,

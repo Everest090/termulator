@@ -18,9 +18,10 @@ import {
 } from 'node:fs'
 import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
-import { buildWorkspaceZip } from '../src/server/archive'
+import { buildWorkspaceZip, buildWorkspaceZipFromReader } from '../src/server/archive'
 import { projectRoot, resetInstances } from '../src/server/container'
 import { PinnedDir, readFdLimited, writeAllFd } from '../src/server/pinned-dir'
+import { removeTree } from '../src/server/remove-tree'
 import { saveUploads } from '../src/server/upload'
 import {
   measureUsage,
@@ -28,6 +29,7 @@ import {
   restoreWorkspace,
   savedWorkspaceRoot,
   saveWorkspace,
+  workspaceStoreReady,
 } from '../src/server/workspace'
 import { withWorkspaceLock } from '../src/server/workspace-lock'
 
@@ -66,7 +68,13 @@ function makeSaved(
 function writeLockEntry(
   store: string,
   id: string,
-  info: { pid: number; host: string; token: string; createdAt: number },
+  info: {
+    pid: number
+    host: string
+    token: string
+    createdAt: number
+    processStart?: string
+  },
 ) {
   const lockDir = join(store, '.locks', `${id}.lock`)
   mkdirSync(lockDir, { recursive: true })
@@ -241,6 +249,128 @@ test('zip and save fail on unreadable files and skip special files', () => {
       chmodSync(locked, 0o644)
     } catch {}
     rmSync(temp, { recursive: true, force: true })
+  }
+})
+
+test('workspace cleanup removes read-only folders after save, restore and pruning', async () => {
+  const temp = makeTempRoot('ws-readonly-')
+  const instanceRoot = join(temp, 'instance')
+  const root = join(instanceRoot, 'root')
+  const store = join(temp, 'workspaces')
+  const locked = join(root, 'locked')
+  try {
+    writeRoot(instanceRoot, { 'locked/inside.txt': 'one\n', 'top.txt': 'top\n' })
+    chmodSync(locked, 0o500)
+    expect(saveWorkspace(WID, instanceRoot, store)).toEqual({ ok: true })
+    const savedRoot = savedWorkspaceRoot(WID, store)!
+    expect(lstatSync(join(savedRoot, 'locked')).mode & 0o777).toBe(0o500)
+
+    writeFileSync(join(root, 'top.txt'), 'two\n')
+    expect(saveWorkspace(WID, instanceRoot, store)).toEqual({ ok: true })
+    expect(readdirSync(store).filter((name) => name.startsWith('.old-'))).toEqual([])
+
+    const restored = join(temp, 'restored')
+    writeRoot(restored, { 'locked/old.txt': 'old\n' })
+    chmodSync(join(restored, 'root', 'locked'), 0o500)
+    expect(restoreWorkspace(WID, restored, store)).toBe(true)
+    expect(readFileSync(join(restored, 'root', 'locked', 'inside.txt'), 'utf8')).toBe('one\n')
+
+    const old = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000)
+    utimesSync(join(store, WID), old, old)
+    await pruneWorkspaces(store)
+    expect(existsSync(join(store, WID))).toBe(false)
+  } finally {
+    removeTree(temp)
+  }
+})
+
+test('save, restore and cleanup keep file names that are not valid UTF-8', () => {
+  const temp = makeTempRoot('ws-raw-name-')
+  const instanceRoot = join(temp, 'instance')
+  const root = join(instanceRoot, 'root')
+  const store = join(temp, 'workspaces')
+  const rawBytes = Buffer.from([0x62, 0x61, 0x64, 0xff, 0x2e, 0x74, 0x78, 0x74])
+  const rawPath = (dir: string) => Buffer.concat([Buffer.from(`${dir}/`), rawBytes])
+  try {
+    writeRoot(instanceRoot, { 'ok.txt': 'ok\n' })
+    writeFileSync(rawPath(root), 'raw\n')
+
+    expect(measureUsage(root)).toEqual({
+      bytes: 7,
+      entries: 2,
+      largestFileBytes: 4,
+      overBytes: false,
+      overEntries: false,
+      overFileSize: false,
+    })
+
+    const zip = buildWorkspaceZip(root)
+    expect(zip.ok).toBe(true)
+    if (zip.ok) {
+      const zipPath = join(temp, 'raw-name.zip')
+      writeFileSync(zipPath, zip.data)
+      const result = Bun.spawnSync([
+        'python3',
+        '-c',
+        'import json, sys, zipfile; print(json.dumps(zipfile.ZipFile(sys.argv[1]).namelist()))',
+        zipPath,
+      ])
+      expect(result.exitCode).toBe(0)
+      expect(JSON.parse(result.stdout.toString())).toEqual(['ok.txt'])
+    }
+
+    expect(saveWorkspace(WID, instanceRoot, store)).toEqual({ ok: true })
+    const savedRoot = savedWorkspaceRoot(WID, store)!
+    expect(
+      readdirSync(savedRoot, { encoding: 'buffer' }).some((name) => Buffer.from(name).equals(rawBytes)),
+    ).toBe(true)
+    expect(readFileSync(rawPath(savedRoot), 'utf8')).toBe('raw\n')
+
+    const restored = join(temp, 'restored')
+    expect(restoreWorkspace(WID, restored, store)).toBe(true)
+    const restoredRoot = join(restored, 'root')
+    expect(readFileSync(rawPath(restoredRoot), 'utf8')).toBe('raw\n')
+    expect(readFileSync(join(restoredRoot, 'ok.txt'), 'utf8')).toBe('ok\n')
+
+    removeTree(store)
+    expect(existsSync(store)).toBe(false)
+  } finally {
+    removeTree(temp)
+  }
+})
+
+test('zip download rejects paths that do not fit a zip entry name', async () => {
+  const name = 'd'.repeat(200)
+  const depth = 340
+  const zip = await buildWorkspaceZipFromReader({
+    readRoot: async () => true,
+    listDir: async (path) => {
+      const level = path === '/root' ? 0 : path.split('/').length - 2
+      if (level < depth) return [{ name, kind: 'dir', size: 0, mode: 0o755 }]
+      return [{ name: 'file.txt', kind: 'file', size: 1, mode: 0o644 }]
+    },
+    readFile: async () => new Uint8Array([120]),
+  })
+  expect(zip).toMatchObject({ ok: false, status: 413 })
+  if (!zip.ok) expect(zip.message).toContain('path is too long')
+})
+
+test('workspaceStoreReady checks workspace, lock and limit folder writes', () => {
+  const temp = makeTempRoot('ws-ready-')
+  const store = join(temp, 'workspaces')
+  const locks = join(store, '.locks')
+  try {
+    expect(workspaceStoreReady(store)).toBe(true)
+    mkdirSync(locks, { recursive: true })
+    chmodSync(locks, 0o500)
+    expect(workspaceStoreReady(store)).toBe(false)
+    chmodSync(locks, 0o700)
+    expect(workspaceStoreReady(store)).toBe(true)
+  } finally {
+    try {
+      chmodSync(locks, 0o700)
+    } catch {}
+    removeTree(temp)
   }
 })
 
@@ -569,6 +699,54 @@ await withWorkspaceLock(${JSON.stringify(WID)}, async () => {
     } catch {}
     await child.exited
     rmSync(temp, { recursive: true, force: true })
+  }
+})
+
+test('a same-host lock is recovered after PID reuse or when it has no process start', async () => {
+  const temp = makeTempRoot('ws-pid-reuse-')
+  const store = join(temp, 'workspaces')
+  const owner = Bun.spawn(['sleep', '30'], { stdout: 'ignore', stderr: 'ignore' })
+  try {
+    const reused = writeLockEntry(store, WID, {
+      pid: owner.pid,
+      host: hostname(),
+      token: 'reused-pid-lock',
+      createdAt: Date.now(),
+      processStart: '0',
+    })
+    let ran = false
+    await withWorkspaceLock(
+      WID,
+      () => {
+        ran = true
+      },
+      store,
+    )
+    expect(ran).toBe(true)
+    expect(existsSync(reused.lockDir)).toBe(false)
+
+    const old = new Date(Date.now() - 16 * 60 * 1000)
+    const legacy = writeLockEntry(store, WID, {
+      pid: owner.pid,
+      host: hostname(),
+      token: 'legacy-pid-lock',
+      createdAt: old.getTime(),
+    })
+    utimesSync(legacy.ownerFile, old, old)
+    ran = false
+    await withWorkspaceLock(
+      WID,
+      () => {
+        ran = true
+      },
+      store,
+    )
+    expect(ran).toBe(true)
+    expect(existsSync(legacy.lockDir)).toBe(false)
+  } finally {
+    owner.kill()
+    await owner.exited
+    removeTree(temp)
   }
 })
 

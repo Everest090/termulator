@@ -3,7 +3,6 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
-  rmSync,
   writeFileSync,
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -14,6 +13,7 @@ import {
   SANDBOX_MAX_MEMORY_BYTES,
   SANDBOX_MAX_PROCESSES,
 } from './sandbox-limits'
+import { removeTree } from './remove-tree'
 import { withWorkspaceLock } from './workspace-lock'
 import { defaultWorkspacesDir } from './workspace-store'
 
@@ -52,7 +52,7 @@ export function rootfsReady(): boolean {
 /** Makes the host folders for one session. The container mounts its root here. */
 export function createInstance(id: string): string {
   const dir = instanceDir(id)
-  rmSync(dir, { recursive: true, force: true })
+  removeTree(dir)
   mkdirSync(dir, { recursive: true })
   writeInstanceServerPid(id)
   const root = join(dir, 'rootfs')
@@ -108,7 +108,7 @@ function ownedByLiveServer(id: string, dir: string): boolean {
 }
 
 export function removeInstance(id: string): void {
-  rmSync(instanceDir(id), { recursive: true, force: true })
+  removeTree(instanceDir(id))
 }
 
 /**
@@ -147,7 +147,7 @@ export async function resetInstances(
           } catch {}
         }
         try {
-          rmSync(instance, { recursive: true, force: true })
+          removeTree(instance)
         } catch {}
       }
       if (workspaceId) await withWorkspaceLock(workspaceId, cleanup, workspacesDir)

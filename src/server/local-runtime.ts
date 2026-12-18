@@ -1,4 +1,4 @@
-import { symlinkSync } from 'node:fs'
+import { existsSync, mkdirSync, rmdirSync, symlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
   baseHomeDir,
@@ -47,11 +47,48 @@ import {
   saveWorkspace,
   savedWorkspaceRoot,
 } from './workspace'
+import { saveUploads } from './upload'
 import { withWorkspaceLock } from './workspace-lock'
 import { defaultWorkspacesDir } from './workspace-store'
 
 /** Minimal environment for the host-side launcher, not for the container shell. */
 const HOST_ENV = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: '/root' }
+const UPLOAD_GUARD_TIMEOUT_MS = 15_000
+
+/**
+ * Coordinates an upload with the container script's exit snapshot. The script
+ * writes the "exiting" marker before it waits for this guard to be free.
+ */
+async function acquireExitSaveGuard(
+  instanceDir: string,
+  signal?: AbortSignal,
+): Promise<(() => void) | null> {
+  const exiting = join(instanceDir, 'exiting')
+  const guard = join(instanceDir, 'upload-lock')
+  const deadline = Date.now() + UPLOAD_GUARD_TIMEOUT_MS
+  while (true) {
+    if (signal?.aborted || existsSync(exiting)) return null
+    try {
+      mkdirSync(guard)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      if (Date.now() >= deadline) return null
+      await Bun.sleep(10)
+      continue
+    }
+    if (existsSync(exiting)) {
+      try {
+        rmdirSync(guard)
+      } catch {}
+      return null
+    }
+    return () => {
+      try {
+        rmdirSync(guard)
+      } catch {}
+    }
+  }
+}
 
 /**
  * Local development runtime. Each container is a Linux namespace container
@@ -289,10 +326,35 @@ export class LocalContainerRuntime implements ContainerRuntime {
     const sandboxMemoryQuota = quota?.memory ? 'cgroup' : 'per-process'
     const sandboxCpuQuota = quota?.cpu ? 'cgroup' : 'per-process'
 
+    const homeDir = join(liveRoot, 'root')
     return {
-      homeDir: join(liveRoot, 'root'),
+      homeDir,
       sandboxMemoryQuota,
       sandboxCpuQuota,
+      async upload(req: Request) {
+        let releaseGuard: (() => void) | null
+        try {
+          releaseGuard = await acquireExitSaveGuard(instance, req.signal)
+        } catch {
+          return {
+            ok: false,
+            status: 409,
+            error: 'File upload is not available for this session.',
+          }
+        }
+        if (!releaseGuard) {
+          return {
+            ok: false,
+            status: 409,
+            error: 'This session is ending and cannot accept uploads. Start a new session.',
+          }
+        }
+        try {
+          return await saveUploads(req, homeDir)
+        } finally {
+          releaseGuard()
+        }
+      },
       write(data: string) {
         try {
           terminal.write(data)

@@ -791,6 +791,61 @@ test('normal exit keeps the old workspace when copy-out fails', async () => {
   }
 })
 
+test('normal shell exit waits for an upload before saving the workspace', async () => {
+  requireRootfs()
+  const server = await startServer()
+  const sockets: TestSocket[] = []
+  let releaseGated: (() => void) | null = null
+  try {
+    const workspaceId = workspaceIdForEmail('alice@example.test')
+    const jar: CookieJar = new Map()
+    expect((await signIn(server.base, jar)).status).toBe(200)
+    const socket = await openSocket(server, jar, true)
+    sockets.push(socket)
+    const gated = startGatedUpload(
+      server,
+      authHeaders(socket),
+      'exit-upload.txt',
+      'saved on shell exit\n',
+    )
+    releaseGated = gated.release
+    const lockFile = join(server.workspacesDir, '.locks', `${workspaceId}.lock`)
+    const instanceDir = join(server.instancesDir, socket.sessionId)
+    await waitFor('upload lock file', () => existsSync(lockFile))
+    await waitFor('upload guard', () => existsSync(join(instanceDir, 'upload-lock')))
+
+    socket.ws.send(JSON.stringify({ type: 'input', data: 'exit 0\r' }))
+    await waitFor('exit marker', () => existsSync(join(instanceDir, 'exiting')), 5_000)
+    await sleep(150)
+    expect(socket.controls.find((m) => m.type === 'exit')).toBeUndefined()
+
+    gated.release()
+    releaseGated = null
+    const response = await gated.response
+    expect(response.status).toBe(200)
+    await response.arrayBuffer()
+    const exit = await waitFor(
+      'exit message',
+      () =>
+        socket.controls.find(
+          (m): m is Extract<ServerMessage, { type: 'exit' }> => m.type === 'exit',
+        ),
+      10_000,
+    )
+    expect(exit.code).toBe(0)
+    await waitFor('saved upload', () =>
+      existsSync(join(savedHome(server, 'alice@example.test'), 'exit-upload.txt')),
+    )
+    expect(readFileSync(join(savedHome(server, 'alice@example.test'), 'exit-upload.txt'), 'utf8')).toBe(
+      'saved on shell exit\n',
+    )
+  } finally {
+    releaseGated?.()
+    for (const socket of sockets) socket.close()
+    await stopServer(server)
+  }
+})
+
 test('shutdown waits for an upload and saves the uploaded file', async () => {
   requireRootfs()
   const server = await startServer()

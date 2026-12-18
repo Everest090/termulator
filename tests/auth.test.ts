@@ -13,6 +13,7 @@ import { projectRoot } from '../src/server/container'
 import {
   MAX_REQUESTS_PER_USER,
   MAX_SIGN_IN_FAILURES_PER_EMAIL,
+  MAX_SIGN_IN_FAILURES_PER_IP,
   RateLimiter,
   SharedLimitStore,
 } from '../src/server/limits'
@@ -318,6 +319,37 @@ test('allowlist sign-in gates the app and rate-limits failed attempts', async ()
     expect(((await blocked.json()) as { error: string }).error).toContain(
       'Too many sign-in attempts',
     )
+  } finally {
+    await stopTestServer(proc, tempRoot)
+  }
+})
+
+test('sign-in requires JSON and limits repeated malformed requests', async () => {
+  const { base, proc, tempRoot } = await startTestServer()
+  try {
+    const plain = await fetch(`${base}/api/auth/sign-in`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ email: 'alice@example.test', code: TEST_SIGN_IN_CODE }),
+    })
+    expect(plain.status).toBe(415)
+    expect(plain.headers.getSetCookie()).toEqual([])
+
+    for (let i = 0; i < MAX_SIGN_IN_FAILURES_PER_IP; i++) {
+      const bad = await fetch(`${base}/api/auth/sign-in`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{',
+      })
+      expect(bad.status).toBe(400)
+    }
+    const blocked = await fetch(`${base}/api/auth/sign-in`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{',
+    })
+    expect(blocked.status).toBe(429)
+    expect(blocked.headers.get('Retry-After')).toBeTruthy()
   } finally {
     await stopTestServer(proc, tempRoot)
   }

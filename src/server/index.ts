@@ -51,6 +51,7 @@ import {
   WORKSPACE_FILE_MAX_BYTES,
   WORKSPACE_MAX_BYTES,
   WORKSPACE_MAX_ENTRIES,
+  workspaceStoreReady,
 } from './workspace'
 import { withWorkspaceLock } from './workspace-lock'
 import { defaultWorkspacesDir } from './workspace-store'
@@ -102,7 +103,29 @@ const apiLimitsByIp = new RateLimiter(
   { store: limitStore, name: 'api-ip' },
 )
 const uploadsInProgress = new Set<string>()
+const WORKSPACE_READY_CACHE_MS = 5000
+let workspaceReadyCache: { value: boolean; checkedAt: number } | null = null
+function cachedWorkspaceStoreReady(): boolean {
+  const now = Date.now()
+  if (workspaceReadyCache && now - workspaceReadyCache.checkedAt < WORKSPACE_READY_CACHE_MS) {
+    return workspaceReadyCache.value
+  }
+  const value = workspaceStoreReady()
+  workspaceReadyCache = { value, checkedAt: now }
+  return value
+}
 const RATE_LIMIT_CLEANUP_MS = 60 * 1000
+const recentRateLimitAudits = new Map<string, number>()
+function shouldRecordRateLimit(key: string): boolean {
+  const now = Date.now()
+  for (const [entry, at] of recentRateLimitAudits) {
+    if (now - at >= SIGN_IN_WINDOW_MS) recentRateLimitAudits.delete(entry)
+  }
+  const previous = recentRateLimitAudits.get(key)
+  if (previous !== undefined) return false
+  recentRateLimitAudits.set(key, now)
+  return true
+}
 const rateLimitCleanup = setInterval(() => {
   void Promise.all([
     signInFailuresByEmail.prune(),
@@ -262,6 +285,25 @@ function recordSignInFailure(
   operatorMetrics.recordSignInFailure(reason)
 }
 
+function signInRateLimitResponse(
+  retryAfterSeconds: number,
+  ip: string,
+  attemptedEmail: string | null,
+  auditKey: string,
+): Response {
+  const seconds = Math.max(1, retryAfterSeconds)
+  // Repeated blocked requests must not fill the audit log or disk.
+  if (shouldRecordRateLimit(auditKey)) {
+    recordSignInFailure('rate-limited', ip, attemptedEmail, seconds)
+  }
+  return json(
+    { error: 'Too many sign-in attempts. Wait a few minutes and try again.' },
+    429,
+    [],
+    { 'Retry-After': String(seconds) },
+  )
+}
+
 async function checkApiRateLimit(email: string, ip: string): Promise<Response | null> {
   const retry = await blockedRetrySeconds(apiLimitsByUser, email, apiLimitsByIp, ip)
   if (retry !== null) {
@@ -358,8 +400,25 @@ const server = Bun.serve<{
         recordSignInFailure('not-configured', ip, null)
         return json({ error: SIGN_IN_NOT_CONFIGURED }, 503)
       }
+      let ipRetry: number
+      try {
+        ipRetry = await signInFailuresByIp.retryAfterSeconds(ip)
+      } catch {
+        return json({ error: 'Could not check sign-in attempts. Please try again.' }, 503)
+      }
+      if (ipRetry > 0) {
+        return signInRateLimitResponse(ipRetry, ip, null, `ip:${ip}`)
+      }
+      const mediaType = (req.headers.get('content-type') ?? '')
+        .split(';', 1)[0]!
+        .trim()
+        .toLowerCase()
+      if (mediaType !== 'application/json') {
+        return json({ error: 'Send JSON with email and code.' }, 415)
+      }
       const bodyBytes = await readBodyLimited(req, MAX_SIGN_IN_BODY_BYTES)
       if (!bodyBytes) {
+        await Promise.resolve(signInFailuresByIp.record(ip)).catch(() => {})
         recordSignInFailure('body-too-large', ip, null)
         return json({ error: 'Request body is too large.' }, 413)
       }
@@ -370,6 +429,7 @@ const server = Bun.serve<{
         if (!parsed || typeof parsed !== 'object') throw new Error('bad body')
         body = parsed as Record<string, unknown>
       } catch {
+        await Promise.resolve(signInFailuresByIp.record(ip)).catch(() => {})
         recordSignInFailure('bad-request', ip, null)
         return json({ error: 'Send JSON with email and code.' }, 400)
       }
@@ -379,21 +439,19 @@ const server = Bun.serve<{
         normalizedEmail ?? (emailInput.trim().toLowerCase().slice(0, 254) || null)
       const emailKey =
         normalizedEmail ?? `invalid:${emailInput.trim().toLowerCase().slice(0, 80)}`
-      const retry = await blockedRetrySeconds(
-        signInFailuresByEmail,
-        emailKey,
-        signInFailuresByIp,
-        ip,
-      )
-      if (retry !== null) {
-        const retryAfterSeconds = Math.max(1, retry)
-        recordSignInFailure('rate-limited', ip, attemptedEmail, retryAfterSeconds)
-        return json(
-          { error: 'Too many sign-in attempts. Wait a few minutes and try again.' },
-          429,
-          [],
-          { 'Retry-After': String(retryAfterSeconds) },
+      let retry: number | null
+      try {
+        retry = await blockedRetrySeconds(
+          signInFailuresByEmail,
+          emailKey,
+          signInFailuresByIp,
+          ip,
         )
+      } catch {
+        return json({ error: 'Could not check sign-in attempts. Please try again.' }, 503)
+      }
+      if (retry !== null) {
+        return signInRateLimitResponse(retry, ip, attemptedEmail, `account:${ip}:${emailKey}`)
       }
       const result = auth.signIn(emailInput, body.code)
       if (!result.ok) {
@@ -488,6 +546,7 @@ const server = Bun.serve<{
       return json({
         ok: true,
         containerImageReady: runtime.ready(),
+        workspaceStoreReady: cachedWorkspaceStoreReady(),
         runtime: runtime.name,
         listenHost: listen.hostname,
         authConfigured: auth.configured(),
@@ -587,12 +646,14 @@ const server = Bun.serve<{
               : 'Start a session before uploading files.'
             return json({ error }, 409)
           }
-          if (!live.homeDir && !live.workspace) {
+          if (!live.homeDir && !live.workspace && !live.upload) {
             return json({ error: 'File upload is not available in this sandbox yet.' }, 409)
           }
-          const result = live.homeDir
-            ? await saveUploads(req, live.homeDir)
-            : await live.workspace!.upload(req)
+          const result = live.upload
+            ? await live.upload(req)
+            : live.homeDir
+              ? await saveUploads(req, live.homeDir)
+              : await live.workspace!.upload(req)
           if (!result.ok) return json({ error: result.error }, result.status)
           return json({ ok: true, files: result.files, bytes: result.bytes })
         })

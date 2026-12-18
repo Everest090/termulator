@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node
 import { isIP } from 'node:net'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
+import { isProcessAlive, processStartTime } from './process-info'
 import { withWorkspaceLock } from './workspace-lock'
 import { defaultWorkspacesDir } from './workspace-store'
 
@@ -78,6 +79,8 @@ type LiveLease = {
   pid: number
   /** Last time the owning process refreshed this lease. */
   seenAt: number
+  /** Start time of the owning process, to detect PID reuse. */
+  processStart?: string
 }
 
 type SharedLimitState = {
@@ -117,7 +120,7 @@ function parseState(raw: string): SharedLimitState {
   if (isRecord(parsed.live)) {
     for (const [token, value] of Object.entries(parsed.live)) {
       if (!isRecord(value)) continue
-      const { userKey, ip, host, pid, seenAt } = value
+      const { userKey, ip, host, pid, seenAt, processStart } = value
       if (
         typeof userKey !== 'string' ||
         typeof ip !== 'string' ||
@@ -125,11 +128,19 @@ function parseState(raw: string): SharedLimitState {
         typeof pid !== 'number' ||
         !Number.isInteger(pid) ||
         pid <= 0 ||
-        !isFiniteNumber(seenAt)
+        !isFiniteNumber(seenAt) ||
+        (processStart !== undefined && typeof processStart !== 'string')
       ) {
         continue
       }
-      live[token] = { userKey, ip, host, pid, seenAt }
+      live[token] = {
+        userKey,
+        ip,
+        host,
+        pid,
+        seenAt,
+        ...(processStart !== undefined ? { processStart } : {}),
+      }
     }
   }
   const rates: Record<string, Record<string, number[]>> = {}
@@ -144,15 +155,6 @@ function parseState(raw: string): SharedLimitState {
     startsByUser: toTimeLists(parsed.startsByUser),
     startsByIp: toTimeLists(parsed.startsByIp),
     rates,
-  }
-}
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM'
   }
 }
 
@@ -176,6 +178,13 @@ function pruneState(state: SharedLimitState, now: number): void {
         else delete state.live[token]
       } else if (!isProcessAlive(lease.pid)) {
         delete state.live[token]
+      } else {
+        const currentStart = lease.processStart ? processStartTime(lease.pid) : null
+        if (lease.processStart && currentStart !== null) {
+          if (currentStart !== lease.processStart) delete state.live[token]
+        } else if (!lease.processStart && now - lease.seenAt > LIVE_LEASE_MS) {
+          delete state.live[token]
+        }
       }
     } else if (now - lease.seenAt > LIVE_LEASE_MS) {
       delete state.live[token]
@@ -273,6 +282,7 @@ function reserveInState(
   }
 
   const token = crypto.randomUUID()
+  const processStart = processStartTime(process.pid)
   state.startsByUser[userKey] = [...userStarts, now]
   state.startsByIp[ip] = [...ipStarts, now]
   state.live[token] = {
@@ -281,6 +291,7 @@ function reserveInState(
     host: HOST,
     pid: process.pid,
     seenAt: now,
+    ...(processStart ? { processStart } : {}),
   }
   return { ok: true, token }
 }

@@ -34,6 +34,16 @@ class ZipLimitError extends Error {
   }
 }
 
+class ZipNameTooLongError extends Error {}
+
+const MAX_ZIP_NAME_BYTES = 0xffff
+const ZIP_NAME_TOO_LONG_MESSAGE =
+  'Cannot download the workspace: a file or folder path is too long.'
+
+function checkZipName(name: string): void {
+  if (Buffer.byteLength(name, 'utf8') > MAX_ZIP_NAME_BYTES) throw new ZipNameTooLongError()
+}
+
 const numberFormat = new Intl.NumberFormat('en-US')
 const MB = 1024 * 1024
 // Backslash and control characters can confuse zip extractors, and symlinks
@@ -50,19 +60,32 @@ function limitMessage(reason: LimitReason): string {
   return `Cannot download the workspace: a file in /root is larger than the ${WORKSPACE_FILE_MAX_BYTES / MB} MB limit.`
 }
 
+function zipError(error: unknown): ZipResult {
+  if (error instanceof ZipLimitError) {
+    return { ok: false, status: 413, message: limitMessage(error.reason) }
+  }
+  if (error instanceof ZipNameTooLongError) {
+    return { ok: false, status: 413, message: ZIP_NAME_TOO_LONG_MESSAGE }
+  }
+  return { ok: false, status: 409, message: 'Could not read the files in /root.' }
+}
+
 function collect(
   dir: PinnedDir,
   prefix: string,
   entries: ZipEntry[],
   totals: Totals,
 ): void {
-  for (const name of dir.list().sort()) {
+  const children = dir.listEntries().sort((a, b) => Buffer.compare(a.raw, b.raw))
+  for (const entry of children) {
     totals.entries += 1
     if (totals.entries > WORKSPACE_MAX_ENTRIES) throw new ZipLimitError('entries')
-    if (UNSAFE_NAME.test(name)) continue
+    if (entry.name === null || UNSAFE_NAME.test(entry.name)) continue
+    const name = entry.name
     const stat = dir.lstat(name)
     const zipName = prefix ? `${prefix}/${name}` : name
     if (stat.isDirectory()) {
+      checkZipName(`${zipName}/`)
       const child = dir.openChildDir(name)
       try {
         entries.push({
@@ -76,6 +99,7 @@ function collect(
         child.close()
       }
     } else if (stat.isFile()) {
+      checkZipName(zipName)
       if (stat.size > WORKSPACE_FILE_MAX_BYTES) throw new ZipLimitError('file-size')
       const opened = dir.openRegularFile(name)
       if (!opened) continue
@@ -109,6 +133,7 @@ async function collectTree(
     const zipName = prefix ? `${prefix}/${child.name}` : child.name
     const childPath = `${dirPath}/${child.name}`
     if (child.kind === 'dir') {
+      checkZipName(`${zipName}/`)
       entries.push({
         name: `${zipName}/`,
         dir: true,
@@ -117,6 +142,7 @@ async function collectTree(
       })
       await collectTree(reader, childPath, zipName, entries, totals)
     } else if (child.kind === 'file') {
+      checkZipName(zipName)
       if (child.size > WORKSPACE_FILE_MAX_BYTES) throw new ZipLimitError('file-size')
       const data = Buffer.from(await reader.readFile(childPath))
       if (data.byteLength > WORKSPACE_FILE_MAX_BYTES) throw new ZipLimitError('file-size')
@@ -144,10 +170,7 @@ export async function buildWorkspaceZipFromReader(
     await collectTree(reader, '/root', '', entries, { bytes: 0, entries: 0 })
     return { ok: true, data: new Uint8Array(buildZip(entries)) }
   } catch (error) {
-    if (error instanceof ZipLimitError) {
-      return { ok: false, status: 413, message: limitMessage(error.reason) }
-    }
-    return { ok: false, status: 409, message: 'Could not read the files in /root.' }
+    return zipError(error)
   }
 }
 
@@ -259,10 +282,7 @@ export function buildWorkspaceZip(homeDir: string): ZipResult {
     collect(dir, '', entries, { bytes: 0, entries: 0 })
     return { ok: true, data: new Uint8Array(buildZip(entries)) }
   } catch (error) {
-    if (error instanceof ZipLimitError) {
-      return { ok: false, status: 413, message: limitMessage(error.reason) }
-    }
-    return { ok: false, status: 409, message: 'Could not read the files in /root.' }
+    return zipError(error)
   } finally {
     dir.close()
   }

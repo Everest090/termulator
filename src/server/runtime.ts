@@ -81,6 +81,8 @@ export type ContainerSession = {
   readonly sandboxCpuQuota: SandboxQuotaMode
   /** File operations for a live sandbox that has no local home path. */
   readonly workspace?: ContainerWorkspace
+  /** Local upload hook that coordinates with the shell exit snapshot. */
+  upload?(req: Request): Promise<UploadResult>
   write(data: string): void
   resize(cols: number, rows: number): void
   /**

@@ -4,7 +4,6 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
-  rmSync,
   rmdirSync,
   statSync,
   unlinkSync,
@@ -12,6 +11,8 @@ import {
 } from 'node:fs'
 import { hostname } from 'node:os'
 import { join, resolve } from 'node:path'
+import { isProcessAlive, processStartTime } from './process-info'
+import { removeTree } from './remove-tree'
 import { defaultWorkspacesDir } from './workspace-store'
 
 // Tracks the workspace locks held by the current async call chain, so a
@@ -30,6 +31,7 @@ type LockInfo = {
   host: string
   token: string
   createdAt: number
+  processStart?: string
 }
 
 type LockSnapshot = {
@@ -97,16 +99,6 @@ function lockPath(workspaceId: string, resolvedDir: string): string {
   return join(resolvedDir, LOCK_DIR, `${encodeURIComponent(workspaceId)}.lock`)
 }
 
-function isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM'
-  }
-}
-
 function fileOlderThan(path: string, ms: number): boolean {
   try {
     return Date.now() - statSync(path).mtimeMs > ms
@@ -127,7 +119,8 @@ function parseLock(raw: string): LockInfo | null {
       typeof info.token === 'string' &&
       info.token.length > 0 &&
       typeof info.createdAt === 'number' &&
-      Number.isFinite(info.createdAt)
+      Number.isFinite(info.createdAt) &&
+      (info.processStart === undefined || typeof info.processStart === 'string')
     ) {
       return info as LockInfo
     }
@@ -138,7 +131,12 @@ function parseLock(raw: string): LockInfo | null {
 function isStaleInfo(path: string, info: LockInfo): boolean {
   if (info.host !== HOST) return fileOlderThan(path, LOCK_STALE_MS)
   if (info.pid === process.pid) return !heldTokens.has(info.token)
-  return !isProcessAlive(info.pid)
+  if (!isProcessAlive(info.pid)) return true
+  const currentStart = processStartTime(info.pid)
+  if (info.processStart && currentStart !== null) return info.processStart !== currentStart
+  // Older lock files have no process start time. Age them out so a reused
+  // PID cannot keep a stale lock forever.
+  return fileOlderThan(path, LOCK_STALE_MS)
 }
 
 function inspectLock(path: string): LockSnapshot {
@@ -192,11 +190,13 @@ async function acquireLock(
   const path = lockPath(workspaceId, resolvedDir)
   const token = crypto.randomUUID()
   const tempDir = join(locksDir, `.acquire-${process.pid}-${token}`)
+  const processStart = processStartTime(process.pid)
   const body = JSON.stringify({
     pid: process.pid,
     host: HOST,
     token,
     createdAt: Date.now(),
+    ...(processStart ? { processStart } : {}),
   } satisfies LockInfo)
   let acquired = false
   try {
@@ -221,7 +221,7 @@ async function acquireLock(
   } finally {
     if (!acquired) {
       try {
-        rmSync(tempDir, { recursive: true, force: true })
+        removeTree(tempDir)
       } catch {}
     }
   }

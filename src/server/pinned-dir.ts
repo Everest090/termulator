@@ -15,6 +15,16 @@ import {
 
 const OPEN_DIR_FLAGS = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
 const OPEN_FILE_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+const DOT = Buffer.from('.')
+const DOT_DOT = Buffer.from('..')
+const SLASH = 0x2f
+const NUL = 0x00
+
+export type PinnedDirEntry = {
+  raw: Buffer
+  /** UTF-8 name, or null when the bytes are not valid UTF-8. */
+  name: string | null
+}
 
 /**
  * A directory opened with O_DIRECTORY and O_NOFOLLOW. All child paths go
@@ -65,15 +75,40 @@ export class PinnedDir {
   }
 
   /** Path of one direct child, resolved under this pinned directory. */
-  entryPath(name: string): string {
-    if (!name || name === '.' || name === '..' || name.includes('/') || name.includes('\0')) {
-      throw new Error('Invalid entry name')
-    }
-    return `${this.path}/${name}`
+  entryPath(name: string): string
+  entryPath(name: Buffer): Buffer
+  entryPath(name: string | Buffer): string | Buffer {
+    return this.resolveEntryPath(name)
   }
 
-  list(): string[] {
-    return readdirSync(this.path)
+  private resolveEntryPath(name: string | Buffer): string | Buffer {
+    const base = this.path
+    if (typeof name === 'string') {
+      if (!name || name === '.' || name === '..' || name.includes('/') || name.includes('\0')) {
+        throw new Error('Invalid entry name')
+      }
+      return `${base}/${name}`
+    }
+    if (
+      name.length === 0 ||
+      name.equals(DOT) ||
+      name.equals(DOT_DOT) ||
+      name.includes(SLASH) ||
+      name.includes(NUL)
+    ) {
+      throw new Error('Invalid entry name')
+    }
+    return Buffer.concat([Buffer.from(`${base}/`), name])
+  }
+
+  listEntries(): PinnedDirEntry[] {
+    this.ensureOpen()
+    const names = readdirSync(this.path, { encoding: 'buffer' })
+    return names.map((value) => {
+      const raw = Buffer.from(value)
+      const name = raw.toString('utf8')
+      return { raw, name: Buffer.from(name, 'utf8').equals(raw) ? name : null }
+    })
   }
 
   stat(): Stats {
@@ -81,12 +116,12 @@ export class PinnedDir {
     return fstatSync(this.fd)
   }
 
-  lstat(name: string): Stats {
-    return lstatSync(this.entryPath(name))
+  lstat(name: string | Buffer): Stats {
+    return lstatSync(this.resolveEntryPath(name))
   }
 
-  openChildDir(name: string): PinnedDir {
-    const fd = openSync(this.entryPath(name), OPEN_DIR_FLAGS)
+  openChildDir(name: string | Buffer): PinnedDir {
+    const fd = openSync(this.resolveEntryPath(name), OPEN_DIR_FLAGS)
     try {
       if (!fstatSync(fd).isDirectory()) throw new Error('Not a directory')
     } catch (error) {
@@ -98,10 +133,10 @@ export class PinnedDir {
     return new PinnedDir(fd)
   }
 
-  openRegularFile(name: string): { fd: number; stat: Stats } | null {
+  openRegularFile(name: string | Buffer): { fd: number; stat: Stats } | null {
     let fd: number
     try {
-      fd = openSync(this.entryPath(name), OPEN_FILE_FLAGS)
+      fd = openSync(this.resolveEntryPath(name), OPEN_FILE_FLAGS)
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
       // The entry may vanish or turn into a symlink or special file during a scan.
@@ -123,24 +158,28 @@ export class PinnedDir {
     }
   }
 
-  createFile(name: string, mode = 0o600): number {
+  createFile(name: string | Buffer, mode = 0o600): number {
     return openSync(
-      this.entryPath(name),
+      this.resolveEntryPath(name),
       constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
       mode,
     )
   }
 
-  readlink(name: string): string {
-    return readlinkSync(this.entryPath(name))
+  readlink(name: string | Buffer): string {
+    return readlinkSync(this.resolveEntryPath(name))
   }
 
-  renameChild(from: string, to: string): void {
-    renameSync(this.entryPath(from), this.entryPath(to))
+  readlinkRaw(name: string | Buffer): Buffer {
+    return Buffer.from(readlinkSync(this.resolveEntryPath(name), { encoding: 'buffer' }))
   }
 
-  unlinkChild(name: string): void {
-    unlinkSync(this.entryPath(name))
+  renameChild(from: string | Buffer, to: string | Buffer): void {
+    renameSync(this.resolveEntryPath(from), this.resolveEntryPath(to))
+  }
+
+  unlinkChild(name: string | Buffer): void {
+    unlinkSync(this.resolveEntryPath(name))
   }
 }
 

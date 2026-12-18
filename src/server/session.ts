@@ -42,6 +42,12 @@ type ClientSocket = {
   close(code?: number, reason?: string): void
 }
 
+type WorkspaceAccess = {
+  homeDir: string | null
+  workspace?: ContainerWorkspace
+  upload?: ContainerSession['upload']
+}
+
 type Session = {
   id: string
   workspaceId: string
@@ -473,16 +479,14 @@ export class SessionManager {
   workspaceForSession(
     id: string,
     workspaceId: string,
-  ): { homeDir: string | null; workspace?: ContainerWorkspace } | null {
+  ): WorkspaceAccess | null {
     const session = this.sessions.get(id)
     if (!session || session.finished || session.workspaceId !== workspaceId) return null
     return this.workspaceAccess(session.container)
   }
 
   /** Live file access for any active session in this workspace. */
-  activeWorkspaceForWorkspace(
-    workspaceId: string,
-  ): { homeDir: string | null; workspace?: ContainerWorkspace } | null {
+  activeWorkspaceForWorkspace(workspaceId: string): WorkspaceAccess | null {
     for (const session of this.sessions.values()) {
       if (!session.finished && session.workspaceId === workspaceId) {
         return this.workspaceAccess(session.container)
@@ -491,13 +495,11 @@ export class SessionManager {
     return null
   }
 
-  private workspaceAccess(container: ContainerSession): {
-    homeDir: string | null
-    workspace?: ContainerWorkspace
-  } {
+  private workspaceAccess(container: ContainerSession): WorkspaceAccess {
     return {
       homeDir: container.homeDir,
       ...(container.workspace ? { workspace: container.workspace } : {}),
+      ...(container.upload ? { upload: container.upload } : {}),
     }
   }
 

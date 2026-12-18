@@ -82,6 +82,7 @@ jobs:
           cat /tmp/health.json
           grep -Eq '"runtime": *"managed"' /tmp/health.json
           grep -Eq '"containerImageReady": *true' /tmp/health.json
+          grep -Eq '"workspaceStoreReady": *true' /tmp/health.json
           grep -Eq '"authConfigured": *true' /tmp/health.json
           grep -Eq '"signInRequired": *true' /tmp/health.json
           status=starting

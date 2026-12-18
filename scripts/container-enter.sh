@@ -290,10 +290,27 @@ sys.exit(code)
 
 # Copy /root to a staging folder while the sandbox root is still mounted, and
 # move it into place only after the whole copy succeeds. A failed copy leaves
-# no save folder, so the server keeps the previous saved workspace.
+# no save folder, so the server keeps the previous saved workspace. Mark the
+# instance as exiting first, then wait for an in-progress upload so the
+# snapshot includes files that upload is writing.
 STAGE="$SAVE/root.tmp"
+EXITING="$INSTANCE/exiting"
+UPLOAD_LOCK="$INSTANCE/upload-lock"
+: > "$EXITING" 2>/dev/null || true
+lock_held=1
+waited=0
+deadline=$(( $(date +%s) + 30 ))
+while ! mkdir "$UPLOAD_LOCK" 2>/dev/null; do
+  if [ "$waited" -ge 1500 ] || [ "$(date +%s)" -ge "$deadline" ]; then
+    lock_held=0
+    break
+  fi
+  waited=$((waited + 1))
+  sleep 0.01 2>/dev/null || sleep 1
+done
 if mkdir "$STAGE" && cp -a "$ROOT/root/." "$STAGE/" 2>/dev/null; then
   mv "$STAGE" "$SAVE/root" 2>/dev/null || true
 fi
+if [ "$lock_held" = 1 ]; then rmdir "$UPLOAD_LOCK" 2>/dev/null || true; fi
 rm -rf "$STAGE" 2>/dev/null || true
 exit "$status"

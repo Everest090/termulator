@@ -1,6 +1,6 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { projectRoot } from '../src/server/container'
@@ -930,6 +930,40 @@ setInterval(() => {}, 1000)
       child.kill('SIGKILL')
     } catch {}
     await child.exited.catch(() => {})
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('shared SessionLimiter drops a lease whose live PID belongs to another process', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'coding-terminal-pid-reuse-'))
+  const owner = Bun.spawn(['sleep', '30'], { stdout: 'ignore', stderr: 'ignore' })
+  try {
+    mkdirSync(join(dir, '.limits'), { recursive: true })
+    writeFileSync(
+      join(dir, '.limits', 'state.json'),
+      JSON.stringify({
+        live: {
+          'stale-token': {
+            userKey: 'stale-user',
+            ip: '198.51.100.40',
+            host: hostname(),
+            pid: owner.pid,
+            seenAt: Date.now(),
+            processStart: '0',
+          },
+        },
+        startsByUser: {},
+        startsByIp: {},
+        rates: {},
+      }),
+    )
+    const limiter = new SessionLimiter(() => Date.now(), new SharedLimitStore(dir))
+    const next = await limiter.reserve('new-user', '198.51.100.41', 1)
+    expect(next.ok).toBe(true)
+    if (next.ok) await next.release()
+  } finally {
+    owner.kill()
+    await owner.exited
     rmSync(dir, { recursive: true, force: true })
   }
 })

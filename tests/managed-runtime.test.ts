@@ -14,6 +14,7 @@ import {
 } from '../src/server/e2b-runtime'
 import { createContainerRuntime, type ContainerStartOptions } from '../src/server/runtime'
 import { SessionManager } from '../src/server/session'
+import { withWorkspaceLock } from '../src/server/workspace-lock'
 import type { ServerMessage } from '../src/shared/types'
 
 setDefaultTimeout(15_000)
@@ -518,6 +519,53 @@ test('managed runtime aborts a pending sandbox create and kills the late sandbox
   }
 })
 
+test('managed runtime aborts a hung workspace restore and releases the lock', async () => {
+  const store = tempStore()
+  try {
+    const first = new FakeManagedSandbox()
+    const second = new FakeManagedSandbox()
+    let next = first
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      createSandbox: async () => next,
+    })
+    const workspaceId = wid(30)
+    const session = await runtime.start(startOptions({ sessionId: sid(30), workspaceId }))
+    first.files.seedFile('/root/saved.txt', 'saved\n')
+    expect(await session.stop()).toEqual({ ok: true })
+
+    let asked = false
+    second.files.getInfo = () => {
+      asked = true
+      return new Promise<ManagedSandboxEntry>(() => {})
+    }
+    next = second
+    const controller = new AbortController()
+    const starting = runtime.start(
+      startOptions({ sessionId: sid(31), workspaceId, signal: controller.signal }),
+    )
+    await waitFor('restore root check', () => asked)
+    controller.abort()
+    const result = await Promise.race([
+      starting.then(
+        () => 'resolved',
+        (error: Error) => `rejected:${error.message}`,
+      ),
+      sleep(500).then(() => 'pending'),
+    ])
+    expect(result).toContain('aborted')
+    expect(second.sandboxKills).toBe(1)
+    const free = await Promise.race([
+      withWorkspaceLock(workspaceId, () => 'free', store),
+      sleep(500).then(() => 'blocked'),
+    ])
+    expect(free).toBe('free')
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
 test('managed runtime kills the sandbox when PTY start fails', async () => {
   const store = tempStore()
   try {
@@ -531,6 +579,50 @@ test('managed runtime kills the sandbox when PTY start fails', async () => {
     await expect(runtime.start(startOptions())).rejects.toThrow('PTY start failed')
     expect(sandbox.sandboxKills).toBe(1)
     expect(sandbox.ptyKills).toEqual([])
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('managed runtime rejects a sandbox without file access', async () => {
+  const store = tempStore()
+  try {
+    const fake = new FakeManagedSandbox()
+    const withoutFiles = {
+      pty: fake.pty,
+      kill: () => fake.kill(),
+    } as unknown as ManagedSandbox
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      createSandbox: async () => withoutFiles,
+    })
+    await expect(runtime.start(startOptions())).rejects.toThrow('file access')
+    expect(fake.sandboxKills).toBe(1)
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('managed input queue drops writes above the queued byte limit', async () => {
+  const store = tempStore()
+  try {
+    const sandbox = new FakeManagedSandbox()
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      createSandbox: async () => sandbox,
+    })
+    const session = await runtime.start(startOptions())
+    const first = 'a'.repeat(40 * 1024)
+    const second = 'b'.repeat(40 * 1024)
+    const third = 'c'.repeat(10 * 1024)
+    session.write(first)
+    session.write(second)
+    session.write(third)
+    await waitFor('bounded input', () => sandbox.inputs.length === 2)
+    expect(sandbox.inputs.map((data) => data.byteLength)).toEqual([first.length, third.length])
+    expect(await session.stop()).toEqual({ ok: true })
   } finally {
     rmSync(store, { recursive: true, force: true })
   }

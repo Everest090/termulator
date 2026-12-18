@@ -162,13 +162,14 @@ Start the container again and check `/api/health` and a saved file.
 
 **Liveness:** `GET /api/health` must return HTTP 200 with `"ok": true`.
 
-**Readiness:** `/api/health` returns 200 even when `E2B_API_KEY` is missing.
-Require all of these fields:
+**Readiness:** `/api/health` returns 200 even when `E2B_API_KEY` is missing or
+the workspace store is not writable. Require all of these fields:
 
 ```json
 {
   "ok": true,
   "containerImageReady": true,
+  "workspaceStoreReady": true,
   "runtime": "managed",
   "authConfigured": true,
   "signInRequired": true
@@ -176,7 +177,11 @@ Require all of these fields:
 ```
 
 `containerImageReady` only checks that the E2B key is set. It does not call
-E2B. The E2B tests and a real session check E2B connectivity.
+E2B. `workspaceStoreReady` checks that the workspace disk can create the
+folders and replace the files used by saves, locks and shared limits. It is
+`false` when the disk is missing, read-only, or full. The Docker health check
+requires this field, so check it in a separate readiness probe too. The E2B
+tests and a real session check E2B connectivity.
 
 **Sign-in configuration:** `GET /api/auth/me` without a cookie should return:
 

@@ -3,7 +3,6 @@ import {
   closeSync,
   mkdirSync,
   mkdtempSync,
-  rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
@@ -15,6 +14,7 @@ import type {
   ManagedSandboxEntry,
 } from './e2b-runtime'
 import { PinnedDir, readFdLimited } from './pinned-dir'
+import { removeTree } from './remove-tree'
 import type { ContainerWorkspace } from './runtime'
 import { saveUploadsToTarget, type UploadResult, type UploadTarget } from './upload'
 import {
@@ -50,6 +50,39 @@ function validateEntryName(name: string): void {
   }
 }
 
+function abortError(): Error {
+  const error = new Error('Sandbox start aborted')
+  error.name = 'AbortError'
+  return error
+}
+
+function checkAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortError()
+}
+
+function waitForAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(abortError())
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = () => signal.removeEventListener('abort', onAbort)
+    const onAbort = () => {
+      cleanup()
+      reject(abortError())
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        cleanup()
+        resolve(value)
+      },
+      (error) => {
+        cleanup()
+        reject(error)
+      },
+    )
+  })
+}
+
 function entryKind(entry: ManagedSandboxEntry): EntryKind {
   if (entry.type === 'file') return 'file'
   if (entry.type === 'dir' || (entry.type as string) === 'directory') return 'dir'
@@ -77,9 +110,11 @@ function remotePath(dir: string, name: string): string {
 async function listDirectory(
   sandbox: ManagedSandbox,
   path: string,
+  signal?: AbortSignal,
 ): Promise<ManagedSandboxEntry[]> {
   if (!sandbox.files) throw new Error('Sandbox file access is not available')
-  const entries = await sandbox.files.list(path, OWNER)
+  checkAborted(signal)
+  const entries = await waitForAbort(sandbox.files.list(path, OWNER), signal)
   if (!Array.isArray(entries)) throw new Error('Bad sandbox directory listing')
   for (const entry of entries) {
     if (!entry || typeof entry.name !== 'string') throw new Error('Bad sandbox entry')
@@ -88,25 +123,38 @@ async function listDirectory(
   return entries
 }
 
-async function rootIsDirectory(sandbox: ManagedSandbox): Promise<boolean> {
+async function rootIsDirectory(
+  sandbox: ManagedSandbox,
+  signal?: AbortSignal,
+): Promise<boolean> {
   if (!sandbox.files) return false
   try {
+    checkAborted(signal)
     if (sandbox.files.getInfo) {
-      const info = await sandbox.files.getInfo(ROOT, OWNER)
+      const info = await waitForAbort(sandbox.files.getInfo(ROOT, OWNER), signal)
       if (info.type !== undefined || info.symlinkTarget !== undefined) {
         return entryKind(info) === 'dir'
       }
     }
-    await sandbox.files.list(ROOT, OWNER)
+    await waitForAbort(sandbox.files.list(ROOT, OWNER), signal)
     return true
   } catch {
+    if (signal?.aborted) throw abortError()
     return false
   }
 }
 
-async function readRemoteFile(sandbox: ManagedSandbox, path: string): Promise<Uint8Array> {
+async function readRemoteFile(
+  sandbox: ManagedSandbox,
+  path: string,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
   if (!sandbox.files) throw new Error('Sandbox file access is not available')
-  const raw = await sandbox.files.read(path, { format: 'bytes', ...OWNER })
+  checkAborted(signal)
+  const raw = await waitForAbort(
+    sandbox.files.read(path, { format: 'bytes', ...OWNER }),
+    signal,
+  )
   if (raw instanceof Uint8Array) return raw
   if (raw instanceof ArrayBuffer) return new Uint8Array(raw)
   if (ArrayBuffer.isView(raw)) {
@@ -120,14 +168,19 @@ async function readSymlinkTarget(
   sandbox: ManagedSandbox,
   entry: ManagedSandboxEntry,
   path: string,
+  signal?: AbortSignal,
 ): Promise<string | null> {
   if (typeof entry.symlinkTarget === 'string') return entry.symlinkTarget
   if (!sandbox.commands) return null
-  const result = await sandbox.commands.run(`readlink -- ${shellQuote(path)}`, {
-    user: 'root',
-    cwd: '/',
-    shell: ['/bin/sh', '-c'],
-  })
+  checkAborted(signal)
+  const result = await waitForAbort(
+    sandbox.commands.run(`readlink -- ${shellQuote(path)}`, {
+      user: 'root',
+      cwd: '/',
+      shell: ['/bin/sh', '-c'],
+    }),
+    signal,
+  )
   if (result.exitCode === 0 && typeof result.stdout === 'string') {
     return result.stdout.replace(/\n$/, '')
   }
@@ -353,7 +406,7 @@ export async function saveSandboxWorkspace(
     return { ok: false, message: WORKSPACE_SAVE_FAILED }
   } finally {
     try {
-      rmSync(tempDir, { recursive: true, force: true })
+      removeTree(tempDir)
     } catch {}
   }
 }
@@ -362,15 +415,22 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
-async function clearRemoteDir(sandbox: ManagedSandbox, path: string): Promise<void> {
+async function clearRemoteDir(
+  sandbox: ManagedSandbox,
+  path: string,
+  signal?: AbortSignal,
+): Promise<void> {
   if (!sandbox.files) throw new Error('Sandbox file access is not available')
-  const entries = await listDirectory(sandbox, path)
+  checkAborted(signal)
+  const entries = await listDirectory(sandbox, path, signal)
   for (const entry of entries) {
+    checkAborted(signal)
     const child = remotePath(path, entry.name)
     if (entryKind(entry) === 'dir') {
-      await clearRemoteDir(sandbox, child)
+      await clearRemoteDir(sandbox, child, signal)
     }
-    await sandbox.files.remove(child, OWNER)
+    checkAborted(signal)
+    await waitForAbort(sandbox.files.remove(child, OWNER), signal)
   }
 }
 
@@ -389,17 +449,23 @@ async function copyLocalDir(
   pinned: PinnedDir,
   remoteDir: string,
   commands: string[],
+  signal?: AbortSignal,
 ): Promise<void> {
   if (!sandbox.files) throw new Error('Sandbox file access is not available')
-  for (const name of pinned.list()) {
+  for (const entry of pinned.listEntries()) {
+    checkAborted(signal)
+    if (entry.name === null) {
+      throw new Error('Saved workspace has a file name that is not valid UTF-8')
+    }
+    const name = entry.name
     validateEntryName(name)
     const stat = pinned.lstat(name)
     const remoteChild = remotePath(remoteDir, name)
     if (stat.isDirectory()) {
-      await sandbox.files.makeDir(remoteChild, OWNER)
+      await waitForAbort(sandbox.files.makeDir(remoteChild, OWNER), signal)
       const child = pinned.openChildDir(name)
       try {
-        await copyLocalDir(sandbox, child, remoteChild, commands)
+        await copyLocalDir(sandbox, child, remoteChild, commands, signal)
       } finally {
         child.close()
       }
@@ -415,7 +481,8 @@ async function copyLocalDir(
       try {
         const data = readFdLimited(opened.fd, WORKSPACE_FILE_MAX_BYTES)
         if (!data) throw new Error('Saved workspace file is too large')
-        await sandbox.files.write(remoteChild, data, OWNER)
+        checkAborted(signal)
+        await waitForAbort(sandbox.files.write(remoteChild, data, OWNER), signal)
         addModeCommand(commands, remoteChild, opened.stat.mode & 0o777, 0o644)
       } finally {
         closeSync(opened.fd)
@@ -427,6 +494,7 @@ async function copyLocalDir(
 async function runRemoteCommands(
   sandbox: ManagedSandbox,
   commands: string[],
+  signal?: AbortSignal,
 ): Promise<void> {
   const api = sandbox.commands
   if (!api || commands.length === 0) return
@@ -434,11 +502,15 @@ async function runRemoteCommands(
   let chars = 0
   const flush = async () => {
     if (chunk.length === 0) return
-    const result = await api.run(chunk.join('\n'), {
-      user: 'root',
-      cwd: '/',
-      shell: ['/bin/sh', '-c'],
-    })
+    checkAborted(signal)
+    const result = await waitForAbort(
+      api.run(chunk.join('\n'), {
+        user: 'root',
+        cwd: '/',
+        shell: ['/bin/sh', '-c'],
+      }),
+      signal,
+    )
     if (typeof result.exitCode === 'number' && result.exitCode !== 0) {
       throw new Error('Could not finish restoring sandbox files')
     }
@@ -446,6 +518,7 @@ async function runRemoteCommands(
     chars = 0
   }
   for (const command of commands) {
+    checkAborted(signal)
     if (
       chunk.length > 0 &&
       (chunk.length >= MAX_RESTORE_COMMAND_LINES ||
@@ -467,19 +540,24 @@ export async function restoreSandboxWorkspace(
   sandbox: ManagedSandbox,
   workspaceId: string,
   workspacesDir?: string,
+  signal?: AbortSignal,
 ): Promise<void> {
+  checkAborted(signal)
   const saved = savedWorkspaceRoot(workspaceId, workspacesDir)
   if (!saved) return
-  if (!(await rootIsDirectory(sandbox))) {
+  if (!(await rootIsDirectory(sandbox, signal))) {
     throw new Error('Managed sandbox /root is not available')
   }
-  await clearRemoteDir(sandbox, ROOT)
+  checkAborted(signal)
+  await clearRemoteDir(sandbox, ROOT, signal)
+  checkAborted(signal)
   const root = PinnedDir.open(saved)
   if (!root) throw new Error('Saved workspace is not available')
   const commands: string[] = []
   try {
-    await copyLocalDir(sandbox, root, ROOT, commands)
-    await runRemoteCommands(sandbox, commands)
+    await copyLocalDir(sandbox, root, ROOT, commands, signal)
+    checkAborted(signal)
+    await runRemoteCommands(sandbox, commands, signal)
   } finally {
     root.close()
   }

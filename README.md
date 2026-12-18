@@ -110,7 +110,7 @@ shared use.
 - `src/server/upload.ts` — checks upload requests: file count, names, sizes,
   workspace limits, and safe writes into the live `/root` folder.
 - `src/server/archive.ts` — builds the workspace zip with the same size limits
-  and skips unsafe names and symlinks.
+  and skips unsafe names, non-UTF-8 names and symlinks.
 - `src/server/session.ts` — one sandbox per session ID. It calls the sandbox
   runtime to start and stop a sandbox, passes input/output and resize, applies
   time, output and abuse limits, and waits for stop and workspace save work
@@ -301,8 +301,8 @@ session keeps running unless the shell exits. When a limit ends the shell, the
 client shows the clear stop message for that limit. The server still tries to
 save `/root` if it is within the saved workspace limits. The writable tmpfs
 layer is removed when the sandbox stops; the container copies `/root` to the
-host before a normal exit, and a forced stop saves `/root` while the sandbox
-is alive.
+host before a normal exit and waits for a running upload first, and a forced
+stop saves `/root` while the sandbox is alive.
 These limits guard against mistakes and simple abuse. They do not make a
 hardened sandbox.
 
@@ -484,8 +484,11 @@ sandbox.
 
 The constants and messages live in `src/server/limits.ts` and
 `src/server/sandbox-limits.ts`, and `/api/health` reports the runtime name,
-bind address, sign-in configuration state, limit values, CPU limits and local
-memory and CPU quota modes (`cgroup` or `per-process`).
+bind address, sign-in configuration state, whether the workspace store can
+write and replace files (`workspaceStoreReady`), limit values, CPU limits and
+local memory and CPU quota modes (`cgroup` or `per-process`). The Docker
+health check requires `workspaceStoreReady` so a missing or read-only disk
+fails readiness.
 
 ### Audit logs and metrics
 
@@ -643,13 +646,17 @@ when the session ends. Uploads need a connected session. Limits:
   workspace. A download or usage check waits for a running upload to finish,
   so the zip and totals include complete files and no temporary upload files.
   A session stop waits for a running upload too, then saves the uploaded files.
+  If the shell exits while an upload is running, the exit snapshot waits for
+  the upload to finish; an upload that starts while the session is already
+  ending gets a 409 response.
 
 **Download zip** makes `workspace.zip` from the files and folders in `/root`,
 including hidden files. It uses the live session files while a session is
 running and the saved workspace copy after the session ends. Before a
 workspace has saved files, it contains the base sample programs. Symbolic
-links and names with a backslash or control character are left out of the
-zip. If `/root` is over the 32 MB, 1,000 entry or 10 MB file limit, the
+links, names with a backslash or control character, and names that are not
+valid UTF-8 are left out of the zip. If `/root` is over the 32 MB, 1,000 entry
+or 10 MB file limit, or a path is too long to store in a zip entry, the
 download is refused with a message.
 
 Both endpoints need a signed-in allowlist cookie, the session cookie and the

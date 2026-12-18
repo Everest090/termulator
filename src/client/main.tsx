@@ -228,6 +228,7 @@ function App() {
   const [downloading, setDownloading] = useState(false)
   const [usage, setUsage] = useState<WorkspaceUsage | null>(null)
   const [runtimeName, setRuntimeName] = useState<'local' | 'managed' | null>(null)
+  const [displaced, setDisplaced] = useState(false)
 
   useEffect(() => {
     let cancelled = false
@@ -319,6 +320,7 @@ function App() {
 
     const terminal = new XTerm({
       cursorBlink: true,
+      screenReaderMode: true,
       fontFamily:
         'ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace',
       fontSize: 14,
@@ -414,6 +416,13 @@ function App() {
 
     const reconnectNow = () => {
       if (disposed || connecting || terminalEndedRef.current) return
+      const current = wsRef.current
+      if (
+        current &&
+        (current.readyState === WebSocket.CONNECTING || current.readyState === WebSocket.OPEN)
+      ) {
+        return
+      }
       clearReconnectTimer()
       reconnectAttempt = 0
       const previous = wsRef.current
@@ -470,6 +479,7 @@ function App() {
 
       ws.onopen = () => {
         if (disposed || wsRef.current !== ws) return
+        setStatus((current) => (current === 'reconnecting' ? 'connecting' : current))
         ws.send(
           JSON.stringify({
             type: 'resize',
@@ -535,6 +545,7 @@ function App() {
         if (event.code === 4001) {
           terminalEndedRef.current = true
           clearReconnectTimer()
+          setDisplaced(true)
           setStatus('ended')
           setNotice('This session opened in another window. Reload the page to take over.')
           return
@@ -753,7 +764,9 @@ function App() {
             type="button"
             className="new-session"
             onClick={() => void startNewSession()}
-            disabled={restarting || status === 'connecting' || status === 'reconnecting'}
+            disabled={
+              displaced || restarting || status === 'connecting' || status === 'reconnecting'
+            }
           >
             {restarting ? 'Starting…' : 'New session'}
           </button>

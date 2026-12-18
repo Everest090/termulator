@@ -1,5 +1,5 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { projectRoot, rootfsReady } from '../src/server/container'
 import type { ServerMessage } from '../src/shared/types'
@@ -222,10 +222,112 @@ test('failed local sandbox start clears the reported quota mode', () =>
   }),
 )
 
-test('aborted local sandbox start clears the reported quota mode', () =>
-  expectStartClearsQuota('quota-start-abort', {
-    TERMINAL_TEST_SANDBOX_ABORT_AFTER_QUOTA: '1',
-  }),
+async function expectAttachCancelClearsQuota(name: string): Promise<void> {
+  if (!rootfsReady()) {
+    throw new Error(
+      'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
+    )
+  }
+
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', `e2e-${name}-`))
+  const workspacesDir = join(tempRoot, 'workspaces')
+  const cgroupDir = makeFakeCgroupDir(tempRoot)
+  const servers: SharedServer[] = []
+  const sockets: TerminalSocket[] = []
+  try {
+    const server = await startSharedStoreServer(
+      tempRoot,
+      workspacesDir,
+      name,
+      servers,
+      {
+        TERMINAL_DISABLE_SANDBOX_CGROUPS: '0',
+        TERMINAL_SANDBOX_CGROUP_DIR: cgroupDir,
+        TERMINAL_TEST_SANDBOX_PAUSE_AFTER_ATTACH: '1',
+      },
+    )
+    const getHealth = async () =>
+      (await (await fetch(`${server.base}/api/health`)).json()) as {
+        sandboxMemoryQuota: string
+        sandboxCpuQuota: string
+      }
+    expect(await getHealth()).toMatchObject({
+      sandboxMemoryQuota: 'cgroup',
+      sandboxCpuQuota: 'cgroup',
+    })
+
+    const jar: CookieJar = new Map()
+    expect((await signIn(server.base, jar, 'alice@example.test')).status).toBe(200)
+    const socket = await connectSocket(server.base, server.port, jar)
+    sockets.push(socket)
+    const cgroupPath = join(cgroupDir, `sandbox-${socket.sessionId}`)
+    const attachedPid = await waitFor(
+      'sandbox process attach to cgroup',
+      () => {
+        try {
+          const pid = readFileSync(join(cgroupPath, 'cgroup.procs'), 'utf8').trim()
+          return /^\d+$/.test(pid) ? Number(pid) : false
+        } catch {
+          return false
+        }
+      },
+    )
+    expect(attachedPid).toBeGreaterThan(0)
+    expect(socket.controls.some((m) => m.type === 'ready')).toBe(false)
+
+    const end = await fetch(`${server.base}/api/session/end`, {
+      method: 'POST',
+      headers: { Cookie: cookieHeader(jar) },
+    })
+    expect(end.status).toBe(200)
+    await end.arrayBuffer()
+    const ended = await waitFor(
+      'pending attached start ended message',
+      () =>
+        socket.controls.find(
+          (m): m is Extract<ServerMessage, { type: 'ended' }> =>
+            m.type === 'ended',
+        ),
+    )
+    expect(ended).toEqual({
+      type: 'ended',
+      message: 'You ended this session. Start a new session to continue.',
+    })
+    expect(await socket.closed).toEqual({ code: 1000, reason: 'stopped' })
+    await waitFor(
+      'cgroup folder removal after attach cancellation',
+      () => !existsSync(cgroupPath),
+      10_000,
+    )
+    const health = await waitFor(
+      'quota fallback health after attach cancellation',
+      async () => {
+        const current = await getHealth()
+        return current.sandboxMemoryQuota === 'per-process' &&
+          current.sandboxCpuQuota === 'per-process'
+          ? current
+          : false
+      },
+    )
+    expect(health).toMatchObject({
+      sandboxMemoryQuota: 'per-process',
+      sandboxCpuQuota: 'per-process',
+    })
+    expect(existsSync(cgroupPath)).toBe(false)
+  } finally {
+    for (const socket of sockets) socket.close()
+    for (const server of servers) {
+      try {
+        server.proc.kill('SIGKILL')
+      } catch {}
+      await server.proc.exited
+    }
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
+}
+
+test('cancelled local sandbox start after process attach clears the reported quota mode', () =>
+  expectAttachCancelClearsQuota('quota-start-cancel-attach'),
 )
 
 async function expectCancelClearsQuota(name: string, keepCgroup = false): Promise<void> {
@@ -256,6 +358,10 @@ async function expectCancelClearsQuota(name: string, keepCgroup = false): Promis
       (await (await fetch(`${server.base}/api/health`)).json()) as {
         sandboxMemoryQuota: string
         sandboxCpuQuota: string
+      }
+    const getMetrics = async () =>
+      (await (await fetch(`${server.base}/api/metrics`)).json()) as {
+        cgroupRemovalFailures: number
       }
     expect(await getHealth()).toMatchObject({
       sandboxMemoryQuota: 'cgroup',
@@ -306,6 +412,7 @@ async function expectCancelClearsQuota(name: string, keepCgroup = false): Promis
       sandboxCpuQuota: 'per-process',
     })
     expect(existsSync(cgroupPath)).toBe(keepCgroup)
+    expect((await getMetrics()).cgroupRemovalFailures).toBe(keepCgroup ? 1 : 0)
   } finally {
     for (const socket of sockets) socket.close()
     for (const server of servers) {

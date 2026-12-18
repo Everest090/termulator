@@ -593,18 +593,18 @@ lower the total CPU time cap. Set
 use the memory fallback. Set `TERMINAL_TEST_SANDBOX_CPU_CGROUP_FAIL_ONCE=1`
 to make the first sandbox use the CPU fallback. Set
 `TERMINAL_TEST_SANDBOX_FAIL_AFTER_QUOTA=1` to make a local sandbox start fail
-after quota creation. Set `TERMINAL_TEST_SANDBOX_ABORT_AFTER_QUOTA=1` to make
-a local sandbox start abort after quota creation. Set
-`TERMINAL_TEST_SANDBOX_PAUSE_AFTER_QUOTA=1` to make a local sandbox start wait
-after quota creation until it is cancelled. Set
+after quota creation. Set `TERMINAL_TEST_SANDBOX_PAUSE_AFTER_QUOTA=1` to make
+a local sandbox start wait after quota creation until it is cancelled. Set
+`TERMINAL_TEST_SANDBOX_PAUSE_AFTER_ATTACH=1` to make a local sandbox start
+wait after the process is attached to its cgroup until it is cancelled. Set
 `TERMINAL_TEST_REQUIRE_SANDBOX_CGROUP=1` to make the real cgroup tests fail
 instead of skip when cgroup mode is unavailable. All test-only environment
 settings live in `src/server/test-hooks.ts`. The end-to-end tests use these settings
 and the cgroup switch to test the fallback paths, the CPU limit stop message,
 and the saved `/root` files. On a Linux host that can
 write cgroup v2 with the memory and CPU controllers, the real cgroup tests
-also run memory and CPU enforcement checks. The CPU test also needs at least
-two CPUs. Other hosts skip those tests.
+also run memory, CPU bandwidth, and total CPU time enforcement checks. The CPU
+bandwidth test also needs at least two CPUs. Other hosts skip those tests.
 
 Set `TERMINAL_WORKSPACES_DIR` to use one workspace store from more than one
 server process. All processes must use the same folder. Lock entries live in a

@@ -7,6 +7,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { operatorMetrics } from './metrics'
 import {
   SANDBOX_CPU_PERIOD_US,
   SANDBOX_CPU_QUOTA_US,
@@ -163,6 +164,11 @@ export class SandboxMemoryQuotaManager {
 
   constructor(private readonly options: SandboxMemoryQuotaOptions = {}) {}
 
+  /** Folder that holds sandbox cgroup folders, or null when cgroups are unavailable. */
+  get rootPath(): string | null {
+    return this.resolve()?.path ?? null
+  }
+
   get mode(): SandboxMemoryQuotaMode {
     if (!this.resolve()) return 'per-process'
     return this.observedMemory ?? 'cgroup'
@@ -293,9 +299,12 @@ export async function attachGatedProcess(
 /** Removes a sandbox cgroup, retrying briefly while its last processes exit. */
 export async function releaseSandboxMemoryQuota(
   quota: SandboxMemoryQuota,
-): Promise<void> {
+): Promise<boolean> {
   for (let attempt = 0; attempt < 25; attempt++) {
-    if (quota.remove()) return
+    if (quota.remove()) return true
     await Bun.sleep(10)
   }
+  console.warn(`Could not remove sandbox cgroup ${quota.path} after retries.`)
+  operatorMetrics.recordCgroupRemovalFailure()
+  return false
 }

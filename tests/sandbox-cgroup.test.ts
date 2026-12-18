@@ -10,9 +10,11 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import { projectRoot } from '../src/server/container'
+import { operatorMetrics } from '../src/server/metrics'
 import {
   attachGatedProcess,
   gatedCommand,
+  releaseSandboxMemoryQuota,
   SandboxMemoryQuotaManager,
 } from '../src/server/sandbox-cgroup'
 import {
@@ -311,6 +313,36 @@ test('gated command waits for the server to attach its process', async () => {
   expect(attachedPid).toBe(proc.pid)
   expect(await new Response(proc.stdout).text()).toBe('ready\n')
   expect(await proc.exited).toBe(0)
+})
+
+test('failed cgroup removal warns and records a metric after retries', async () => {
+  const originalWarn = console.warn
+  const warnings: string[] = []
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(' '))
+  }
+  const before = operatorMetrics.snapshot().cgroupRemovalFailures
+  try {
+    let attempts = 0
+    const released = await releaseSandboxMemoryQuota({
+      path: '/fake/sandbox-stuck',
+      memory: true,
+      cpu: true,
+      attach() {},
+      remove() {
+        attempts += 1
+        return false
+      },
+    })
+    expect(released).toBe(false)
+    expect(attempts).toBe(25)
+    expect(warnings).toEqual([
+      'Could not remove sandbox cgroup /fake/sandbox-stuck after retries.',
+    ])
+    expect(operatorMetrics.snapshot().cgroupRemovalFailures).toBe(before + 1)
+  } finally {
+    console.warn = originalWarn
+  }
 })
 
 test('gated process resumes when cgroup attach fails', async () => {

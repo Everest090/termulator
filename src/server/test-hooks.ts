@@ -40,25 +40,34 @@ export function testFailSandboxAfterQuota(): boolean {
   return process.env.TERMINAL_TEST_SANDBOX_FAIL_AFTER_QUOTA === '1'
 }
 
-export function testAbortSandboxAfterQuota(): boolean {
-  return process.env.TERMINAL_TEST_SANDBOX_ABORT_AFTER_QUOTA === '1'
-}
-
 export function testRequireSandboxCgroup(): boolean {
   return process.env.TERMINAL_TEST_REQUIRE_SANDBOX_CGROUP === '1'
+}
+
+function pauseUntilAborted(
+  enabled: boolean,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!enabled || !signal || signal.aborted) return Promise.resolve()
+  return new Promise<void>((resolve) => {
+    signal.addEventListener('abort', () => resolve(), { once: true })
+  })
 }
 
 export function testPauseSandboxAfterQuota(
   signal?: AbortSignal,
 ): Promise<void> {
-  if (
-    process.env.TERMINAL_TEST_SANDBOX_PAUSE_AFTER_QUOTA !== '1' ||
-    !signal ||
-    signal.aborted
-  ) {
-    return Promise.resolve()
-  }
-  return new Promise<void>((resolve) => {
-    signal.addEventListener('abort', () => resolve(), { once: true })
-  })
+  return pauseUntilAborted(
+    process.env.TERMINAL_TEST_SANDBOX_PAUSE_AFTER_QUOTA === '1',
+    signal,
+  )
+}
+
+export function testPauseSandboxAfterAttach(
+  signal?: AbortSignal,
+): Promise<void> {
+  return pauseUntilAborted(
+    process.env.TERMINAL_TEST_SANDBOX_PAUSE_AFTER_ATTACH === '1',
+    signal,
+  )
 }

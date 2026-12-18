@@ -83,6 +83,7 @@ export class Metrics {
   private readonly pruneRemovalsByReason = zeroCounts(PRUNE_REMOVAL_REASONS)
   private signInFailures = 0
   private readonly signInFailuresByReason = zeroCounts(SIGN_IN_FAILURE_REASONS)
+  private cgroupRemovalFailures = 0
 
   constructor(private readonly now: () => number = () => Date.now()) {
     this.startedAtMs = this.now()
@@ -122,6 +123,10 @@ export class Metrics {
     this.signInFailuresByReason[reason] += 1
   }
 
+  recordCgroupRemovalFailure(): void {
+    this.cgroupRemovalFailures += 1
+  }
+
   snapshot(gauges: MetricsGauges = {}) {
     return {
       startedAt: new Date(this.startedAtMs).toISOString(),
@@ -150,6 +155,7 @@ export class Metrics {
         total: this.signInFailures,
         byReason: { ...this.signInFailuresByReason },
       },
+      cgroupRemovalFailures: this.cgroupRemovalFailures,
     }
   }
 }

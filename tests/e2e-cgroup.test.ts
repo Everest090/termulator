@@ -1,9 +1,14 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
 import { join } from 'node:path'
 import { projectRoot, rootfsReady } from '../src/server/container'
+import { readCgroupCpuUsageMs } from '../src/server/sandbox-cpu'
 import { sandboxCgroups } from '../src/server/sandbox-cgroup'
+import {
+  SANDBOX_CPU_PERIOD_US,
+  SANDBOX_CPU_QUOTA_US,
+} from '../src/server/sandbox-limits'
 import { testRequireSandboxCgroup } from '../src/server/test-hooks'
 import type { ServerMessage } from '../src/shared/types'
 import {
@@ -216,6 +221,136 @@ test.skipIf(!requireCgroup && !cpuCgroupCapable)(
       expect((output.match(/CPU-DONE-[1-4]/g) ?? []).length).toBe(4)
       socket.ws.send(JSON.stringify({ type: 'input', data: 'exit 0\r' }))
       await waitForGenericExit(socket, 'real cgroup CPU session', 0)
+    } finally {
+      for (const socket of sockets) socket.close()
+      for (const server of servers) {
+        try {
+          server.proc.kill('SIGKILL')
+        } catch {}
+        await server.proc.exited
+      }
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
+  },
+)
+
+const cpuQuotaCapable = sandboxCgroups.cpuMode === 'cgroup'
+
+test.skipIf(!requireCgroup && !cpuQuotaCapable)(
+  'real-sandbox cgroup total CPU time cap stops the session using cpu.stat',
+  async () => {
+    if (!rootfsReady()) {
+      throw new Error(
+        'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
+      )
+    }
+    if (requireCgroup) expect(sandboxCgroups.cpuMode).toBe('cgroup')
+    const cgroupRoot = sandboxCgroups.rootPath
+    if (!cgroupRoot) throw new Error('Sandbox cgroup folder is unavailable')
+
+    const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-cgroup-cpu-total-'))
+    const workspacesDir = join(tempRoot, 'workspaces')
+    const servers: SharedServer[] = []
+    const sockets: TerminalSocket[] = []
+    try {
+      const auditLog = join(tempRoot, 'audit.log')
+      const server = await startSharedStoreServer(
+        tempRoot,
+        workspacesDir,
+        'cgroup-cpu-total',
+        servers,
+        {
+          TERMINAL_AUDIT_LOG: auditLog,
+          TERMINAL_TEST_SANDBOX_CPU_SECONDS: '2',
+        },
+      )
+      const healthResponse = await fetch(`${server.base}/api/health`)
+      expect(healthResponse.status).toBe(200)
+      expect(await healthResponse.json()).toMatchObject({
+        sandboxCpuQuota: 'cgroup',
+        sandboxMaxCpuSeconds: 2,
+      })
+      const socket = await openAliceSession(server, sockets)
+      expect(socket.controls.find((m) => m.type === 'ready')).toEqual(
+        expect.objectContaining({
+          type: 'ready',
+          sandboxCpuQuota: 'cgroup',
+        }),
+      )
+      const cgroupPath = join(
+        cgroupRoot,
+        `sandbox-${encodeURIComponent(socket.sessionId)}`,
+      )
+      const marker = `cpu-cap-${Math.random().toString(36).slice(2, 8)}`
+      socket.ws.send(
+        JSON.stringify({
+          type: 'input',
+          data: `echo ${marker} > /root/cpu-cap.txt; python3 -c 'while True: pass'\r`,
+        }),
+      )
+
+      let maxCpuMs = 0
+      let sawCpuStat = false
+      let sawCpuMax: string | null = null
+      let ended: Extract<ServerMessage, { type: 'ended' }> | undefined
+      const deadline = Date.now() + 20_000
+      while (Date.now() < deadline) {
+        const usageMs = readCgroupCpuUsageMs(cgroupPath)
+        if (usageMs !== null) {
+          sawCpuStat = true
+          maxCpuMs = Math.max(maxCpuMs, usageMs)
+        }
+        if (sawCpuMax === null) {
+          try {
+            sawCpuMax = readFileSync(join(cgroupPath, 'cpu.max'), 'utf8').trim()
+          } catch {}
+        }
+        ended = socket.controls.find(
+          (m): m is Extract<ServerMessage, { type: 'ended' }> => m.type === 'ended',
+        )
+        if (ended) break
+        await Bun.sleep(10)
+      }
+      if (!ended) throw new Error('Timed out waiting for real cgroup CPU time cap')
+
+      expect(sawCpuStat).toBe(true)
+      expect(sawCpuMax).toBe(`${SANDBOX_CPU_QUOTA_US} ${SANDBOX_CPU_PERIOD_US}`)
+      expect(maxCpuMs).toBeGreaterThanOrEqual(1_800)
+      expect(maxCpuMs).toBeLessThan(4_000)
+      expect(ended).toEqual({
+        type: 'ended',
+        message:
+          'This session reached its CPU limit and was stopped. Your files in /root are saved.',
+      })
+      expect(await socket.closed).toEqual({ code: 1000, reason: 'limit' })
+      const events = readSessionAuditEvents(auditLog, socket.sessionId)
+      expect(events).toContainEqual(
+        expect.objectContaining({ event: 'limit.stopped', limit: 'cpu', phase: 'running' }),
+      )
+      expect(events).toContainEqual(
+        expect.objectContaining({ event: 'session.ended', reason: 'limit', limit: 'cpu', saved: true }),
+      )
+      await waitFor(
+        'real cgroup folder removal after CPU time cap',
+        () => !existsSync(cgroupPath),
+        10_000,
+      )
+
+      const reopened = await openAliceSession(server, sockets)
+      reopened.ws.send(
+        JSON.stringify({
+          type: 'input',
+          data: `cat /root/cpu-cap.txt; echo REOPEN-${marker}-END\r`,
+        }),
+      )
+      await waitFor(
+        'real cgroup saved CPU workspace file',
+        () => reopened.output().includes(`REOPEN-${marker}-END`),
+        15_000,
+      )
+      expect(reopened.output()).toContain(marker)
+      reopened.ws.send(JSON.stringify({ type: 'input', data: 'exit 0\r' }))
+      await waitForGenericExit(reopened, 'real cgroup CPU time cap reopened session', 0)
     } finally {
       for (const socket of sockets) socket.close()
       for (const server of servers) {

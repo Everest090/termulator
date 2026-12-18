@@ -26,8 +26,8 @@ import {
   sandboxCgroups,
 } from './sandbox-cgroup'
 import {
-  testAbortSandboxAfterQuota,
   testFailSandboxAfterQuota,
+  testPauseSandboxAfterAttach,
   testPauseSandboxAfterQuota,
 } from './test-hooks'
 import { startSandboxCpuWatch, type SandboxCpuWatch } from './sandbox-cpu'
@@ -115,9 +115,9 @@ export class LocalContainerRuntime implements ContainerRuntime {
     }
 
     let quota = sandboxCgroups.create(sessionId)
-    const releaseQuota = (): Promise<void> => {
+    const releaseQuota = (): Promise<boolean> => {
       const current = quota
-      if (!current) return Promise.resolve()
+      if (!current) return Promise.resolve(true)
       quota = null
       return releaseSandboxMemoryQuota(current)
     }
@@ -170,7 +170,8 @@ export class LocalContainerRuntime implements ContainerRuntime {
       removeInstance(sessionId)
       throw error
     }
-    if (signal?.aborted || testAbortSandboxAfterQuota()) {
+    await testPauseSandboxAfterAttach(signal)
+    if (signal?.aborted) {
       try {
         proc.kill('SIGKILL')
       } catch {}

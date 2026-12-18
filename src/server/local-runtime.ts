@@ -210,6 +210,8 @@ export class LocalContainerRuntime implements ContainerRuntime {
         } catch {}
         await releaseQuota()
         // The container script copies /root to saveDir before a normal exit.
+        // A cgroup OOM group kill stops the wrapper before that copy, so this
+        // save fails and the stop message reports that files were not saved.
         if (!saved) saved = saveWorkspace(workspaceId, saveDir)
         try {
           removeInstance(sessionId)
@@ -223,7 +225,7 @@ export class LocalContainerRuntime implements ContainerRuntime {
       })
       return stopPromise
     }
-    memoryWatch = quota
+    memoryWatch = quota?.memory
       ? null
       : startSandboxMemoryWatch({
           pid: proc.pid,
@@ -252,7 +254,7 @@ export class LocalContainerRuntime implements ContainerRuntime {
       exited = true
       stopWatches()
       const flags = readSandboxExitFlags(instance)
-      const oomKilled = quota ? readCgroupOomKilled(quota.path) : false
+      const oomKilled = quota?.memory ? readCgroupOomKilled(quota.path) : false
       void releaseQuota()
       const limit: SandboxLimitKind | null = classifySandboxExit({
         code,

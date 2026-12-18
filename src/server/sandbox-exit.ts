@@ -32,11 +32,16 @@ export function readSandboxExitFlags(
   }
 }
 
-/** True when a sandbox cgroup's memory.events shows a kernel OOM kill. */
+/**
+ * True when a sandbox cgroup's memory.events shows a kernel OOM group kill.
+ * The sandbox sets memory.oom.group=1, so this means the OOM stopped the whole
+ * session. A single-process oom_kill can come from an earlier worker kill and
+ * stays in memory.events after a later user kill.
+ */
 export function readCgroupOomKilled(cgroupPath: string): boolean {
   try {
     const raw = readFileSync(join(cgroupPath, 'memory.events'), 'utf8')
-    return /^oom_kill\s+[1-9]\d*\s*$/m.test(raw)
+    return /^oom_group_kill\s+[1-9]\d*\s*$/m.test(raw)
   } catch {
     return false
   }

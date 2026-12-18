@@ -231,10 +231,13 @@ available, or host watchdogs when not:
   sandbox user namespace, so one sandbox cannot block forks in another. A fork
   past the limit fails with a resource error, and the shell can exit.
 - Memory: 512 MB total for one sandbox, including writable tmpfs pages. With
-  cgroup v2, the server creates one cgroup per sandbox with `memory.max=512M`
-  and `memory.swap.max=0`, so all processes and tmpfs pages together cannot
-  pass 512 MB. When the total reaches the cap, the kernel OOM killer stops a
-  process in the sandbox; the session can continue if the shell survives.
+  cgroup v2, the server creates one cgroup per sandbox with `memory.max=512M`,
+  `memory.swap.max=0` and `memory.oom.group=1`, so all processes and tmpfs
+  pages together cannot pass 512 MB. When the total reaches the cap, the
+  kernel OOM killer stops every process in the sandbox and the session stops
+  with the memory limit message. Because the whole sandbox stops at once, the
+  wrapper cannot copy `/root` first, so the message says the files could not
+  be saved.
   Without a usable memory cgroup, a host watchdog every 50 ms sums host RSS
   for the sandbox process tree and the used space of its tmpfs mounts. When
   the total passes 512 MB, it kills the largest processes until the total is

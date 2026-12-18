@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { projectRoot, rootfsReady } from '../src/server/container'
 import { MAX_REQUESTS_PER_USER } from '../src/server/limits'
+import { sandboxCgroups } from '../src/server/sandbox-cgroup'
 import {
   SANDBOX_MAX_CPU_PERCENT,
   SANDBOX_MAX_CPU_SECONDS,
@@ -610,27 +611,32 @@ async function runSandboxLimits(disableCgroups: boolean): Promise<void> {
     expect(afterMemory.output).toContain(`STILL-${afterMemory.tag}-4`)
     const nodeResult = await runCommand(aliceMemory, 'node hello.js')
     expect(nodeResult.output).toContain('hello from Node.js 3')
-    // Four children each stay below the per-process cap but pass the total
-    // memory cap together, so at least one is stopped before it reports in.
-    // Each worker writes its marker only after a delay, so a killed worker
-    // cannot leave a marker behind.
-    const aggregate = await runCommand(
-      aliceMemory,
-      "rm -f /tmp/agg-ok-*; for i in 1 2 3 4; do python3 -c 'import sys,time; x=bytearray(150*1024*1024); x[::4096]=b\"X\"*((len(x)+4095)//4096); time.sleep(2); open(\"/tmp/agg-ok-\"+sys.argv[1],\"w\").write(\"ok\")' $i & done; sleep 3; echo \"AGG-OK-$(ls /tmp/agg-ok-* 2>/dev/null | wc -l)\"; wait",
-    )
-    expect(aggregate.output).toContain('AGG-OK-')
-    const aggregateCount = Number(
-      aggregate.output.match(/AGG-OK-(\d+)/)?.[1],
-    )
-    expect(aggregateCount).toBeLessThan(4)
+    // The fallback watchdog kills workers and leaves the shell alive. A cgroup
+    // OOM group kill stops the whole sandbox, so the dedicated cgroup e2e test
+    // covers that path instead.
+    if (health.sandboxMemoryQuota !== 'cgroup') {
+      // Four children each stay below the per-process cap but pass the total
+      // memory cap together, so at least one is stopped before it reports in.
+      // Each worker writes its marker only after a delay, so a killed worker
+      // cannot leave a marker behind.
+      const aggregate = await runCommand(
+        aliceMemory,
+        "rm -f /tmp/agg-ok-*; for i in 1 2 3 4; do python3 -c 'import sys,time; x=bytearray(150*1024*1024); x[::4096]=b\"X\"*((len(x)+4095)//4096); time.sleep(2); open(\"/tmp/agg-ok-\"+sys.argv[1],\"w\").write(\"ok\")' $i & done; sleep 3; echo \"AGG-OK-$(ls /tmp/agg-ok-* 2>/dev/null | wc -l)\"; wait",
+      )
+      expect(aggregate.output).toContain('AGG-OK-')
+      const aggregateCount = Number(
+        aggregate.output.match(/AGG-OK-(\d+)/)?.[1],
+      )
+      expect(aggregateCount).toBeLessThan(4)
 
-    // The total cap also counts writable tmpfs memory. A file plus a process
-    // below the per-process cap pass the total cap together.
-    const tmpfsMemory = await runCommand(
-      aliceMemory,
-      "rm -f /tmp/memfill* /tmp/tmpmem-done; i=1; while [ $i -le 12 ]; do dd if=/dev/zero of=/tmp/memfill$i bs=1M count=9 2>/dev/null; i=$((i+1)); done; python3 -c 'import time; x=bytearray(430*1024*1024); x[::4096]=b\"X\"*((len(x)+4095)//4096); time.sleep(1); open(\"/tmp/tmpmem-done\",\"w\").write(\"ok\")'; rm -f /tmp/memfill*; echo \"TMP-MEM-$T-$(test -e /tmp/tmpmem-done && echo DONE || echo KILLED)\"",
-    )
-    expect(tmpfsMemory.output).toContain(`TMP-MEM-${tmpfsMemory.tag}-KILLED`)
+      // The total cap also counts writable tmpfs memory. A file plus a process
+      // below the per-process cap pass the total cap together.
+      const tmpfsMemory = await runCommand(
+        aliceMemory,
+        "rm -f /tmp/memfill* /tmp/tmpmem-done; i=1; while [ $i -le 12 ]; do dd if=/dev/zero of=/tmp/memfill$i bs=1M count=9 2>/dev/null; i=$((i+1)); done; python3 -c 'import time; x=bytearray(430*1024*1024); x[::4096]=b\"X\"*((len(x)+4095)//4096); time.sleep(1); open(\"/tmp/tmpmem-done\",\"w\").write(\"ok\")'; rm -f /tmp/memfill*; echo \"TMP-MEM-$T-$(test -e /tmp/tmpmem-done && echo DONE || echo KILLED)\"",
+      )
+      expect(tmpfsMemory.output).toContain(`TMP-MEM-${tmpfsMemory.tag}-KILLED`)
+    }
     await closeAlive(aliceMemory)
     const bobAfterMemory = await runCommand(bob, 'echo "BOB-$T-$((6*7))"')
     expect(bobAfterMemory.output).toContain(`BOB-${bobAfterMemory.tag}-42`)
@@ -755,6 +761,27 @@ async function openLiveSession(
   await waitFor('shell prompt', () => socket.output().includes('dev@box:'), 15_000)
   return socket
 }
+
+async function openAliceSession(
+  server: SharedServer,
+  sockets: TerminalSocket[],
+): Promise<TerminalSocket> {
+  const jar: CookieJar = new Map()
+  expect((await signIn(server.base, jar, 'alice@example.test')).status).toBe(200)
+  return openLiveSession(server, jar, sockets)
+}
+
+function readSessionAuditEvents(auditLog: string, sessionId: string) {
+  return readFileSync(auditLog, 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+    .filter((event) => event.sessionId === sessionId)
+}
+
+const FILL_DISK = `i=1; while [ $i -le 30 ]; do dd if=/dev/zero of=/tmp/diskfill$i bs=1M count=9 2>/dev/null || break; i=$((i+1)); done`
+const FILL_MEMORY_AND_ALLOCATE = `i=1; while [ $i -le 12 ]; do dd if=/dev/zero of=/tmp/memfill$i bs=1M count=9 2>/dev/null; i=$((i+1)); done; exec python3 -c 'import time; x=bytearray(430*1024*1024); x[::4096]=b"X"*((len(x)+4095)//4096); time.sleep(30)'`
 
 test('two servers share live session limits and rate limits', async () => {
   if (!rootfsReady()) {
@@ -971,17 +998,17 @@ test('sessions stopped by process, memory and disk limits show clear messages', 
     const server = await startSharedStoreServer(tempRoot, workspacesDir, 'limit-messages', servers, {
       TERMINAL_AUDIT_LOG: auditLog,
     })
-    const auditEvents = (sessionId: string) =>
-      readFileSync(auditLog, 'utf8')
-        .trim()
-        .split('\n')
-        .filter(Boolean)
-        .map((line) => JSON.parse(line) as Record<string, unknown>)
-        .filter((event) => event.sessionId === sessionId)
+    const healthResponse = await fetch(`${server.base}/api/health`)
+    expect(healthResponse.status).toBe(200)
+    const health = (await healthResponse.json()) as {
+      sandboxMemoryQuota?: string
+    }
+    const memorySaved = health.sandboxMemoryQuota !== 'cgroup'
     const cases: {
       kind: 'process' | 'memory' | 'disk'
       command: string
       message: string
+      saved: boolean
       quiet?: boolean
     }[] = [
       {
@@ -990,6 +1017,7 @@ test('sessions stopped by process, memory and disk limits show clear messages', 
           "exec /bin/sh -c 'i=0; while [ $i -lt 90 ]; do sleep 30 & i=$((i+1)); done; wait'\r",
         message:
           'This session reached its process limit and was stopped. Your files in /root are saved.',
+        saved: true,
       },
       {
         kind: 'process',
@@ -997,27 +1025,27 @@ test('sessions stopped by process, memory and disk limits show clear messages', 
           "exec /bin/sh -c 'i=0; while [ $i -lt 90 ]; do sleep 30 & i=$((i+1)); done; wait' 2>/dev/null\r",
         message:
           'This session reached its process limit and was stopped. Your files in /root are saved.',
+        saved: true,
         quiet: true,
       },
       {
         kind: 'memory',
-        command:
-          `i=1; while [ $i -le 12 ]; do dd if=/dev/zero of=/tmp/memfill$i bs=1M count=9 2>/dev/null; i=$((i+1)); done; exec python3 -c 'import time; x=bytearray(430*1024*1024); x[::4096]=b"X"*((len(x)+4095)//4096); time.sleep(30)'\r`,
-        message:
-          'This session reached its memory limit and was stopped. Your files in /root are saved.',
+        command: `${FILL_MEMORY_AND_ALLOCATE}\r`,
+        message: memorySaved
+          ? 'This session reached its memory limit and was stopped. Your files in /root are saved.'
+          : 'This session reached its memory limit and was stopped. Your files could not be saved.',
+        saved: memorySaved,
       },
       {
         kind: 'disk',
-        command:
-          `i=1; while [ $i -le 30 ]; do dd if=/dev/zero of=/tmp/diskfill$i bs=1M count=9 2>/dev/null || break; i=$((i+1)); done; exec dd if=/dev/zero of=/root/next bs=1M count=9\r`,
+        command: `${FILL_DISK}; exec dd if=/dev/zero of=/root/next bs=1M count=9\r`,
         message:
           'This session reached its disk limit and was stopped. Your files in /root are saved.',
+        saved: true,
       },
     ]
     for (const item of cases) {
-      const jar: CookieJar = new Map()
-      expect((await signIn(server.base, jar, 'alice@example.test')).status).toBe(200)
-      const socket = await openLiveSession(server, jar, sockets)
+      const socket = await openAliceSession(server, sockets)
       socket.ws.send(JSON.stringify({ type: 'input', data: item.command }))
       const ended = await waitFor(
         `${item.kind} limit stop message`,
@@ -1029,19 +1057,20 @@ test('sessions stopped by process, memory and disk limits show clear messages', 
         expect(socket.output()).not.toContain("can't fork")
       }
       expect(await socket.closed).toEqual({ code: 1000, reason: 'limit' })
-      expect(auditEvents(socket.sessionId)).toContainEqual(
+      const events = readSessionAuditEvents(auditLog, socket.sessionId)
+      expect(events).toContainEqual(
         expect.objectContaining({
           event: 'limit.stopped',
           limit: item.kind,
           phase: 'running',
         }),
       )
-      expect(auditEvents(socket.sessionId)).toContainEqual(
+      expect(events).toContainEqual(
         expect.objectContaining({
           event: 'session.ended',
           reason: 'limit',
           limit: item.kind,
-          saved: true,
+          saved: item.saved,
         }),
       )
     }
@@ -1056,6 +1085,205 @@ test('sessions stopped by process, memory and disk limits show clear messages', 
     rmSync(tempRoot, { recursive: true, force: true })
   }
 })
+
+const memoryCgroupMode = sandboxCgroups.mode
+
+test.skipIf(memoryCgroupMode !== 'cgroup')(
+  'real-sandbox cgroup memory OOM stops the session with the memory limit message',
+  async () => {
+  if (!rootfsReady()) {
+    throw new Error(
+      'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
+    )
+  }
+
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-cgroup-memory-'))
+  const workspacesDir = join(tempRoot, 'workspaces')
+  const servers: SharedServer[] = []
+  const sockets: TerminalSocket[] = []
+  try {
+    const auditLog = join(tempRoot, 'audit.log')
+    const server = await startSharedStoreServer(
+      tempRoot,
+      workspacesDir,
+      'cgroup-memory',
+      servers,
+      { TERMINAL_AUDIT_LOG: auditLog },
+    )
+    // Save one workspace file in a normal session first.
+    const first = await openAliceSession(server, sockets)
+    const setupTag = 'cgroup-keep'
+    first.ws.send(
+      JSON.stringify({
+        type: 'input',
+        data: `T=${setupTag}; echo saved-before-oom > /root/keep.txt && echo "SETUP-$T-OK"\r`,
+      }),
+    )
+    await waitFor(
+      'cgroup previous workspace file setup',
+      () => first.output().includes(`SETUP-${setupTag}-OK`),
+      15_000,
+    )
+    first.ws.send(JSON.stringify({ type: 'input', data: 'exit 0\r' }))
+    await waitFor(
+      'cgroup previous workspace exit',
+      () => first.controls.find((m) => m.type === 'exit'),
+      15_000,
+    )
+    await waitFor(
+      'cgroup previous workspace instance removal',
+      () => !existsSync(join(server.instancesDir, first.sessionId)),
+      15_000,
+    )
+    first.close()
+
+    const socket = await openAliceSession(server, sockets)
+    socket.ws.send(
+      JSON.stringify({
+        type: 'input',
+        data: `echo changed > /root/keep.txt; echo lost > /root/lost.txt; ${FILL_MEMORY_AND_ALLOCATE}\r`,
+      }),
+    )
+    const ended = await waitFor(
+      'cgroup memory limit stop message',
+      () =>
+        socket.controls.find(
+          (m): m is Extract<ServerMessage, { type: 'ended' }> =>
+            m.type === 'ended',
+        ),
+      25_000,
+    )
+    expect(ended).toEqual({
+      type: 'ended',
+      message:
+        'This session reached its memory limit and was stopped. Your files could not be saved.',
+    })
+    expect(await socket.closed).toEqual({ code: 1000, reason: 'limit' })
+    const events = readSessionAuditEvents(auditLog, socket.sessionId)
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        event: 'limit.stopped',
+        limit: 'memory',
+        phase: 'running',
+      }),
+    )
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        event: 'session.ended',
+        reason: 'limit',
+        limit: 'memory',
+        saved: false,
+      }),
+    )
+
+    // The unsaved changes did not replace the earlier saved workspace.
+    const reopened = await openAliceSession(server, sockets)
+    const checkTag = Math.random().toString(36).slice(2, 8)
+    reopened.ws.send(
+      JSON.stringify({
+        type: 'input',
+        data: `T=${checkTag}; [ "$(cat /root/keep.txt)" = saved-before-oom ] && echo "KEEP-$T-OK" || echo "KEEP-$T-BAD"; [ ! -e /root/lost.txt ] && echo "LOST-$T-ABSENT" || echo "LOST-$T-PRESENT"; echo "CHECK-$T-END"\r`,
+      }),
+    )
+    await waitFor(
+      'cgroup saved-file check',
+      () => reopened.output().includes(`CHECK-${checkTag}-END`),
+      15_000,
+    )
+    const checkOutput = reopened.output()
+    expect(checkOutput).toContain(`KEEP-${checkTag}-OK`)
+    expect(checkOutput).not.toContain(`KEEP-${checkTag}-BAD`)
+    expect(checkOutput).toContain(`LOST-${checkTag}-ABSENT`)
+    expect(checkOutput).not.toContain(`LOST-${checkTag}-PRESENT`)
+    reopened.ws.send(JSON.stringify({ type: 'input', data: 'exit 0\r' }))
+    await waitFor(
+      'cgroup reopened session exit',
+      () => reopened.controls.find((m) => m.type === 'exit'),
+      15_000,
+    )
+  } finally {
+    for (const socket of sockets) socket.close()
+    for (const server of servers) {
+      try {
+        server.proc.kill('SIGKILL')
+      } catch {}
+      await server.proc.exited
+    }
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
+})
+
+test(
+  'fallback memory limit stop reports unsaved files when the workspace save fails',
+  async () => {
+    if (!rootfsReady()) {
+      throw new Error(
+        'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
+      )
+    }
+
+    const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-fallback-memory-save-'))
+    const workspacesDir = join(tempRoot, 'workspaces')
+    const servers: SharedServer[] = []
+    const sockets: TerminalSocket[] = []
+    try {
+      const auditLog = join(tempRoot, 'audit.log')
+      const server = await startSharedStoreServer(
+        tempRoot,
+        workspacesDir,
+        'fallback-memory-save',
+        servers,
+        { TERMINAL_AUDIT_LOG: auditLog, TERMINAL_DISABLE_SANDBOX_CGROUPS: '1' },
+      )
+      const socket = await openAliceSession(server, sockets)
+      socket.ws.send(
+        JSON.stringify({
+          type: 'input',
+          data: `echo locked > /root/locked.txt; chmod 000 /root/locked.txt; ${FILL_MEMORY_AND_ALLOCATE}\r`,
+        }),
+      )
+      const ended = await waitFor(
+        'fallback memory limit unsaved message',
+        () =>
+          socket.controls.find(
+            (m): m is Extract<ServerMessage, { type: 'ended' }> => m.type === 'ended',
+          ),
+        25_000,
+      )
+      expect(ended).toEqual({
+        type: 'ended',
+        message:
+          'This session reached its memory limit and was stopped. Your files could not be saved.',
+      })
+      expect(await socket.closed).toEqual({ code: 1000, reason: 'limit' })
+      const events = readSessionAuditEvents(auditLog, socket.sessionId)
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          event: 'limit.stopped',
+          limit: 'memory',
+          phase: 'running',
+        }),
+      )
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          event: 'session.ended',
+          reason: 'limit',
+          limit: 'memory',
+          saved: false,
+        }),
+      )
+    } finally {
+      for (const socket of sockets) socket.close()
+      for (const server of servers) {
+        try {
+          server.proc.kill('SIGKILL')
+        } catch {}
+        await server.proc.exited
+      }
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
+  },
+)
 
 test('plain non-zero exits and a user kill show the generic exit message', async () => {
   if (!rootfsReady()) {

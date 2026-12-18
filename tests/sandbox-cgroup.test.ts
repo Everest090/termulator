@@ -62,9 +62,13 @@ test('sandbox cgroup manager enables memory and CPU and sets one total cap per s
     const quota = manager.create('11111111-1111-4111-a111-111111111111')
     expect(quota).not.toBeNull()
     expect(quota!.path).toContain('sandbox-11111111-1111-4111-a111-111111111111')
+    expect(quota!.memory).toBe(true)
     expect(quota!.cpu).toBe(true)
     expect(readFileSync(join(quota!.path, 'memory.max'), 'utf8')).toBe(
       String(SANDBOX_MAX_MEMORY_BYTES),
+    )
+    expect(readFileSync(join(quota!.path, 'memory.oom.group'), 'utf8')).toBe(
+      '1',
     )
     expect(readFileSync(join(quota!.path, 'cpu.max'), 'utf8')).toBe(
       `${SANDBOX_CPU_QUOTA_US} ${SANDBOX_CPU_PERIOD_US}`,
@@ -115,6 +119,51 @@ test('sandbox cgroup manager uses a delegated folder and falls back cleanly', ()
   }
 })
 
+test('a missing memory.oom.group falls back only for that sandbox memory quota', () => {
+  const temp = makeTempRoot()
+  try {
+    const root = join(temp, 'cgroup')
+    makeCgroupDir(root, 'cpu memory pids')
+    makeCgroupDir(join(root, 'coding-terminal'), 'cpu memory pids')
+    let failGroup = true
+    const manager = new SandboxMemoryQuotaManager({
+      mountRoot: root,
+      writeFile(path, data) {
+        if (failGroup && path.endsWith('memory.oom.group')) {
+          failGroup = false
+          throw new Error('memory.oom.group is missing')
+        }
+        writeFileSync(path, data)
+      },
+    })
+    expect(manager.mode).toBe('cgroup')
+
+    const fallback = manager.create('missing-oom-group')
+    expect(fallback).not.toBeNull()
+    expect(fallback!.memory).toBe(false)
+    expect(fallback!.cpu).toBe(true)
+    expect(existsSync(join(fallback!.path, 'memory.max'))).toBe(false)
+    expect(readFileSync(join(fallback!.path, 'cpu.max'), 'utf8')).toBe(
+      `${SANDBOX_CPU_QUOTA_US} ${SANDBOX_CPU_PERIOD_US}`,
+    )
+    expect(fallback!.remove()).toBe(true)
+
+    const later = manager.create('later-sandbox')
+    expect(later).not.toBeNull()
+    expect(later!.memory).toBe(true)
+    expect(later!.cpu).toBe(true)
+    expect(
+      readFileSync(join(later!.path, 'memory.oom.group'), 'utf8'),
+    ).toBe('1')
+    expect(readFileSync(join(later!.path, 'memory.max'), 'utf8')).toBe(
+      String(SANDBOX_MAX_MEMORY_BYTES),
+    )
+    expect(later!.remove()).toBe(true)
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
+})
+
 test('sandbox cgroup manager uses the per-process fallback when cgroups are disabled', () => {
   const previous = process.env.TERMINAL_DISABLE_SANDBOX_CGROUPS
   process.env.TERMINAL_DISABLE_SANDBOX_CGROUPS = '1'
@@ -137,6 +186,8 @@ test('gated command waits for the server to attach its process', async () => {
   const attached = await attachGatedProcess(
     {
       path: 'test',
+      memory: true,
+      cpu: true,
       attach(pid) {
         attachedPid = pid
       },
@@ -159,6 +210,8 @@ test('gated process resumes when cgroup attach fails', async () => {
   const attached = await attachGatedProcess(
     {
       path: 'test',
+      memory: true,
+      cpu: true,
       attach() {
         throw new Error('attach failed')
       },

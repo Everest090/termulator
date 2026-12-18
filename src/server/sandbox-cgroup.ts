@@ -20,8 +20,10 @@ export type SandboxMemoryQuotaMode = 'cgroup' | 'per-process'
 
 export type SandboxMemoryQuota = {
   readonly path: string
+  /** True when memory.max and memory.oom.group were written. */
+  readonly memory: boolean
   /** True when cpu.max was written and this cgroup caps total CPU bandwidth. */
-  readonly cpu?: boolean
+  readonly cpu: boolean
   /** Moves one stopped launcher process into this sandbox's cgroup. */
   attach(pid: number): void
   /** Removes the cgroup folder. Returns false while it still has processes. */
@@ -33,6 +35,8 @@ export type SandboxMemoryQuotaOptions = {
   mountRoot?: string
   /** Empty or delegated cgroup folder where sandbox cgroups are created. */
   managerDir?: string
+  /** Test override for writing cgroup control files. */
+  writeFile?: (path: string, data: string) => void
 }
 
 type ManagerInfo = {
@@ -128,7 +132,13 @@ function removeCgroup(path: string): boolean {
   }
   // Fake cgroup folders in tests are plain folders with control files.
   // On a real cgroup mount, unlinking these files fails and is harmless.
-  for (const name of ['memory.max', 'memory.swap.max', 'cpu.max', 'cgroup.procs']) {
+  for (const name of [
+    'memory.max',
+    'memory.swap.max',
+    'memory.oom.group',
+    'cpu.max',
+    'cgroup.procs',
+  ]) {
     try {
       unlinkSync(join(path, name))
     } catch {}
@@ -162,23 +172,31 @@ export class SandboxMemoryQuotaManager {
     const info = this.resolve()
     if (!info) return null
     const path = join(info.path, cgroupName(id))
+    const write = this.options.writeFile ?? writeFileSync
     try {
       mkdirSync(path)
-      writeFileSync(
-        join(path, 'memory.max'),
-        String(SANDBOX_MAX_MEMORY_BYTES),
-      )
-      const swapMax = join(path, 'memory.swap.max')
-      if (existsSync(swapMax)) writeFileSync(swapMax, '0')
     } catch {
       removeCgroup(path)
       this.resolved = null
       return null
     }
+    let memory = false
+    try {
+      const swapMax = join(path, 'memory.swap.max')
+      if (existsSync(swapMax)) write(swapMax, '0')
+      // Treat the sandbox as one unit, so a cgroup OOM stops the whole session
+      // and memory.events records it as an oom_group_kill.
+      write(join(path, 'memory.oom.group'), '1')
+      write(join(path, 'memory.max'), String(SANDBOX_MAX_MEMORY_BYTES))
+      memory = true
+    } catch {
+      // Missing or unwritable memory controls fall back to the memory watchdog
+      // for this sandbox only. The CPU cgroup and later sandboxes still work.
+    }
     let cpu = false
     if (info.cpu) {
       try {
-        writeFileSync(
+        write(
           join(path, 'cpu.max'),
           `${SANDBOX_CPU_QUOTA_US} ${SANDBOX_CPU_PERIOD_US}`,
         )
@@ -189,8 +207,13 @@ export class SandboxMemoryQuotaManager {
         this.resolved = { ...info, cpu: false }
       }
     }
+    if (!memory && !cpu) {
+      removeCgroup(path)
+      return null
+    }
     return {
       path,
+      memory,
       cpu,
       attach(pid: number) {
         writeFileSync(join(path, 'cgroup.procs'), String(pid))

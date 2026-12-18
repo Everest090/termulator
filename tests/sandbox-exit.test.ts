@@ -113,7 +113,7 @@ test('a user kill after a memory watchdog kill of a worker is not a memory stop'
   ).toBeNull()
 })
 
-test('cgroup OOM kill marks exit 137 as a memory stop', () => {
+test('cgroup OOM group kill marks exit 137 as a memory stop', () => {
   const temp = mkdtempSync(join(projectRoot, '.runtime', 'sandbox-exit-test-'))
   try {
     const cgroup = join(temp, 'sandbox-id')
@@ -139,23 +139,27 @@ test('cgroup OOM kill marks exit 137 as a memory stop', () => {
     expect(readCgroupOomKilled(cgroup)).toBe(false)
     expect(classify(137)).toBeNull()
 
-    // The kernel counted one OOM kill in this sandbox cgroup.
+    // The kernel counted one OOM group kill in this sandbox cgroup.
+    writeFileSync(
+      events,
+      'low 0\nhigh 0\nmax 4096\noom 1\noom_kill 6\noom_group_kill 1\n',
+    )
+    expect(readCgroupOomKilled(cgroup)).toBe(true)
+    expect(classify(137)).toBe('memory')
+    // Only exit 137 after an OOM group kill is a memory stop.
+    expect(classify(1)).toBeNull()
+    expect(classify(0)).toBeNull()
+    // An explicit stop hides the OOM group kill.
+    expect(classify(137, true)).toBeNull()
+
+    // A single-process worker OOM stays in memory.events after a later user
+    // kill, so it must not be a memory stop.
     writeFileSync(
       events,
       'low 0\nhigh 0\nmax 4096\noom 1\noom_kill 1\noom_group_kill 0\n',
     )
-    expect(readCgroupOomKilled(cgroup)).toBe(true)
-    expect(classify(137)).toBe('memory')
-    // Only exit 137 after an OOM kill is a memory stop.
-    expect(classify(1)).toBeNull()
-    expect(classify(0)).toBeNull()
-    // An explicit stop hides the OOM kill.
-    expect(classify(137, true)).toBeNull()
-
-    // Multiple OOM kills also count.
-    writeFileSync(events, 'oom_kill 12\n')
-    expect(readCgroupOomKilled(cgroup)).toBe(true)
-    expect(classify(137)).toBe('memory')
+    expect(readCgroupOomKilled(cgroup)).toBe(false)
+    expect(classify(137)).toBeNull()
   } finally {
     rmSync(temp, { recursive: true, force: true })
   }

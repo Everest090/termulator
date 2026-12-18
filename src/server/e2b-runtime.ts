@@ -11,13 +11,19 @@ import {
   type ContainerStartOptions,
   type ContainerStopResult,
 } from './runtime'
-import { pruneWorkspaces, savedWorkspaceRoot } from './workspace'
+import {
+  pruneWorkspaces,
+  savedWorkspaceRoot,
+  WORKSPACE_SAVE_FAILED,
+  type SaveResult,
+} from './workspace'
 import { withWorkspaceLock } from './workspace-lock'
 
 const STOP_FAILED =
   'The managed sandbox could not be stopped cleanly. It will end at its time limit.'
 const MAX_QUEUED_INPUT_BYTES = 64 * 1024
-const START_CLEANUP_TIMEOUT_MS = 1000
+const SANDBOX_CONTROL_TIMEOUT_MS = 1000
+const STOP_SAVE_TIMEOUT_MS = 30_000
 
 export type ManagedSandboxPtyHandle = {
   readonly pid: number
@@ -105,21 +111,41 @@ async function createE2BSandbox(
   return sandbox as unknown as ManagedSandbox
 }
 
-async function killSandbox(sandbox: ManagedSandbox): Promise<void> {
+async function bounded<T>(
+  task: () => Promise<T>,
+  timeoutMs: number,
+  fallback: T,
+): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | null = null
   try {
     const attempt = Promise.resolve()
-      .then(() => sandbox.kill())
-      .catch(() => false)
-    await Promise.race([
+      .then(task)
+      .catch(() => fallback)
+    return await Promise.race([
       attempt,
-      new Promise<false>((resolve) => {
-        timer = setTimeout(() => resolve(false), START_CLEANUP_TIMEOUT_MS)
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback), timeoutMs)
       }),
     ])
   } finally {
     if (timer !== null) clearTimeout(timer)
   }
+}
+
+function killSandbox(sandbox: ManagedSandbox): Promise<boolean> {
+  return bounded<boolean>(
+    () => sandbox.kill().then(Boolean),
+    SANDBOX_CONTROL_TIMEOUT_MS,
+    false,
+  )
+}
+
+function stopPty(sandbox: ManagedSandbox, pid: number): Promise<void> {
+  return bounded<void>(
+    () => sandbox.pty.kill(pid).then(() => undefined),
+    SANDBOX_CONTROL_TIMEOUT_MS,
+    undefined,
+  )
 }
 
 function exitCodeFromError(error: unknown): number {
@@ -135,6 +161,8 @@ export type E2BSandboxRuntimeOptions = {
   template?: string
   createSandbox?: ManagedSandboxFactory
   workspacesDir?: string
+  /** Maximum time to wait for a workspace save while stopping. */
+  stopSaveTimeoutMs?: number
 }
 
 /**
@@ -154,6 +182,7 @@ export class E2BSandboxRuntime implements ContainerRuntime {
   private readonly template: string | undefined
   private readonly createSandbox: ManagedSandboxFactory
   private readonly workspacesDir: string | undefined
+  private readonly stopSaveTimeoutMs: number
 
   constructor(options: E2BSandboxRuntimeOptions = {}) {
     const apiKey = options.apiKey ?? process.env.E2B_API_KEY ?? ''
@@ -162,6 +191,7 @@ export class E2BSandboxRuntime implements ContainerRuntime {
     this.template = template.trim() || undefined
     this.createSandbox = options.createSandbox ?? createE2BSandbox
     this.workspacesDir = options.workspacesDir
+    this.stopSaveTimeoutMs = options.stopSaveTimeoutMs ?? STOP_SAVE_TIMEOUT_MS
   }
 
   ready(): boolean {
@@ -301,29 +331,44 @@ export class E2BSandboxRuntime implements ContainerRuntime {
         stopPromise = withWorkspaceLock<ContainerStopResult>(
           workspaceId,
           async () => {
+            await stopPty(sandbox, handle.pid)
+            let saved: SaveResult
+            const saveAbort = new AbortController()
+            const saveTimer = setTimeout(() => saveAbort.abort(), this.stopSaveTimeoutMs)
             try {
-              await sandbox.pty.kill(handle.pid)
-            } catch {}
-            const saved = await saveSandboxWorkspace(
-              sandbox,
-              workspaceId,
-              this.workspacesDir,
-            )
-            try {
-              if (!(await sandbox.kill())) return { ok: false, message: STOP_FAILED }
+              saved = await saveSandboxWorkspace(
+                sandbox,
+                workspaceId,
+                this.workspacesDir,
+                saveAbort.signal,
+              )
             } catch {
-              return { ok: false, message: STOP_FAILED }
+              saved = { ok: false, message: WORKSPACE_SAVE_FAILED }
+            } finally {
+              clearTimeout(saveTimer)
             }
+            if (!(await killSandbox(sandbox))) return { ok: false, message: STOP_FAILED }
             if (!saved.ok) return { ok: false, message: saved.message }
             return { ok: true }
           },
           this.workspacesDir,
-        ).then(async (result) => {
-          // Prune after the workspace lock is free so pruning cannot wait on a
-          // lock that this stop holds.
-          await pruneWorkspaces(this.workspacesDir)
-          return result
-        })
+        )
+          .catch(async (): Promise<ContainerStopResult> => {
+            // Without the workspace lock the files cannot be saved, but the
+            // sandbox still must stop so it does not stay alive.
+            await stopPty(sandbox, handle.pid)
+            return (await killSandbox(sandbox))
+              ? { ok: false, message: WORKSPACE_SAVE_FAILED }
+              : { ok: false, message: STOP_FAILED }
+          })
+          .then(async (result) => {
+            // Prune after the workspace lock is free so pruning cannot wait on a
+            // lock that this stop holds.
+            try {
+              await pruneWorkspaces(this.workspacesDir)
+            } catch {}
+            return result
+          })
         return stopPromise
       },
     }

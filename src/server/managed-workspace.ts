@@ -349,8 +349,9 @@ async function pullDir(
   remoteDir: string,
   localDir: string,
   totals: { bytes: number; entries: number },
+  signal?: AbortSignal,
 ): Promise<void> {
-  const entries = await listDirectory(sandbox, remoteDir)
+  const entries = await listDirectory(sandbox, remoteDir, signal)
   for (const entry of entries) {
     totals.entries += 1
     if (totals.entries > WORKSPACE_MAX_ENTRIES) throw new LimitError('entries')
@@ -359,16 +360,16 @@ async function pullDir(
     const remoteChild = remotePath(remoteDir, entry.name)
     if (kind === 'dir') {
       mkdirSync(localPath, { recursive: true })
-      await pullDir(sandbox, remoteChild, localPath, totals)
+      await pullDir(sandbox, remoteChild, localPath, totals, signal)
       try {
         chmodSync(localPath, entryMode(entry, 0o755))
       } catch {}
     } else if (kind === 'symlink') {
-      const target = await readSymlinkTarget(sandbox, entry, remoteChild)
+      const target = await readSymlinkTarget(sandbox, entry, remoteChild, signal)
       if (target !== null) symlinkSync(target, localPath)
     } else if (kind === 'file') {
       if (entrySize(entry) > WORKSPACE_FILE_MAX_BYTES) throw new LimitError('file-size')
-      const data = await readRemoteFile(sandbox, remoteChild)
+      const data = await readRemoteFile(sandbox, remoteChild, signal)
       if (data.byteLength > WORKSPACE_FILE_MAX_BYTES) throw new LimitError('file-size')
       totals.bytes += data.byteLength
       if (totals.bytes > WORKSPACE_MAX_BYTES) throw new LimitError('size')
@@ -388,16 +389,18 @@ export async function saveSandboxWorkspace(
   sandbox: ManagedSandbox,
   workspaceId: string,
   workspacesDir?: string,
+  signal?: AbortSignal,
 ): Promise<SaveResult> {
-  if (!(await rootIsDirectory(sandbox))) {
-    return { ok: false, message: WORKSPACE_SAVE_FAILED }
-  }
-  const tempDir = mkdtempSync(join(tmpdir(), 'coding-terminal-managed-'))
+  let tempDir: string | null = null
   try {
+    if (!(await rootIsDirectory(sandbox, signal))) {
+      return { ok: false, message: WORKSPACE_SAVE_FAILED }
+    }
+    tempDir = mkdtempSync(join(tmpdir(), 'coding-terminal-managed-'))
     const instanceRoot = join(tempDir, 'rootfs')
     mkdirSync(join(instanceRoot, 'root'), { recursive: true })
     const totals = { bytes: 0, entries: 0 }
-    await pullDir(sandbox, ROOT, join(instanceRoot, 'root'), totals)
+    await pullDir(sandbox, ROOT, join(instanceRoot, 'root'), totals, signal)
     return saveWorkspace(workspaceId, instanceRoot, workspacesDir)
   } catch (error) {
     if (error instanceof LimitError) {
@@ -405,9 +408,11 @@ export async function saveSandboxWorkspace(
     }
     return { ok: false, message: WORKSPACE_SAVE_FAILED }
   } finally {
-    try {
-      removeTree(tempDir)
-    } catch {}
+    if (tempDir) {
+      try {
+        removeTree(tempDir)
+      } catch {}
+    }
   }
 }
 

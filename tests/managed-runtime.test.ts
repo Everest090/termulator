@@ -852,6 +852,156 @@ test('managed runtime reports a failed sandbox stop', async () => {
   }
 })
 
+test('managed stop kills the sandbox when the workspace lock is unavailable', async () => {
+  const store = tempStore()
+  try {
+    const sandbox = new FakeManagedSandbox()
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      createSandbox: async () => sandbox,
+    })
+    const session = await runtime.start(startOptions({ sessionId: sid(40), workspaceId: wid(40) }))
+    rmSync(store, { recursive: true, force: true })
+    writeFileSync(store, 'not a directory')
+
+    const stopped = await Promise.race([
+      session.stop(),
+      sleep(1000).then(() => 'pending'),
+    ])
+    if (typeof stopped === 'string') throw new Error('managed stop timed out')
+    expect(stopped).toEqual({ ok: false, message: 'Your files could not be saved.' })
+    expect(await session.stop()).toEqual(stopped)
+    expect(sandbox.ptyKills).toEqual([77])
+    expect(sandbox.sandboxKills).toBe(1)
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('managed stop reports a failed kill after a workspace lock failure', async () => {
+  const store = tempStore()
+  try {
+    const sandbox = new FakeManagedSandbox()
+    sandbox.killResult = false
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      createSandbox: async () => sandbox,
+    })
+    const session = await runtime.start(startOptions({ sessionId: sid(42), workspaceId: wid(42) }))
+    rmSync(store, { recursive: true, force: true })
+    writeFileSync(store, 'not a directory')
+
+    const stopped = await session.stop()
+    expect(stopped.ok).toBe(false)
+    if (!stopped.ok) expect(stopped.message).toContain('could not be stopped cleanly')
+    expect(await session.stop()).toEqual(stopped)
+    expect(sandbox.ptyKills).toEqual([77])
+    expect(sandbox.sandboxKills).toBe(1)
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('managed stop bounds a hung sandbox kill', async () => {
+  const store = tempStore()
+  try {
+    const sandbox = new FakeManagedSandbox()
+    sandbox.kill = () => {
+      sandbox.sandboxKills += 1
+      return new Promise<boolean>(() => {})
+    }
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      createSandbox: async () => sandbox,
+    })
+    const session = await runtime.start(startOptions({ sessionId: sid(43), workspaceId: wid(43) }))
+    const startedAt = Date.now()
+    const result = await Promise.race([
+      session.stop().then((value) => ({ done: true as const, value })),
+      sleep(2200).then(() => ({ done: false as const })),
+    ])
+    expect(result.done).toBe(true)
+    if (result.done) {
+      expect(result.value.ok).toBe(false)
+      if (!result.value.ok) expect(result.value.message).toContain('could not be stopped cleanly')
+    }
+    expect(Date.now() - startedAt).toBeLessThan(2200)
+    expect(sandbox.ptyKills).toEqual([77])
+    expect(sandbox.sandboxKills).toBe(1)
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('managed stop bounds a hung workspace save', async () => {
+  const store = tempStore()
+  try {
+    const sandbox = new FakeManagedSandbox()
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      createSandbox: async () => sandbox,
+      stopSaveTimeoutMs: 50,
+    })
+    const session = await runtime.start(startOptions({ sessionId: sid(44), workspaceId: wid(44) }))
+    let listAsked = false
+    sandbox.files.list = () => {
+      listAsked = true
+      return new Promise<ManagedSandboxEntry[]>(() => {})
+    }
+    const startedAt = Date.now()
+    const stopped = await Promise.race([
+      session.stop(),
+      sleep(1000).then(() => 'pending'),
+    ])
+    if (typeof stopped === 'string') throw new Error('managed stop timed out')
+    expect(stopped).toEqual({ ok: false, message: 'Your files could not be saved.' })
+    expect(await session.stop()).toEqual(stopped)
+    expect(listAsked).toBe(true)
+    expect(Date.now() - startedAt).toBeLessThan(1000)
+    expect(sandbox.ptyKills).toEqual([77])
+    expect(sandbox.sandboxKills).toBe(1)
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('managed stop kills the sandbox when the temporary save folder cannot be created', async () => {
+  const store = tempStore()
+  const previousTmpdir = process.env.TMPDIR
+  try {
+    const sandbox = new FakeManagedSandbox()
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      createSandbox: async () => sandbox,
+    })
+    const workspaceId = wid(41)
+    const session = await runtime.start(
+      startOptions({ sessionId: sid(41), workspaceId }),
+    )
+    process.env.TMPDIR = join(store, 'missing-temp-folder')
+
+    const stopped = await session.stop()
+    expect(stopped).toEqual({ ok: false, message: 'Your files could not be saved.' })
+    expect(await session.stop()).toEqual(stopped)
+    expect(sandbox.ptyKills).toEqual([77])
+    expect(sandbox.sandboxKills).toBe(1)
+    const free = await Promise.race([
+      withWorkspaceLock(workspaceId, () => 'free', store),
+      sleep(500).then(() => 'blocked'),
+    ])
+    expect(free).toBe('free')
+  } finally {
+    if (previousTmpdir === undefined) delete process.env.TMPDIR
+    else process.env.TMPDIR = previousTmpdir
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
 test('SessionManager runs managed sessions through the same interface', async () => {
   const store = tempStore()
   try {

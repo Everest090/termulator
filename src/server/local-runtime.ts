@@ -46,6 +46,7 @@ import {
   restoreWorkspace,
   saveWorkspace,
   savedWorkspaceRoot,
+  WORKSPACE_SAVE_FAILED,
 } from './workspace'
 import { saveUploads } from './upload'
 import { withWorkspaceLock } from './workspace-lock'
@@ -239,6 +240,26 @@ export class LocalContainerRuntime implements ContainerRuntime {
     }
     let exited = false
     let stopPromise: Promise<ContainerStopResult> | null = null
+    const stopProcess = async (): Promise<void> => {
+      active = false
+      try {
+        proc.kill('SIGKILL')
+      } catch {}
+      try {
+        await proc.exited
+      } catch {}
+      try {
+        terminal.close()
+      } catch {}
+      try {
+        await releaseQuota()
+      } catch {}
+    }
+    const discardInstance = (): void => {
+      try {
+        removeInstance(sessionId)
+      } catch {}
+    }
     const stop = (): Promise<ContainerStopResult> => {
       if (stopPromise) return stopPromise
       explicitStop = true
@@ -247,33 +268,30 @@ export class LocalContainerRuntime implements ContainerRuntime {
         active = false
         // Save while the sandbox root still belongs to a live container.
         let saved: ReturnType<typeof saveWorkspace> | null = null
-        if (!exited) {
-          saved = saveWorkspace(workspaceId, liveRoot)
-          try {
-            proc.kill('SIGKILL')
-          } catch {}
-        }
-        try {
-          await proc.exited
-        } catch {}
-        try {
-          terminal.close()
-        } catch {}
-        await releaseQuota()
+        if (!exited) saved = saveWorkspace(workspaceId, liveRoot)
+        await stopProcess()
         // The container script copies /root to saveDir before a normal exit.
         // A cgroup OOM group kill stops the wrapper before that copy, so this
         // save fails and the stop message reports that files were not saved.
         if (!saved) saved = saveWorkspace(workspaceId, saveDir)
-        try {
-          removeInstance(sessionId)
-        } catch {}
+        discardInstance()
         return saved.ok ? { ok: true } : { ok: false, message: saved.message }
-      }).then(async (result) => {
-        // Prune after the workspace lock is free so pruning cannot wait on a
-        // lock that this stop holds.
-        await pruneWorkspaces()
-        return result
       })
+        .catch(async (): Promise<ContainerStopResult> => {
+          // Without the workspace lock the files cannot be saved, but the
+          // sandbox still must stop so it does not stay alive.
+          await stopProcess()
+          discardInstance()
+          return { ok: false, message: WORKSPACE_SAVE_FAILED }
+        })
+        .then(async (result) => {
+          // Prune after the workspace lock is free so pruning cannot wait on a
+          // lock that this stop holds.
+          try {
+            await pruneWorkspaces()
+          } catch {}
+          return result
+        })
       return stopPromise
     }
     memoryWatch = quota?.memory

@@ -1,5 +1,5 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { projectRoot, rootfsReady } from '../src/server/container'
 import { MAX_REQUESTS_PER_USER } from '../src/server/limits'
@@ -480,6 +480,67 @@ test('two servers share the global live session limit', async () => {
     await waitFor('first exit', () => firstSession.controls.find((m) => m.type === 'exit'), 15_000)
     const onSecond = await openLiveSession(second, bobJar, sockets)
     onSecond.close()
+  } finally {
+    for (const socket of sockets) socket.close()
+    for (const server of servers) {
+      try {
+        server.proc.kill('SIGKILL')
+      } catch {}
+      await server.proc.exited
+    }
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
+})
+
+test('session stop still removes the local sandbox when the workspace lock is unavailable', async () => {
+  if (!rootfsReady()) {
+    throw new Error(
+      'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
+    )
+  }
+
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-stop-lock-'))
+  const workspacesDir = join(tempRoot, 'workspaces')
+  const servers: SharedServer[] = []
+  const sockets: TerminalSocket[] = []
+  try {
+    const server = await startSharedStoreServer(tempRoot, workspacesDir, 'stop-lock', servers)
+    const jar: CookieJar = new Map()
+    expect((await signIn(server.base, jar, 'alice@example.test')).status).toBe(200)
+    const socket = await openLiveSession(server, jar, sockets)
+    const instanceDir = join(server.instancesDir, socket.sessionId)
+    await waitFor('instance folder', () => existsSync(instanceDir))
+    const launcherPid = Number(readFileSync(join(instanceDir, 'pid'), 'utf8'))
+    expect(launcherPid).toBeGreaterThan(1)
+    const launcherAlive = () => {
+      try {
+        process.kill(launcherPid, 0)
+        return true
+      } catch {
+        return false
+      }
+    }
+    expect(launcherAlive()).toBe(true)
+
+    // Make the workspace store unusable so creating the stop lock fails.
+    rmSync(workspacesDir, { recursive: true, force: true })
+    writeFileSync(workspacesDir, 'not a directory')
+    socket.ws.send(JSON.stringify({ type: 'input', data: 'exit 0\r' }))
+    const exit = await waitFor(
+      'exit with a save failure',
+      () =>
+        socket.controls.find(
+          (m): m is Extract<ServerMessage, { type: 'exit' }> => m.type === 'exit',
+        ),
+      15_000,
+    )
+    expect(exit).toEqual({
+      type: 'exit',
+      code: 0,
+      workspaceError: 'Your files could not be saved.',
+    })
+    await waitFor('instance folder removal', () => !existsSync(instanceDir), 10_000)
+    await waitFor('launcher exit', () => !launcherAlive(), 10_000)
   } finally {
     for (const socket of sockets) socket.close()
     for (const server of servers) {

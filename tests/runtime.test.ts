@@ -26,7 +26,7 @@ import {
   parseMaxSessions,
   SessionManager,
 } from '../src/server/session'
-import type { ServerMessage } from '../src/shared/types'
+import type { SandboxQuotaMode, ServerMessage } from '../src/shared/types'
 
 setDefaultTimeout(10_000)
 
@@ -48,6 +48,8 @@ async function waitFor<T>(
 
 class FakeContainer implements ContainerSession {
   homeDir: string | null = null
+  sandboxMemoryQuota: SandboxQuotaMode
+  sandboxCpuQuota: SandboxQuotaMode
   written: string[] = []
   resizes: { cols: number; rows: number }[] = []
   stopped = false
@@ -55,9 +57,17 @@ class FakeContainer implements ContainerSession {
   private readonly onData: (data: Uint8Array) => void
   private readonly onExit: (code: number) => void
 
-  constructor(options: ContainerStartOptions) {
+  constructor(
+    options: ContainerStartOptions,
+    quotaModes: { memory: SandboxQuotaMode; cpu: SandboxQuotaMode } = {
+      memory: 'cgroup',
+      cpu: 'cgroup',
+    },
+  ) {
     this.onData = options.onData
     this.onExit = options.onExit
+    this.sandboxMemoryQuota = quotaModes.memory
+    this.sandboxCpuQuota = quotaModes.cpu
   }
 
   write(data: string): void {
@@ -92,6 +102,7 @@ class FakeRuntime implements ContainerRuntime {
   resetCalls = 0
   failNextStart = false
   nextStopResult: ContainerStopResult | null = null
+  nextQuotaModes: { memory: SandboxQuotaMode; cpu: SandboxQuotaMode } | null = null
   startGate: Promise<void> | null = null
   lastStartOptions: ContainerStartOptions | null = null
   containers = new Map<string, FakeContainer>()
@@ -116,7 +127,9 @@ class FakeRuntime implements ContainerRuntime {
       throw new Error('start failed')
     }
     if (this.startGate) await this.startGate
-    const container = new FakeContainer(options)
+    const quotaModes = this.nextQuotaModes ?? undefined
+    this.nextQuotaModes = null
+    const container = new FakeContainer(options, quotaModes)
     if (this.nextStopResult) {
       container.stopResult = this.nextStopResult
       this.nextStopResult = null
@@ -233,6 +246,26 @@ test('SessionManager starts, writes to, resizes and stops containers through the
   await manager.shutdown()
   expect(runtime.containers.get(sid(4))!.stopped).toBe(true)
   expect(manager.count()).toBe(0)
+})
+
+test('ready status reports the actual memory and CPU quota modes for the sandbox', async () => {
+  const runtime = new FakeRuntime()
+  runtime.nextQuotaModes = { memory: 'per-process', cpu: 'cgroup' }
+  const manager = new SessionManager(runtime)
+  const ws = new FakeSocket()
+  await manager.attach(sid(1), wid(1), '203.0.113.12', ws, 'alice@example.test')
+  const ready = ws.controls().find((m) => m.type === 'ready')
+  expect(ready).toEqual({
+    type: 'ready',
+    expiresAt: expect.any(Number),
+    sandboxMemoryQuota: 'per-process',
+    sandboxCpuQuota: 'cgroup',
+  })
+
+  const reconnected = new FakeSocket()
+  await manager.attach(sid(1), wid(1), '203.0.113.12', reconnected, 'alice@example.test')
+  expect(reconnected.controls().find((m) => m.type === 'ready')).toEqual(ready)
+  await manager.shutdown()
 })
 
 test('a sandbox CPU limit stop sends a clear message and ends the session', async () => {

@@ -157,20 +157,33 @@ function cgroupName(id: string): string {
 
 export class SandboxMemoryQuotaManager {
   private resolved: ManagerInfo | null | undefined
+  private observedMemory: SandboxMemoryQuotaMode | null = null
+  private observedCpu: SandboxMemoryQuotaMode | null = null
 
   constructor(private readonly options: SandboxMemoryQuotaOptions = {}) {}
 
   get mode(): SandboxMemoryQuotaMode {
-    return this.resolve() ? 'cgroup' : 'per-process'
+    if (!this.resolve()) return 'per-process'
+    return this.observedMemory ?? 'cgroup'
   }
 
   get cpuMode(): SandboxMemoryQuotaMode {
-    return this.resolve()?.cpu ? 'cgroup' : 'per-process'
+    if (!this.resolve()?.cpu) return 'per-process'
+    return this.observedCpu ?? 'cgroup'
+  }
+
+  /** Records the mode that one sandbox actually uses after creation or attach. */
+  recordSandboxQuota(quota: SandboxMemoryQuota | null): void {
+    this.observedMemory = quota?.memory ? 'cgroup' : 'per-process'
+    this.observedCpu = quota?.cpu ? 'cgroup' : 'per-process'
   }
 
   create(id: string): SandboxMemoryQuota | null {
     const info = this.resolve()
-    if (!info) return null
+    if (!info) {
+      this.recordSandboxQuota(null)
+      return null
+    }
     const path = join(info.path, cgroupName(id))
     const write = this.options.writeFile ?? writeFileSync
     try {
@@ -178,6 +191,7 @@ export class SandboxMemoryQuotaManager {
     } catch {
       removeCgroup(path)
       this.resolved = null
+      this.recordSandboxQuota(null)
       return null
     }
     let memory = false
@@ -209,9 +223,10 @@ export class SandboxMemoryQuotaManager {
     }
     if (!memory && !cpu) {
       removeCgroup(path)
+      this.recordSandboxQuota(null)
       return null
     }
-    return {
+    const quota: SandboxMemoryQuota = {
       path,
       memory,
       cpu,
@@ -222,6 +237,8 @@ export class SandboxMemoryQuotaManager {
         return removeCgroup(path)
       },
     }
+    this.recordSandboxQuota(quota)
+    return quota
   }
 
   private resolve(): ManagerInfo | null {
@@ -230,7 +247,23 @@ export class SandboxMemoryQuotaManager {
   }
 }
 
-export const sandboxCgroups = new SandboxMemoryQuotaManager()
+function testQuotaOptions(): SandboxMemoryQuotaOptions {
+  if (process.env.TERMINAL_TEST_SANDBOX_MEMORY_CGROUP_FAIL_ONCE !== '1') {
+    return {}
+  }
+  let remaining = 1
+  return {
+    writeFile(path, data) {
+      if (remaining > 0 && path.endsWith('memory.oom.group')) {
+        remaining -= 1
+        throw new Error('Test memory quota failure')
+      }
+      writeFileSync(path, data)
+    },
+  }
+}
+
+export const sandboxCgroups = new SandboxMemoryQuotaManager(testQuotaOptions())
 
 /** Wraps a command so it stops itself until the server moves it into a cgroup. */
 export function gatedCommand(command: string[]): string[] {

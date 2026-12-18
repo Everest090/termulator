@@ -459,6 +459,8 @@ test('managed runtime requires sign-in and runs a sandbox with no network', asyn
     })
     expect(sandbox.streamInputTimeouts).toEqual([0])
     expect(session.homeDir).toBeNull()
+    expect(session.sandboxMemoryQuota).toBe('managed')
+    expect(session.sandboxCpuQuota).toBe('managed')
     expect(session.workspace).toBeDefined()
 
     session.write('echo one\r')

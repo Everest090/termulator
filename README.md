@@ -580,13 +580,18 @@ folder in the cgroup mount and a child cgroup for each sandbox. Set
 different location. When the server cannot write cgroups, local sandboxes use
 `RLIMIT_AS` plus the host memory watchdog for memory, and the host CPU
 watchdog for CPU. `/api/health` reports `sandboxMemoryQuota` and
-`sandboxCpuQuota` as `cgroup` or `per-process`, and reports
-`sandboxMaxCpuSeconds` and `sandboxMaxCpuPercent`, so operators can see which
-limits are active. Set `TERMINAL_DISABLE_SANDBOX_CGROUPS=1` to make the server
-ignore cgroups and use the host watchdogs. For tests, set
-`TERMINAL_TEST_SANDBOX_CPU_SECONDS` to lower the total CPU time cap. The
-end-to-end tests use this setting and the cgroup switch to test the fallback
-paths, the CPU limit stop message, and the saved `/root` files.
+`sandboxCpuQuota` as `cgroup` or `per-process` for the latest local sandbox,
+and reports `sandboxMaxCpuSeconds` and `sandboxMaxCpuPercent`, so operators
+can see which limits are active. Each `ready` session status message reports
+the modes for that sandbox. A single fallback sandbox updates `/api/health`
+until a later sandbox uses cgroups again. Set
+`TERMINAL_DISABLE_SANDBOX_CGROUPS=1` to make the server ignore cgroups and use
+the host watchdogs. For tests, set `TERMINAL_TEST_SANDBOX_CPU_SECONDS` to
+lower the total CPU time cap. Set
+`TERMINAL_TEST_SANDBOX_MEMORY_CGROUP_FAIL_ONCE=1` to make the first sandbox
+use the memory fallback. The end-to-end tests use these settings and the
+cgroup switch to test the fallback paths, the CPU limit stop message, and the
+saved `/root` files.
 
 Set `TERMINAL_WORKSPACES_DIR` to use one workspace store from more than one
 server process. All processes must use the same folder. Lock entries live in a

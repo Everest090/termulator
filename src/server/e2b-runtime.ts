@@ -259,6 +259,8 @@ export class E2BSandboxRuntime implements ContainerRuntime {
 
     const session: ContainerSession = {
       homeDir: null,
+      sandboxMemoryQuota: 'managed',
+      sandboxCpuQuota: 'managed',
       ...(workspace ? { workspace } : {}),
       write(data: string) {
         if (stopping || data.length === 0) return

@@ -1,5 +1,5 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { projectRoot, rootfsReady } from '../src/server/container'
 import { MAX_REQUESTS_PER_USER } from '../src/server/limits'
@@ -547,6 +547,16 @@ async function runSandboxLimits(disableCgroups: boolean): Promise<void> {
       sockets.add(socket)
       const started = await waitForStart(socket)
       if (!started.ok) throw new Error(`Session did not start: ${started.message}`)
+      if (disableCgroups) {
+        const ready = socket.controls.find((m) => m.type === 'ready')
+        expect(ready).toEqual(
+          expect.objectContaining({
+            type: 'ready',
+            sandboxMemoryQuota: 'per-process',
+            sandboxCpuQuota: 'per-process',
+          }),
+        )
+      }
       await waitFor('shell prompt', () => socket.output().includes('dev@box:'), 15_000)
       return socket
     }
@@ -800,6 +810,74 @@ function readSessionAuditEvents(auditLog: string, sessionId: string) {
 
 const FILL_DISK = `i=1; while [ $i -le 30 ]; do dd if=/dev/zero of=/tmp/diskfill$i bs=1M count=9 2>/dev/null || break; i=$((i+1)); done`
 const FILL_MEMORY_AND_ALLOCATE = `i=1; while [ $i -le 12 ]; do dd if=/dev/zero of=/tmp/memfill$i bs=1M count=9 2>/dev/null; i=$((i+1)); done; exec python3 -c 'import time; x=bytearray(430*1024*1024); x[::4096]=b"X"*((len(x)+4095)//4096); time.sleep(30)'`
+
+test('quota fallback matches ready and health, then a later sandbox restores cgroups', async () => {
+  if (!rootfsReady()) {
+    throw new Error(
+      'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
+    )
+  }
+
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-quota-fallback-'))
+  const workspacesDir = join(tempRoot, 'workspaces')
+  const cgroupDir = join(tempRoot, 'cgroup')
+  mkdirSync(cgroupDir, { recursive: true })
+  writeFileSync(join(cgroupDir, 'cgroup.controllers'), 'cpu memory\n')
+  writeFileSync(join(cgroupDir, 'cgroup.subtree_control'), '\n')
+  const servers: SharedServer[] = []
+  const sockets: TerminalSocket[] = []
+  try {
+    const server = await startSharedStoreServer(tempRoot, workspacesDir, 'quota-fallback', servers, {
+      TERMINAL_DISABLE_SANDBOX_CGROUPS: '0',
+      TERMINAL_SANDBOX_CGROUP_DIR: cgroupDir,
+      TERMINAL_TEST_SANDBOX_MEMORY_CGROUP_FAIL_ONCE: '1',
+    })
+    const getHealth = async () =>
+      (await (await fetch(`${server.base}/api/health`)).json()) as {
+        sandboxMemoryQuota: string
+        sandboxCpuQuota: string
+      }
+    expect(await getHealth()).toMatchObject({
+      sandboxMemoryQuota: 'cgroup',
+      sandboxCpuQuota: 'cgroup',
+    })
+
+    const openAndCheck = async (memoryQuota: string, cpuQuota: string) => {
+      const socket = await openAliceSession(server, sockets)
+      const ready = socket.controls.find(
+        (m): m is Extract<ServerMessage, { type: 'ready' }> => m.type === 'ready',
+      )
+      if (!ready) throw new Error('Ready status message was not sent')
+      expect(ready).toEqual(
+        expect.objectContaining({
+          type: 'ready',
+          sandboxMemoryQuota: memoryQuota,
+          sandboxCpuQuota: cpuQuota,
+        }),
+      )
+      expect(await getHealth()).toMatchObject({
+        sandboxMemoryQuota: ready.sandboxMemoryQuota,
+        sandboxCpuQuota: ready.sandboxCpuQuota,
+      })
+      return socket
+    }
+
+    const fallback = await openAndCheck('per-process', 'cgroup')
+    fallback.ws.send(JSON.stringify({ type: 'input', data: 'exit 0\r' }))
+    await waitForGenericExit(fallback, 'fallback session', 0)
+
+    await openAndCheck('cgroup', 'cgroup')
+  } finally {
+    for (const socket of sockets) socket.close()
+    for (const server of servers) {
+      try {
+        server.proc.kill('SIGKILL')
+      } catch {}
+      await server.proc.exited
+    }
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
+})
 
 test('two servers share live session limits and rate limits', async () => {
   if (!rootfsReady()) {

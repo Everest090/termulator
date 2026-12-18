@@ -1,3 +1,4 @@
+import type { SandboxQuotaMode } from '../shared/types'
 import type { ZipResult } from './archive'
 import { E2BSandboxRuntime } from './e2b-runtime'
 import { LocalContainerRuntime } from './local-runtime'
@@ -74,6 +75,10 @@ export type ContainerSession = {
    * does not use a local path.
    */
   readonly homeDir: string | null
+  /** Memory quota mode that this sandbox actually uses. */
+  readonly sandboxMemoryQuota: SandboxQuotaMode
+  /** CPU quota mode that this sandbox actually uses. */
+  readonly sandboxCpuQuota: SandboxQuotaMode
   /** File operations for a live sandbox that has no local home path. */
   readonly workspace?: ContainerWorkspace
   write(data: string): void

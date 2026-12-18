@@ -116,6 +116,10 @@ export class LocalContainerRuntime implements ContainerRuntime {
       quota = null
       return releaseSandboxMemoryQuota(current)
     }
+    const clearQuota = async (): Promise<void> => {
+      sandboxCgroups.recordSandboxQuota(null)
+      await releaseQuota()
+    }
 
     let active = false
     let explicitStop = false
@@ -133,7 +137,7 @@ export class LocalContainerRuntime implements ContainerRuntime {
         },
       })
     } catch (error) {
-      await releaseQuota()
+      await clearQuota()
       removeInstance(sessionId)
       throw error
     }
@@ -147,13 +151,13 @@ export class LocalContainerRuntime implements ContainerRuntime {
         env: HOST_ENV,
       })
       if (quota && !(await attachGatedProcess(quota, proc.pid))) {
-        await releaseQuota()
+        await clearQuota()
       }
     } catch (error) {
       try {
         terminal.close()
       } catch {}
-      await releaseQuota()
+      await clearQuota()
       removeInstance(sessionId)
       throw error
     }
@@ -167,7 +171,7 @@ export class LocalContainerRuntime implements ContainerRuntime {
       try {
         terminal.close()
       } catch {}
-      await releaseQuota()
+      await clearQuota()
       removeInstance(sessionId)
       throw abortError()
     }
@@ -272,9 +276,13 @@ export class LocalContainerRuntime implements ContainerRuntime {
 
     active = true
     for (const chunk of pending.splice(0)) onData(chunk)
+    const sandboxMemoryQuota = quota?.memory ? 'cgroup' : 'per-process'
+    const sandboxCpuQuota = quota?.cpu ? 'cgroup' : 'per-process'
 
     return {
       homeDir: join(liveRoot, 'root'),
+      sandboxMemoryQuota,
+      sandboxCpuQuota,
       write(data: string) {
         try {
           terminal.write(data)

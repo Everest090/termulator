@@ -137,11 +137,14 @@ test('a missing memory.oom.group falls back only for that sandbox memory quota',
       },
     })
     expect(manager.mode).toBe('cgroup')
+    expect(manager.cpuMode).toBe('cgroup')
 
     const fallback = manager.create('missing-oom-group')
     expect(fallback).not.toBeNull()
     expect(fallback!.memory).toBe(false)
     expect(fallback!.cpu).toBe(true)
+    expect(manager.mode).toBe('per-process')
+    expect(manager.cpuMode).toBe('cgroup')
     expect(existsSync(join(fallback!.path, 'memory.max'))).toBe(false)
     expect(readFileSync(join(fallback!.path, 'cpu.max'), 'utf8')).toBe(
       `${SANDBOX_CPU_QUOTA_US} ${SANDBOX_CPU_PERIOD_US}`,
@@ -152,6 +155,8 @@ test('a missing memory.oom.group falls back only for that sandbox memory quota',
     expect(later).not.toBeNull()
     expect(later!.memory).toBe(true)
     expect(later!.cpu).toBe(true)
+    expect(manager.mode).toBe('cgroup')
+    expect(manager.cpuMode).toBe('cgroup')
     expect(
       readFileSync(join(later!.path, 'memory.oom.group'), 'utf8'),
     ).toBe('1')

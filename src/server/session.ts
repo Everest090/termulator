@@ -170,7 +170,12 @@ export class SessionManager {
       }
       existing.socket = ws
       existing.idleSince = null
-      this.sendJson(ws, { type: 'ready', expiresAt: existing.expiresAt })
+      this.sendJson(ws, {
+        type: 'ready',
+        expiresAt: existing.expiresAt,
+        sandboxMemoryQuota: existing.container.sandboxMemoryQuota,
+        sandboxCpuQuota: existing.container.sandboxCpuQuota,
+      })
       return
     }
 
@@ -392,7 +397,12 @@ export class SessionManager {
       runtime: this.runtime.name,
     })
     this.metrics.recordSessionStarted()
-    this.sendJson(ws, { type: 'ready', expiresAt: active.expiresAt })
+    this.sendJson(ws, {
+      type: 'ready',
+      expiresAt: active.expiresAt,
+      sandboxMemoryQuota: active.container.sandboxMemoryQuota,
+      sandboxCpuQuota: active.container.sandboxCpuQuota,
+    })
     for (const chunk of pendingOutput.splice(0)) {
       if (active.finished) break
       this.onOutput(active, chunk)

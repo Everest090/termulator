@@ -44,6 +44,8 @@ async function waitFor<T>(
 
 class FakeContainer implements ContainerSession {
   homeDir: string | null = null
+  sandboxMemoryQuota = 'cgroup' as const
+  sandboxCpuQuota = 'cgroup' as const
   stopped = false
 
   async stop(): Promise<ContainerStopResult> {

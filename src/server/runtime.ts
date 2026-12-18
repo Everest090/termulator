@@ -104,6 +104,11 @@ export interface ContainerRuntime {
   start(options: ContainerStartOptions): Promise<ContainerSession>
   /** Cleans up sandboxes left by an earlier server run. */
   reset(): Promise<void>
+  /**
+   * Optional early check that proves the backend can start a sandbox.
+   * Throws a clear error when the check fails.
+   */
+  preflight?(): Promise<void>
   /** Home folder for a saved workspace download, or null when unavailable. */
   savedHomeDir(workspaceId: string): string | null
 }

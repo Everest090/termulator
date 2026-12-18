@@ -33,6 +33,10 @@ import { operatorMetrics } from './metrics'
 import { createContainerRuntime } from './runtime'
 import { sandboxCgroups } from './sandbox-cgroup'
 import {
+  acquireServerInstanceLease,
+  type ServerInstanceLease,
+} from './server-instance-lock'
+import {
   SANDBOX_MAX_CPU_PERCENT,
   SANDBOX_MAX_CPU_SECONDS,
   SANDBOX_MAX_DISK_BYTES,
@@ -44,7 +48,11 @@ import {
   SESSION_TTL_MS,
   SessionManager,
 } from './session'
-import { testSkipE2BReset, testThrowOnRequest } from './test-hooks'
+import {
+  TEST_SKIP_E2B_RESET_WARNING,
+  testSkipE2BReset,
+  testThrowOnRequest,
+} from './test-hooks'
 import { MAX_UPLOAD_BODY_BYTES, readBodyLimited, saveUploads } from './upload'
 import {
   measureUsage,
@@ -61,7 +69,8 @@ const port = parsePort(process.env.PORT)
 const metricsToken = (process.env.TERMINAL_METRICS_TOKEN ?? '').trim()
 const clientDir = join(projectRoot, 'dist')
 const runtime = createContainerRuntime()
-const limitStore = new SharedLimitStore(defaultWorkspacesDir())
+const workspacesDir = defaultWorkspacesDir()
+const limitStore = new SharedLimitStore(workspacesDir)
 const manager = new SessionManager(runtime, new SessionLimiter(() => Date.now(), limitStore))
 const auth = new AllowlistAuth()
 // Local development runs on the local runtime. It is open when sign-in is not
@@ -71,7 +80,40 @@ const auth = new AllowlistAuth()
 const localOpen =
   runtime.name === 'local' && (!auth.configured() || process.env.TERMINAL_LOCAL_OPEN === '1')
 const listen = resolveListenHost(process.env, localOpen)
-if (runtime.name !== 'managed' || !testSkipE2BReset()) await manager.reset()
+// Managed startup cleanup kills every sandbox tagged for this E2B project.
+// Hold a renewable lease first so a second server on the same workspace store
+// cannot start and kill live sessions.
+let serverLease: ServerInstanceLease | null = null
+if (runtime.name === 'managed') {
+  try {
+    serverLease = await acquireServerInstanceLease(workspacesDir)
+  } catch (error) {
+    console.error(
+      `Could not lease the workspace store at ${workspacesDir}: ${error instanceof Error ? error.message : String(error)}`,
+    )
+    process.exit(1)
+  }
+  if (!serverLease) {
+    console.error(
+      `Another coding terminal server already uses the workspace store at ${workspacesDir}. Stop it before you start this server. Run one server for each workspace store and E2B project.`,
+    )
+    process.exit(1)
+  }
+  process.on('exit', () => serverLease?.release())
+}
+const skipManagedStartupE2B = runtime.name === 'managed' && testSkipE2BReset()
+if (skipManagedStartupE2B) {
+  console.warn(TEST_SKIP_E2B_RESET_WARNING)
+}
+if (!skipManagedStartupE2B) {
+  try {
+    await manager.reset()
+    await runtime.preflight?.()
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error))
+    process.exit(1)
+  }
+}
 await pruneWorkspaces()
 manager.startSweeper()
 const WORKSPACE_CLEANUP_MS = 60 * 60 * 1000
@@ -825,10 +867,17 @@ if (localOpen) {
       `Local development is open without sign-in on ${listen.hostname}. Anyone who can reach this address can use the terminal. Set TERMINAL_HOST to a loopback address, or remove TERMINAL_LOCAL_OPEN and set up sign-in, to close this access.`,
     )
   }
-} else if (!auth.configured()) {
-  console.warn(
-    'Sign-in is not configured. Set TERMINAL_ALLOWED_EMAILS and TERMINAL_SIGN_IN_CODE.',
-  )
+} else {
+  if (!auth.configured()) {
+    console.warn(
+      'Sign-in is not configured. Set TERMINAL_ALLOWED_EMAILS and TERMINAL_SIGN_IN_CODE.',
+    )
+  }
+  if (!auth.hasStableSessionSecret()) {
+    console.warn(
+      'TERMINAL_SESSION_SECRET is not set. The server made a temporary secret, so everyone must sign in again after a restart.',
+    )
+  }
 }
 if (!runtime.ready()) {
   console.warn(runtime.notReadyMessage)

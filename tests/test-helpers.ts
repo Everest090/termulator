@@ -6,6 +6,7 @@ export type CookieJar = Map<string, string>
 
 export function authTestEnv(): Record<string, string> {
   return {
+    NODE_ENV: 'test',
     TERMINAL_ALLOWED_EMAILS: TEST_ALLOWED_EMAILS,
     TERMINAL_SIGN_IN_CODE: TEST_SIGN_IN_CODE,
     TERMINAL_SESSION_SECRET: TEST_SESSION_SECRET,

@@ -67,6 +67,7 @@ export class AllowlistAuth {
   private readonly allowedEmails: Set<string>
   private readonly signInCode: string
   private readonly sessionSecret: string
+  private readonly stableSessionSecret: boolean
 
   constructor(options: AllowlistAuthOptions = {}) {
     const rawEmails = options.allowedEmails ?? process.env.TERMINAL_ALLOWED_EMAILS ?? ''
@@ -82,11 +83,17 @@ export class AllowlistAuth {
       process.env.TERMINAL_SESSION_SECRET ??
       ''
     ).trim()
+    this.stableSessionSecret = configuredSecret.length > 0
     this.sessionSecret = configuredSecret || randomBytes(32).toString('hex')
   }
 
   configured(): boolean {
     return this.allowedEmails.size > 0 && this.signInCode.length > 0
+  }
+
+  /** False when the server made a random secret and sign-ins end at restart. */
+  hasStableSessionSecret(): boolean {
+    return this.stableSessionSecret
   }
 
   signIn(emailInput: unknown, codeInput: unknown): SignInResult {

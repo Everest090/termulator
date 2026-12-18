@@ -179,15 +179,16 @@ function removeStaleLock(path: string): boolean {
   }
 }
 
-async function acquireLock(
-  workspaceId: string,
-  resolvedDir: string,
-  signal?: AbortSignal,
-): Promise<{ path: string; token: string }> {
-  if (signal?.aborted) throw lockAbortError()
+type LockCandidate = {
+  path: string
+  token: string
+  tempDir: string
+}
+
+function prepareLock(name: string, resolvedDir: string): LockCandidate {
   const locksDir = join(resolvedDir, LOCK_DIR)
   mkdirSync(locksDir, { recursive: true })
-  const path = lockPath(workspaceId, resolvedDir)
+  const path = lockPath(name, resolvedDir)
   const token = crypto.randomUUID()
   const tempDir = join(locksDir, `.acquire-${process.pid}-${token}`)
   const processStart = processStartTime(process.pid)
@@ -198,32 +199,58 @@ async function acquireLock(
     createdAt: Date.now(),
     ...(processStart ? { processStart } : {}),
   } satisfies LockInfo)
-  let acquired = false
   try {
     mkdirSync(tempDir)
     writeFileSync(join(tempDir, token), body, { mode: 0o600 })
+  } catch (error) {
+    try {
+      removeTree(tempDir)
+    } catch {}
+    throw error
+  }
+  return { path, token, tempDir }
+}
+
+function tryClaimLock(candidate: LockCandidate): boolean {
+  try {
+    // The lock folder appears complete, with its owner file already inside.
+    // Renaming over a non-empty folder fails, so only one process can win.
+    renameSync(candidate.tempDir, candidate.path)
+    heldTokens.add(candidate.token)
+    return true
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== 'EEXIST' && code !== 'ENOTEMPTY') throw error
+    return false
+  }
+}
+
+function discardCandidate(candidate: LockCandidate): void {
+  try {
+    removeTree(candidate.tempDir)
+  } catch {}
+}
+
+async function acquireLock(
+  name: string,
+  resolvedDir: string,
+  signal?: AbortSignal,
+): Promise<{ path: string; token: string }> {
+  if (signal?.aborted) throw lockAbortError()
+  const candidate = prepareLock(name, resolvedDir)
+  let acquired = false
+  try {
     while (true) {
       if (signal?.aborted) throw lockAbortError()
-      try {
-        // The lock folder appears complete, with its owner file already inside.
-        // Renaming over a non-empty folder fails, so only one process can win.
-        renameSync(tempDir, path)
-        heldTokens.add(token)
+      if (tryClaimLock(candidate)) {
         acquired = true
-        return { path, token }
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code
-        if (code !== 'EEXIST' && code !== 'ENOTEMPTY') throw error
-        if (removeStaleLock(path)) continue
+        return { path: candidate.path, token: candidate.token }
       }
+      if (removeStaleLock(candidate.path)) continue
       await waitRetry(RETRY_MS, signal)
     }
   } finally {
-    if (!acquired) {
-      try {
-        removeTree(tempDir)
-      } catch {}
-    }
+    if (!acquired) discardCandidate(candidate)
   }
 }
 

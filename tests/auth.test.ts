@@ -113,6 +113,20 @@ test('AllowlistAuth checks allowlist emails, code and signed tokens', () => {
   expect(auth.signIn('eve@example.test', 'secret-code').ok).toBe(false)
   expect(auth.signIn('alice@example.test', 'wrong').ok).toBe(false)
   expect(auth.signIn('alice@example.test', '').ok).toBe(false)
+  expect(auth.hasStableSessionSecret()).toBe(true)
+  const generatedSecret = new AllowlistAuth({
+    allowedEmails: 'alice@example.test',
+    signInCode: 'secret-code',
+    sessionSecret: '',
+  })
+  expect(generatedSecret.hasStableSessionSecret()).toBe(false)
+  expect(generatedSecret.createToken('alice@example.test')).not.toBe(
+    new AllowlistAuth({
+      allowedEmails: 'alice@example.test',
+      signInCode: 'secret-code',
+      sessionSecret: '',
+    }).createToken('alice@example.test'),
+  )
 
   const token = auth.createToken('alice@example.test', 1_000)
   expect(auth.verifyToken(token, 1_000)).toBe('alice@example.test')
@@ -300,6 +314,61 @@ test('server refuses an invalid PORT value at startup', async () => {
       } catch {}
       await proc.exited
     }
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
+})
+
+test('server warns at startup when TERMINAL_SESSION_SECRET is missing', async () => {
+  const port = await freePort()
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-secret-warning-'))
+  const base = `http://127.0.0.1:${port}`
+  const proc = Bun.spawn([process.execPath, 'src/server/index.ts'], {
+    cwd: projectRoot,
+    env: {
+      ...process.env,
+      ...authTestEnv(),
+      TERMINAL_SESSION_SECRET: '',
+      PORT: String(port),
+      TERMINAL_INSTANCES_DIR: join(tempRoot, 'instances'),
+      TERMINAL_WORKSPACES_DIR: join(tempRoot, 'workspaces'),
+    },
+    stdout: 'ignore',
+    stderr: 'pipe',
+  })
+  let stderr = ''
+  const readStderr = (async () => {
+    if (!(proc.stderr instanceof ReadableStream)) return
+    const reader = proc.stderr.getReader()
+    const decoder = new TextDecoder()
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value) stderr += decoder.decode(value, { stream: true })
+      }
+    } catch {}
+  })()
+  try {
+    await waitFor('server health', async () => {
+      try {
+        const response = await fetch(`${base}/api/health`)
+        return response.ok && Boolean(((await response.json()) as { ok?: boolean }).ok)
+      } catch {
+        return false
+      }
+    })
+    await waitFor('missing secret warning', () =>
+      stderr.includes('TERMINAL_SESSION_SECRET is not set.'),
+    )
+    expect(stderr).toContain(
+      'TERMINAL_SESSION_SECRET is not set. The server made a temporary secret, so everyone must sign in again after a restart.',
+    )
+  } finally {
+    try {
+      proc.kill('SIGKILL')
+    } catch {}
+    await proc.exited
+    await readStderr
     rmSync(tempRoot, { recursive: true, force: true })
   }
 })

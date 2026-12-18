@@ -61,6 +61,7 @@ async function waitFor<T>(
 type SandboxCallOpts = { requestTimeoutMs?: number }
 
 type SmokeSandbox = Omit<ManagedSandbox, 'kill'> & {
+  sandboxId: string
   getInfo(opts?: SandboxCallOpts): Promise<unknown>
   kill(opts?: SandboxCallOpts): Promise<boolean>
 }
@@ -127,10 +128,13 @@ test.skipIf(!smokeRequested)(
       const sandbox = templateName
         ? await Sandbox.create(templateName, createOptions)
         : await Sandbox.create(createOptions)
-      created.push({
-        sessionId: options.metadata.sessionId,
-        sandbox: sandbox as unknown as SmokeSandbox,
-      })
+      const sessionId = options.metadata.sessionId
+      if (sessionId) {
+        created.push({
+          sessionId,
+          sandbox: sandbox as unknown as SmokeSandbox,
+        })
+      }
       return sandbox as unknown as ManagedSandbox
     }
 
@@ -141,6 +145,7 @@ test.skipIf(!smokeRequested)(
       createSandbox,
     })
     expect(runtime.ready()).toBe(true)
+    await runtime.preflight()
 
     const decoder = new TextDecoder()
     const openSession = async (sessionId: string, timeoutMs: number) => {
@@ -250,37 +255,91 @@ test.skipIf(!smokeRequested)(
       expect(readFileSync(join(saved!, 'smoke-upload.txt'), 'utf8')).toBe(uploadedText)
       expect(existsSync(join(saved!, 'crash-only.txt'))).toBe(false)
 
-      // reset() lists sandboxes tagged for this app and kills an orphan.
+      // reset() lists sandboxes tagged for this app and kills orphans. An
+      // attempt-scoped list returns only the matching attempt, and a second
+      // kill of a removed sandbox reports false instead of failing.
       const { Sandbox } = await import('e2b')
       const orphanSessionId = crypto.randomUUID()
-      const orphanOptions = {
-        apiKey,
-        metadata: { app: E2B_APP_TAG, sessionId: orphanSessionId, workspaceId },
-        timeoutMs: 60_000,
-        allowInternetAccess: false as const,
-        network: { allowPublicTraffic: false },
+      const orphanAttemptId = crypto.randomUUID()
+      const otherOrphanSessionId = crypto.randomUUID()
+      const otherAttemptId = crypto.randomUUID()
+      const createOrphan = async (
+        sessionId: string,
+        attemptId: string,
+      ): Promise<SmokeSandbox> => {
+        const options = {
+          apiKey,
+          metadata: { app: E2B_APP_TAG, sessionId, workspaceId, attemptId },
+          timeoutMs: 60_000,
+          allowInternetAccess: false as const,
+          network: { allowPublicTraffic: false },
+        }
+        const sandbox = template
+          ? await Sandbox.create(template, options)
+          : await Sandbox.create(options)
+        const smokeSandbox = sandbox as unknown as SmokeSandbox
+        created.push({ sessionId, sandbox: smokeSandbox })
+        return smokeSandbox
       }
-      const orphan = template
-        ? await Sandbox.create(template, orphanOptions)
-        : await Sandbox.create(orphanOptions)
-      created.push({
-        sessionId: orphanSessionId,
-        sandbox: orphan as unknown as SmokeSandbox,
-      })
-      await runtime.reset()
-      const orphanGone = await waitFor(
-        'tagged orphan sandbox reclamation',
+      const listTagged = async (
+        metadata: Record<string, string>,
+      ): Promise<string[]> => {
+        const paginator = Sandbox.list({
+          apiKey,
+          limit: 100,
+          query: { metadata, state: ['running', 'paused'] },
+          requestTimeoutMs: API_REQUEST_TIMEOUT_MS,
+        })
+        const ids: string[] = []
+        while (paginator.hasNext) {
+          const items = await paginator.nextItems({
+            apiKey,
+            requestTimeoutMs: API_REQUEST_TIMEOUT_MS,
+          })
+          for (const item of items) ids.push(item.sandboxId)
+        }
+        return ids
+      }
+      const orphan = await createOrphan(orphanSessionId, orphanAttemptId)
+      const otherOrphan = await createOrphan(
+        otherOrphanSessionId,
+        otherAttemptId,
+      )
+      await waitFor(
+        'orphan sandboxes to appear in the tagged list',
         async () => {
-          try {
-            await orphan.getInfo({ requestTimeoutMs: API_REQUEST_TIMEOUT_MS })
-            return false
-          } catch (error) {
-            return isSandboxGone(error)
-          }
+          const ids = await listTagged({ app: E2B_APP_TAG })
+          return ids.includes(orphan.sandboxId) && ids.includes(otherOrphan.sandboxId)
         },
         15_000,
       )
-      expect(orphanGone).toBe(true)
+      const listedForAttempt = await listTagged({
+        app: E2B_APP_TAG,
+        attemptId: orphanAttemptId,
+      })
+      expect(listedForAttempt).toContain(orphan.sandboxId)
+      expect(listedForAttempt).not.toContain(otherOrphan.sandboxId)
+
+      await runtime.reset()
+      const orphansGone = await waitFor(
+        'tagged orphan sandbox reclamation',
+        async () => {
+          for (const sandbox of [orphan, otherOrphan]) {
+            try {
+              await sandbox.getInfo({ requestTimeoutMs: API_REQUEST_TIMEOUT_MS })
+              return false
+            } catch (error) {
+              if (!isSandboxGone(error)) return false
+            }
+          }
+          return true
+        },
+        15_000,
+      )
+      expect(orphansGone).toBe(true)
+      expect(
+        await orphan.kill({ requestTimeoutMs: API_REQUEST_TIMEOUT_MS }),
+      ).toBe(false)
     } catch (error) {
       didFail = true
       throw error

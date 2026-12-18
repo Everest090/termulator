@@ -1,7 +1,83 @@
 import { expect, test } from 'bun:test'
-import { readdirSync, readFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { projectRoot } from '../src/server/container'
+import { TEMPLATE_CHECK_REQUIRED_TOOLS } from '../src/server/e2b-runtime'
+import { TEST_SKIP_E2B_RESET_WARNING } from '../src/server/test-hooks'
+
+type WorkflowStep = { name?: string; run?: string }
+type Workflow = { jobs?: Record<string, { steps?: WorkflowStep[] }> }
+
+const SMOKE_STEP = 'Test container startup and health check'
+const RESTORE_STEP = 'Test backup restore into a fresh volume'
+const HEALTH_FIELDS = [
+  'ok',
+  'containerImageReady',
+  'workspaceStoreReady',
+  'runtime',
+  'authConfigured',
+  'signInRequired',
+] as const
+
+function readProjectFile(path: string): string {
+  return readFileSync(join(projectRoot, path), 'utf8')
+}
+
+function containerSteps(): WorkflowStep[] {
+  const workflow = Bun.YAML.parse(readProjectFile('.github/workflows/ci.yml')) as Workflow
+  const steps = workflow.jobs?.container?.steps
+  if (!Array.isArray(steps)) throw new Error('ci.yml container job has no steps')
+  return steps
+}
+
+function containerStep(name: string): string {
+  const step = containerSteps().find((entry) => entry.name === name)
+  if (!step || typeof step.run !== 'string') {
+    throw new Error(`ci.yml container job is missing step: ${name}`)
+  }
+  return step.run
+}
+
+function scriptText(name: string): string {
+  return readProjectFile(join('scripts', name))
+}
+
+function workflowBunVersions(file: string): string[] {
+  const workflow = Bun.YAML.parse(readProjectFile(file)) as {
+    jobs?: Record<
+      string,
+      { steps?: Array<{ uses?: string; with?: Record<string, unknown> }> }
+    >
+  }
+  const versions: string[] = []
+  for (const job of Object.values(workflow.jobs ?? {})) {
+    for (const step of job.steps ?? []) {
+      if (!step.uses?.startsWith('oven-sh/setup-bun@')) continue
+      versions.push(String(step.with?.['bun-version'] ?? ''))
+    }
+  }
+  return versions
+}
+
+function dockerfileBunVersion(): string {
+  const versions = [
+    ...readProjectFile('Dockerfile').matchAll(/^FROM oven\/bun:([0-9.]+)-alpine\b/gm),
+  ].map((match) => match[1])
+  expect(versions.length).toBeGreaterThan(0)
+  expect(new Set(versions).size).toBe(1)
+  return versions[0]!
+}
 
 test('GitHub Actions workflow files are valid YAML', () => {
   const workflowsDir = join(projectRoot, '.github/workflows')
@@ -29,5 +105,464 @@ test('GitHub Actions workflow files are valid YAML', () => {
       expect(Array.isArray(steps)).toBe(true)
       expect((steps as unknown[]).length).toBeGreaterThan(0)
     }
+  }
+})
+
+test('GitHub Actions run scripts are valid bash', () => {
+  const workflowsDir = join(projectRoot, '.github/workflows')
+  const files = readdirSync(workflowsDir).filter((name) => /\.ya?ml$/.test(name))
+  const tempDir = mkdtempSync(join(tmpdir(), 'coding-terminal-workflow-shell-'))
+  try {
+    let checked = 0
+    for (const file of files) {
+      const workflow = Bun.YAML.parse(readFileSync(join(workflowsDir, file), 'utf8')) as {
+        jobs?: Record<string, { steps?: WorkflowStep[] }>
+      }
+      for (const [jobName, job] of Object.entries(workflow.jobs ?? {})) {
+        for (const [index, step] of (job.steps ?? []).entries()) {
+          if (typeof step.run !== 'string') continue
+          const scriptPath = join(tempDir, `${file.replace(/[^a-zA-Z0-9_.-]/g, '_')}-${jobName}-${index}.sh`)
+          writeFileSync(scriptPath, step.run)
+          const result = Bun.spawnSync(['bash', '-n', scriptPath])
+          if (result.exitCode !== 0) {
+            const stderr = result.stderr?.toString() ?? ''
+            throw new Error(
+              `Invalid bash in ${file} job ${jobName} step ${step.name ?? index}: ${stderr}`,
+            )
+          }
+          checked += 1
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(0)
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('CI container image and runtime paths match the Dockerfile', () => {
+  const dockerfile = readProjectFile('Dockerfile')
+  const ci = readProjectFile('.github/workflows/ci.yml')
+  const buildStep = containerStep('Build production image')
+  const smoke = containerStep(SMOKE_STEP)
+  const restore = containerStep(RESTORE_STEP)
+
+  // Every workflow job pins the Bun version from the Dockerfile.
+  const bunVersion = dockerfileBunVersion()
+  const bunVersions = workflowBunVersions('.github/workflows/ci.yml')
+  expect(bunVersions.length).toBeGreaterThan(0)
+  for (const version of bunVersions) expect(version).toBe(bunVersion)
+
+  expect(buildStep.trim()).toBe('docker build -t coding-terminal:ci .')
+  const imageTags = [...ci.matchAll(/coding-terminal:[a-z0-9_.-]+/g)].map(
+    (match) => match[0],
+  )
+  expect(new Set(imageTags)).toEqual(new Set(['coding-terminal:ci']))
+  expect(smoke).toContain('coding-terminal:ci')
+  expect(restore).toContain('coding-terminal:ci')
+
+  expect(dockerfile).toMatch(/^USER bun$/m)
+  expect(dockerfile).toContain('RUN mkdir -p /data/workspaces && chown -R bun:bun /data')
+  expect(dockerfile).toContain('VOLUME ["/data/workspaces"]')
+  expect(dockerfile).toContain('EXPOSE 3000')
+  expect(dockerfile).toContain('COPY src/server ./src/server')
+  expect(dockerfile).toContain('CMD ["bun", "run", "src/server/index.ts"]')
+  expect(existsSync(join(projectRoot, 'src/server/index.ts'))).toBe(true)
+
+  for (const assignment of [
+    'CONTAINER_RUNTIME=managed',
+    'PORT=3000',
+    'TERMINAL_HOST=0.0.0.0',
+    'TERMINAL_WORKSPACES_DIR=/data/workspaces',
+  ]) {
+    expect(dockerfile).toContain(assignment)
+  }
+})
+
+test('CI health, log, user, lock, and page checks match the Dockerfile and server', () => {
+  const dockerfile = readProjectFile('Dockerfile')
+  const indexTs = readProjectFile('src/server/index.ts')
+  const e2bTs = readProjectFile('src/server/e2b-runtime.ts')
+  const lockTs = readProjectFile('src/server/server-instance-lock.ts')
+  const testHooksTs = readProjectFile('src/server/test-hooks.ts')
+  const html = readProjectFile('index.html')
+  const deploy = readProjectFile('DEPLOY.md')
+  const smoke = containerStep(SMOKE_STEP)
+  const restore = containerStep(RESTORE_STEP)
+
+  // The /api/health route builds the JSON fields asserted below.
+  const healthStart = indexTs.indexOf("url.pathname === '/api/health'")
+  const healthEnd = indexTs.indexOf("url.pathname === '/api/metrics'")
+  expect(healthStart).toBeGreaterThan(-1)
+  expect(healthEnd).toBeGreaterThan(healthStart)
+  const healthBlock = indexTs.slice(healthStart, healthEnd)
+  expect(healthBlock).toContain('ok: true')
+  expect(healthBlock).toContain('containerImageReady: runtime.ready()')
+  expect(healthBlock).toContain('workspaceStoreReady: cachedWorkspaceStoreReady()')
+  expect(healthBlock).toContain('runtime: runtime.name')
+  expect(healthBlock).toContain('authConfigured: auth.configured()')
+  expect(healthBlock).toContain('signInRequired: !localOpen')
+  for (const field of HEALTH_FIELDS) expect(healthBlock).toContain(`${field}:`)
+
+  // Managed mode is always ready with a key, always requires sign-in, and
+  // exposes the runtime name asserted by the workflow.
+  expect(e2bTs).toContain("readonly name = 'managed'")
+  expect(e2bTs).toMatch(/ready\(\): boolean \{\s*return this\.apiKey\.length > 0\s*\}/)
+  expect(indexTs).toMatch(/const localOpen =\s*runtime\.name === 'local' &&/)
+  expect(indexTs).toContain(
+    "const skipManagedStartupE2B = runtime.name === 'managed' && testSkipE2BReset()",
+  )
+  expect(indexTs).toContain('console.warn(TEST_SKIP_E2B_RESET_WARNING)')
+  expect(indexTs).toContain('await manager.reset()')
+  expect(indexTs).toContain('await runtime.preflight?.()')
+  expect(indexTs).toContain('process.exit(1)')
+  expect(e2bTs).toContain('async preflight(): Promise<void>')
+  expect(e2bTs).toContain('E2B template check failed for ${label}')
+  expect(e2bTs).toContain('export const TEMPLATE_CHECK_REQUIRED_TOOLS')
+  const readme = readProjectFile('README.md')
+  expect(readme).toContain('preflight()')
+  expect(deploy).toContain('E2B template check failed')
+  const requiredToolList = TEMPLATE_CHECK_REQUIRED_TOOLS.map((tool) => `\`${tool}\``).join(', ')
+  for (const doc of [deploy, readme]) {
+    const prose = doc.replace(/\s+/g, ' ')
+    expect(prose).toContain(`required tools: ${requiredToolList}.`)
+    expect(prose).toContain('NODE_ENV=test')
+    expect(prose).toContain('TERMINAL_TEST_SKIP_E2B_RESET=1')
+    expect(prose).toContain(TEST_SKIP_E2B_RESET_WARNING)
+  }
+  const envExample = readProjectFile('.env.example')
+  expect(envExample).toContain('NODE_ENV=test')
+  expect(envExample).toContain('TERMINAL_TEST_SKIP_E2B_RESET=1')
+  expect(envExample).toContain('WARNING')
+  expect(testHooksTs).toContain("process.env.NODE_ENV === 'test'")
+  expect(testHooksTs).toContain("TERMINAL_TEST_SKIP_E2B_RESET === '1'")
+  expect(testHooksTs).toContain('export const TEST_SKIP_E2B_RESET_WARNING')
+
+  // CI greps, the Dockerfile health check, and DEPLOY.md all use the same
+  // health fields and values.
+  const healthGreps = [
+    ['runtime', '"runtime": *"managed"'],
+    ['containerImageReady', '"containerImageReady": *true'],
+    ['workspaceStoreReady', '"workspaceStoreReady": *true'],
+    ['authConfigured', '"authConfigured": *true'],
+    ['signInRequired', '"signInRequired": *true'],
+  ] as const
+  for (const [field, pattern] of healthGreps) {
+    expect(smoke).toContain(`grep -Eq '${pattern}' /tmp/health.json`)
+    expect(dockerfile).toContain(field)
+    expect(deploy).toContain(`"${field}"`)
+  }
+  expect(dockerfile).toContain(
+    "h.ok && h.runtime === 'managed' && h.containerImageReady && h.workspaceStoreReady && h.authConfigured && h.signInRequired",
+  )
+  expect(deploy).toContain('"ok": true')
+  expect(deploy).toContain('"runtime": "managed"')
+  expect(restore).toContain('grep -Eq \'"runtime": *"managed"\' /tmp/restored-health.json')
+  expect(restore).toContain(
+    'grep -Eq \'"workspaceStoreReady": *true\' /tmp/restored-health.json',
+  )
+
+  // Startup log line and warning checks.
+  const logLine = 'Coding terminal server listening on http://localhost:3000 (runtime: managed)'
+  expect(smoke).toContain(`grep -Fq '${logLine}' /tmp/container.log`)
+  expect(indexTs).toContain(
+    'Coding terminal server listening on http://${shownHost}:${port} (runtime: ${runtime.name})',
+  )
+  expect(indexTs).toContain("listen.hostname === '0.0.0.0'")
+  expect(indexTs).toContain("? 'localhost'")
+  expect(deploy).toContain('(runtime: managed)')
+
+  const warnings = [
+    [
+      'Sign-in is not configured.',
+      'Sign-in is not configured. Set TERMINAL_ALLOWED_EMAILS and TERMINAL_SIGN_IN_CODE.',
+    ],
+    [
+      'Managed sandboxes need sign-in.',
+      'Managed sandboxes need sign-in. Set E2B_API_KEY on the server, then reload.',
+    ],
+    [
+      'TERMINAL_SESSION_SECRET is not set.',
+      'TERMINAL_SESSION_SECRET is not set. The server made a temporary secret, so everyone must sign in again after a restart.',
+    ],
+  ] as const
+  for (const [prefix, source] of warnings) {
+    expect(smoke).toContain(`grep -Fq '${prefix}' /tmp/container.log`)
+    expect(`${indexTs}\n${e2bTs}`).toContain(source)
+  }
+
+  // The CI smoke and restore containers share the same image environment.
+  const envOption = /-e ([A-Z0-9_]+=\S+)/g
+  const smokeEnv = [...smoke.matchAll(envOption)].map((match) => match[1]).sort()
+  const restoreEnv = [...restore.matchAll(envOption)].map((match) => match[1]).sort()
+  expect(smokeEnv).toEqual([
+    'E2B_API_KEY=ci-test-key',
+    'NODE_ENV=test',
+    'TERMINAL_ALLOWED_EMAILS=ci@example.test',
+    'TERMINAL_SESSION_SECRET=ci-session-secret-0123456789abcdef',
+    'TERMINAL_SIGN_IN_CODE=ci-sign-in-code',
+    'TERMINAL_TEST_SKIP_E2B_RESET=1',
+  ])
+  expect(restoreEnv).toEqual(smokeEnv)
+  expect(smoke).toContain(
+    "grep -Fq 'WARNING: TERMINAL_TEST_SKIP_E2B_RESET=1 skipped the managed startup E2B sandbox reclamation and template check' /tmp/container.log",
+  )
+  expect(smoke).toContain('-p 127.0.0.1:3000:3000')
+  expect(restore).toContain('-p 127.0.0.1:3001:3000')
+
+  // Container user and workspace paths.
+  expect(smoke).toContain('test "$(docker exec coding-terminal-ci id -u)" = "1000"')
+  expect(smoke).toContain('test "$(docker exec coding-terminal-ci id -g)" = "1000"')
+  expect(smoke).toContain('test "$(docker exec coding-terminal-ci id -un)" = "bun"')
+  expect(restore).toContain('test "$(id -u)" = "1000"')
+  expect(restore).toContain('test "$(id -g)" = "1000"')
+  expect(restore).toContain('-v "$restore_volume:/data/workspaces"')
+
+  const lockDir = lockTs.match(/const LOCK_DIR = '([^']+)'/)?.[1]
+  const lockName = lockTs.match(/const LOCK_NAME = '([^']+)'/)?.[1]
+  const workspaceDir = dockerfile.match(/TERMINAL_WORKSPACES_DIR=([^\s\\]+)/)?.[1]
+  expect(lockDir).toBe('.locks')
+  expect(lockName).toBe('server-instance')
+  expect(lockTs).toContain('`${LOCK_NAME}.lock`')
+  expect(workspaceDir).toBe('/data/workspaces')
+  expect(smoke).toContain(`test -d ${workspaceDir}/${lockDir}/${lockName}.lock`)
+  expect(smoke).toContain(`/data/workspaces/.ci-write-check`)
+
+  // The served page title and the restored workspace read/write checks.
+  expect(html).toContain('<title>Coding Terminal</title>')
+  expect(smoke).toContain("grep -Fq '<title>Coding Terminal</title>' /tmp/page.html")
+  expect(restore).toContain('grep -Fxq restored-ok /data/workspaces/ci-restored/root/restore.txt')
+  expect(restore).toContain(
+    'printf "%s\\n" restored-write > /data/workspaces/ci-restored/root/write-check.txt',
+  )
+  expect(restore).toContain(
+    'grep -Fxq restored-write /data/workspaces/ci-restored/root/write-check.txt',
+  )
+})
+
+test('backup and restore scripts are single-sourced and shared by CI and DEPLOY.md', () => {
+  const backup = scriptText('backup-volume.sh')
+  const restore = scriptText('restore-volume.sh')
+  const ci = readProjectFile('.github/workflows/ci.yml')
+  const deploy = readProjectFile('DEPLOY.md')
+  const restoreStep = containerStep(RESTORE_STEP)
+
+  for (const name of ['backup-volume.sh', 'restore-volume.sh']) {
+    const path = join(projectRoot, 'scripts', name)
+    expect(existsSync(path)).toBe(true)
+    expect(statSync(path).mode & 0o111).not.toBe(0)
+  }
+
+  const usagePattern = /echo "Usage: \$0 ([^"]+)" >&2/
+  const usage = backup.match(usagePattern)?.[1]
+  expect(usage).toBe('<volume-name> <backup-folder> [archive-name]')
+  expect(restore.match(usagePattern)?.[1]).toBe(usage)
+  for (const script of [backup, restore]) {
+    expect(script).toContain('if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then')
+    expect(script).toContain('backup_dir="$(cd "$2" && pwd)"')
+    expect(script).toContain('archive="${3:-coding-terminal-data.tgz}"')
+  }
+
+  // Backup reads the volume read-only and writes the archive to the backup
+  // folder. Restore reads the archive read-only, writes the volume, and fixes
+  // the owner for the image's uid 1000 bun user.
+  expect(backup).toContain('-v "$volume:/data:ro"')
+  expect(backup).toContain('-v "$backup_dir:/backup"')
+  expect(backup).not.toContain('-v "$backup_dir:/backup:ro"')
+  expect(backup).toContain('alpine sh -eu -c \'tar czf "/backup/$1" -C /data .\' _ "$archive"')
+  expect(backup).not.toContain('chown')
+  expect(restore).toContain('-v "$volume:/data"')
+  expect(restore).toContain('-v "$backup_dir:/backup:ro"')
+  expect(restore).toContain('if [ ! -f "$backup_dir/$archive" ]; then')
+  expect(restore).toContain(
+    'alpine sh -eu -c \'tar xzf "/backup/$1" -C /data; chown -R 1000:1000 /data\' _ "$archive"',
+  )
+
+  // The workflow and docs call the scripts; neither inlines the tar commands.
+  expect(restoreStep).toContain(
+    'bash scripts/backup-volume.sh "$data_volume" "$backup_dir"',
+  )
+  expect(restoreStep).toContain(
+    'bash scripts/restore-volume.sh "$restore_volume" "$backup_dir"',
+  )
+  expect(restoreStep).toContain(
+    'stat -c \'%u:%g\' /data/ci-restored/root/restore.txt)" = "1000:1000"',
+  )
+  expect(restoreStep).toContain('trap cleanup EXIT')
+  expect(restoreStep).toContain('docker volume rm "$data_volume" "$restore_volume"')
+  expect(ci).not.toContain('tar czf')
+  expect(ci).not.toContain('tar xzf')
+  expect(restoreStep).not.toContain('alpine tar')
+
+  expect(deploy).toContain('bash scripts/backup-volume.sh coding-terminal-data "$PWD"')
+  expect(deploy).toContain('bash scripts/restore-volume.sh coding-terminal-data "$PWD"')
+  expect(deploy).not.toContain('tar czf')
+  expect(deploy).not.toContain('alpine tar')
+  expect(deploy).toContain('coding-terminal-data.tgz')
+  expect(deploy).toContain('-v coding-terminal-data:/data/workspaces')
+  expect(deploy).toContain(
+    'user and group `1000`, which is the non-root `bun` user in the image',
+  )
+  expect(deploy).toContain('same backup and restore')
+  expect(deploy).toContain('checks the restored owner')
+  expect(deploy).toContain('write a new file in the restored workspace folder')
+})
+
+test('scheduled E2B smoke workflow runs the real tests with configured secrets', () => {
+  const source = readProjectFile('.github/workflows/e2b-smoke.yml')
+  const workflow = Bun.YAML.parse(source) as {
+    on?: {
+      schedule?: Array<{ cron?: string }>
+      workflow_dispatch?: unknown
+    }
+    permissions?: Record<string, string>
+    concurrency?: { group?: string; 'cancel-in-progress'?: boolean }
+    jobs?: Record<
+      string,
+      {
+        'timeout-minutes'?: number
+        steps?: Array<{
+          name?: string
+          uses?: string
+          run?: string
+          env?: Record<string, string>
+          with?: Record<string, string>
+        }>
+      }
+    >
+  }
+
+  // Runs weekly and by hand only. It must not run on pull_request,
+  // pull_request_target, or push, where the E2B secret is not safe.
+  const triggers = workflow.on ?? {}
+  expect(triggers.schedule).toEqual([{ cron: '17 3 * * 1' }])
+  expect(Object.keys(triggers).sort()).toEqual(['schedule', 'workflow_dispatch'])
+  expect(workflow.permissions).toEqual({ contents: 'read' })
+  expect(workflow.concurrency).toEqual({ group: 'e2b-smoke', 'cancel-in-progress': false })
+
+  const jobs = Object.values(workflow.jobs ?? {})
+  expect(jobs).toHaveLength(1)
+  const job = jobs[0]!
+  expect(job['timeout-minutes']).toBeGreaterThanOrEqual(10)
+  const steps = job.steps ?? []
+
+  // The workflow pins the Bun version from the Dockerfile.
+  const e2bBunVersions = workflowBunVersions('.github/workflows/e2b-smoke.yml')
+  expect(e2bBunVersions.length).toBeGreaterThan(0)
+  for (const version of e2bBunVersions) {
+    expect(version).toBe(dockerfileBunVersion())
+  }
+
+  const install = steps.find((step) => step.run?.includes('bun install --frozen-lockfile'))
+  expect(install).toBeDefined()
+
+  // Secrets stay in the step env, and the run script stops with a clear
+  // message when the key is missing.
+  const runStep = steps.find((step) => step.name === 'Run real E2B tests')
+  expect(runStep).toBeDefined()
+  expect(runStep?.env).toEqual({
+    E2B_API_KEY: '${{ secrets.E2B_API_KEY }}',
+    E2B_TEMPLATE: '${{ secrets.E2B_TEMPLATE }}',
+  })
+  const run = runStep?.run ?? ''
+  expect(run).not.toContain('E2B_API_KEY=')
+  expect(source).not.toContain('ci-test-key')
+
+  // Run the actual workflow step with a fake bun on PATH. Unset, empty, and
+  // whitespace-only keys must stop with the clear message before bun starts.
+  // A dummy key must start `bun run test:e2b`, and E2B_TEMPLATE must reach
+  // that process unchanged when it is set, empty, or unset.
+  const guardDir = mkdtempSync(join(tmpdir(), 'coding-terminal-e2b-guard-'))
+  try {
+    const binDir = join(guardDir, 'bin')
+    mkdirSync(binDir)
+    const fakeBun = join(binDir, 'bun')
+    writeFileSync(
+      fakeBun,
+      [
+        '#!/usr/bin/env bash',
+        "printf 'FAKE_BUN_ARGS=[%s]\\n' \"$*\"",
+        "printf 'FAKE_BUN_KEY=[%s]\\n' \"${E2B_API_KEY:+set}\"",
+        "printf 'FAKE_BUN_TEMPLATE=[%s]\\n' \"${E2B_TEMPLATE-<unset>}\"",
+        '',
+      ].join('\n'),
+    )
+    chmodSync(fakeBun, 0o755)
+    const stepPath = join(guardDir, 'run.sh')
+    writeFileSync(stepPath, run)
+    const stepEnv = runStep?.env ?? {}
+    const runStepScript = (secrets: Record<string, string | undefined>) => {
+      const env: Record<string, string> = {
+        PATH: `${binDir}:${process.env.PATH ?? ''}`,
+      }
+      for (const name of ['HOME', 'TMPDIR']) {
+        const value = process.env[name]
+        if (value !== undefined) env[name] = value
+      }
+      // Resolve the parsed step env through its secret expressions so a broken
+      // workflow mapping fails here too, not only in the source assertion.
+      for (const [name, expression] of Object.entries(stepEnv)) {
+        const match = /^\$\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}$/.exec(expression)
+        if (!match) {
+          throw new Error(`Run step env ${name} is not a repository secret: ${expression}`)
+        }
+        const value = secrets[match[1]!]
+        if (value !== undefined) env[name] = value
+      }
+      const result = Bun.spawnSync(['bash', stepPath], { env })
+      return {
+        exitCode: result.exitCode,
+        stdout: result.stdout.toString(),
+        stderr: result.stderr.toString(),
+      }
+    }
+    for (const apiKey of [undefined, '', ' \t\n ']) {
+      const result = runStepScript({ E2B_API_KEY: apiKey, E2B_TEMPLATE: 'team-template' })
+      expect(result.exitCode).not.toBe(0)
+      expect(result.stderr).toContain('Repository secret E2B_API_KEY is not set.')
+      expect(result.stdout).not.toContain('FAKE_BUN_')
+    }
+    const templateCases: Array<[Record<string, string>, string]> = [
+      [{ E2B_API_KEY: 'e2b_test_key', E2B_TEMPLATE: 'team-template' }, '[team-template]'],
+      [{ E2B_API_KEY: 'e2b_test_key', E2B_TEMPLATE: '' }, '[]'],
+      [{ E2B_API_KEY: 'e2b_test_key' }, '[<unset>]'],
+    ]
+    for (const [secrets, expectedTemplate] of templateCases) {
+      const result = runStepScript(secrets)
+      expect(result.exitCode).toBe(0)
+      expect(result.stdout).toContain('FAKE_BUN_ARGS=[run test:e2b]')
+      expect(result.stdout).toContain('FAKE_BUN_KEY=[set]')
+      expect(result.stdout).toContain(`FAKE_BUN_TEMPLATE=${expectedTemplate}`)
+    }
+  } finally {
+    rmSync(guardDir, { recursive: true, force: true })
+  }
+
+  // The package script enables the opt-in tests for both real E2B test files.
+  const pkg = JSON.parse(readProjectFile('package.json')) as {
+    scripts?: Record<string, string>
+  }
+  const testE2b = pkg.scripts?.['test:e2b'] ?? ''
+  expect(testE2b).toContain('E2B_SMOKE=1')
+  expect(testE2b).toContain('tests/e2b-smoke.test.ts')
+  expect(testE2b).toContain('tests/e2b-server.test.ts')
+  for (const file of ['tests/e2b-smoke.test.ts', 'tests/e2b-server.test.ts']) {
+    const testSource = readProjectFile(file)
+    expect(testSource).toContain("E2B_SMOKE === '1'")
+    expect(testSource).toContain('E2B_API_KEY')
+    expect(testSource).toContain('E2B_TEMPLATE')
+  }
+
+  // The docs tell operators how to enable the scheduled workflow and what
+  // happens when the key is missing.
+  const missingKeyNote =
+    'The workflow fails with a clear message when `E2B_API_KEY` is absent, empty, or only whitespace; it does not skip the run.'
+  for (const doc of [readProjectFile('DEPLOY.md'), readProjectFile('README.md')]) {
+    const plain = doc.replace(/\s+/g, ' ')
+    expect(plain).toContain('.github/workflows/e2b-smoke.yml')
+    expect(plain).toContain('E2B_API_KEY')
+    expect(plain).toContain('E2B_TEMPLATE')
+    expect(plain).toContain("E2B's default `base` template")
+    expect(plain).toContain(missingKeyNote)
   }
 })

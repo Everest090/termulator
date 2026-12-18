@@ -1,35 +1,46 @@
 #!/usr/bin/env bash
 # Downloads the Alpine Linux root filesystem used as the base for each container
 # and installs Python 3, Node.js and npm into it. Run once, or let `bun run dev`
-# run it for you. It is idempotent.
+# run it for you. A complete setup is reused; an incomplete one is rebuilt.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 RUNTIME="$ROOT/.runtime"
 ROOTFS="$RUNTIME/rootfs"
+STAGING="$ROOTFS.new"
+BACKUP="$ROOTFS.old"
+STAMP=".coding-terminal-ready"
 VERSION="3.20.3"
 URL="https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/alpine-minirootfs-${VERSION}-x86_64.tar.gz"
 
-if [ ! -x "$ROOTFS/bin/busybox" ]; then
+rootfs_ready() {
+  [ -f "$ROOTFS/$STAMP" ] &&
+    [ -x "$ROOTFS/bin/busybox" ] &&
+    [ -x "$ROOTFS/usr/bin/python3" ] &&
+    [ -x "$ROOTFS/usr/bin/node" ] &&
+    [ -x "$ROOTFS/usr/bin/node.real" ] &&
+    [ -x "$ROOTFS/usr/bin/npm" ]
+}
+
+if rootfs_ready; then
+  rm -rf "$BACKUP"
+  echo "Using the container root filesystem already in .runtime/rootfs."
+else
   echo "Downloading Alpine ${VERSION} root filesystem..."
   mkdir -p "$RUNTIME"
   tmp="$(mktemp -d)"
-  trap 'rm -rf "$tmp"' EXIT
+  trap 'rm -rf "$tmp" "$STAGING"' EXIT
   curl -fsSL -o "$tmp/alpine.tgz" "$URL"
-  rm -rf "$ROOTFS.new"
-  mkdir -p "$ROOTFS.new"
-  tar -xzf "$tmp/alpine.tgz" -C "$ROOTFS.new" --no-same-owner
-  rm -rf "$ROOTFS"
-  mv "$ROOTFS.new" "$ROOTFS"
-fi
+  rm -rf "$STAGING"
+  mkdir -p "$STAGING"
+  tar -xzf "$tmp/alpine.tgz" -C "$STAGING" --no-same-owner
 
-if [ ! -x "$ROOTFS/usr/bin/python3" ] || [ ! -x "$ROOTFS/usr/bin/node" ] || [ ! -x "$ROOTFS/usr/bin/npm" ]; then
   echo "Installing python3, nodejs and npm into the root filesystem..."
   # apk needs a resolver, /proc and /dev while it works. The install runs in a
   # user namespace, so it needs no root access on this host and the container
   # still has no network when it runs.
-  cp /etc/resolv.conf "$ROOTFS/etc/resolv.conf" 2>/dev/null || true
-  TOOLS_ROOT="$ROOTFS" /usr/bin/unshare \
+  cp /etc/resolv.conf "$STAGING/etc/resolv.conf" 2>/dev/null || true
+  TOOLS_ROOT="$STAGING" /usr/bin/unshare \
     --user --map-root-user --mount --pid --fork -- \
     /bin/sh -s <<'EOS'
 set -e
@@ -44,22 +55,36 @@ exec /usr/sbin/chroot "$ROOT" /usr/bin/env -i \
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root \
   /sbin/apk add --no-cache python3 nodejs npm
 EOS
-  rm -f "$ROOTFS/etc/resolv.conf"
+  rm -f "$STAGING/etc/resolv.conf"
   # apk ran with bind-mounted devices; remove the empty placeholder files.
   for dev in null zero full random urandom tty; do
-    rm -f "$ROOTFS/dev/$dev"
+    rm -f "$STAGING/dev/$dev"
   done
-fi
 
-# Node.js needs jitless mode to fit under the per-process memory cap. Put the
-# wrapper in the shared base image once so each sandbox does not have to copy
-# the node binary into its writable layer.
-if [ -x "$ROOTFS/usr/bin/node" ] && [ ! -e "$ROOTFS/usr/bin/node.real" ]; then
-  mv "$ROOTFS/usr/bin/node" "$ROOTFS/usr/bin/node.real"
-fi
-if [ -x "$ROOTFS/usr/bin/node.real" ]; then
-  printf '#!/bin/sh\nexec /usr/bin/node.real --jitless --no-expose-wasm "$@"\n' > "$ROOTFS/usr/bin/node"
-  chmod 755 "$ROOTFS/usr/bin/node"
+  for tool in bin/busybox usr/bin/python3 usr/bin/node usr/bin/npm; do
+    if [ ! -x "$STAGING/$tool" ]; then
+      echo "Setup failed: $tool is missing or not executable after install." >&2
+      exit 1
+    fi
+  done
+
+  # Node.js needs jitless mode to fit under the per-process memory cap. Put the
+  # wrapper in the shared base image once so each sandbox does not have to copy
+  # the node binary into its writable layer.
+  mv "$STAGING/usr/bin/node" "$STAGING/usr/bin/node.real"
+  printf '#!/bin/sh\nexec /usr/bin/node.real --jitless --no-expose-wasm "$@"\n' > "$STAGING/usr/bin/node"
+  chmod 755 "$STAGING/usr/bin/node"
+  touch "$STAGING/$STAMP"
+
+  # Swap only after the new root filesystem is complete and checked. Keep the
+  # earlier root filesystem until the swap succeeds, then remove it.
+  rm -rf "$BACKUP"
+  if [ -e "$ROOTFS" ]; then mv "$ROOTFS" "$BACKUP"; fi
+  if ! mv "$STAGING" "$ROOTFS"; then
+    if [ -e "$BACKUP" ]; then mv "$BACKUP" "$ROOTFS"; fi
+    exit 1
+  fi
+  rm -rf "$BACKUP"
 fi
 
 mkdir -p "$ROOTFS/root" "$ROOTFS/tmp"

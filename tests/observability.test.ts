@@ -22,6 +22,10 @@ import type {
 } from '../src/server/runtime'
 import { SessionLimiter } from '../src/server/limits'
 import { SessionManager } from '../src/server/session'
+import {
+  TEST_SKIP_E2B_RESET_WARNING,
+  testSkipE2BReset,
+} from '../src/server/test-hooks'
 import { pruneWorkspaces } from '../src/server/workspace'
 import { authTestEnv, signIn, TEST_SIGN_IN_CODE } from './test-helpers'
 
@@ -500,11 +504,41 @@ test('health reports an unwritable workspace store and session limits return JSO
   }
 })
 
-test('managed server health works when the container smoke check skips E2B reset', async () => {
+test('test-only E2B skip requires both NODE_ENV=test and the skip flag', () => {
+  const savedNodeEnv = process.env.NODE_ENV
+  const savedSkip = process.env.TERMINAL_TEST_SKIP_E2B_RESET
+  const setEnv = (name: string, value: string | undefined) => {
+    if (value === undefined) delete process.env[name]
+    else process.env[name] = value
+  }
+  try {
+    setEnv('NODE_ENV', 'test')
+    setEnv('TERMINAL_TEST_SKIP_E2B_RESET', '1')
+    expect(testSkipE2BReset()).toBe(true)
+    for (const [nodeEnv, skip] of [
+      ['production', '1'],
+      [undefined, '1'],
+      ['Test', '1'],
+      ['test', undefined],
+      ['test', '0'],
+      ['test', 'true'],
+    ] as const) {
+      setEnv('NODE_ENV', nodeEnv)
+      setEnv('TERMINAL_TEST_SKIP_E2B_RESET', skip)
+      expect(testSkipE2BReset()).toBe(false)
+    }
+  } finally {
+    setEnv('NODE_ENV', savedNodeEnv)
+    setEnv('TERMINAL_TEST_SKIP_E2B_RESET', savedSkip)
+  }
+})
+
+test('managed startup skips E2B checks only in a test context and logs a warning', async () => {
   const server = await startTestServer('managed-smoke-', {
     CONTAINER_RUNTIME: 'managed',
     E2B_API_KEY: 'ci-test-key',
     E2B_API_URL: 'http://127.0.0.1:9',
+    NODE_ENV: 'test',
     TERMINAL_TEST_SKIP_E2B_RESET: '1',
   })
   try {
@@ -527,12 +561,113 @@ test('managed server health works when the container smoke check skips E2B reset
   } finally {
     await server.stop()
   }
+  expect(await server.stderr).toContain(TEST_SKIP_E2B_RESET_WARNING)
+})
+
+async function expectMissingTemplateStartupFailure(
+  envOverrides: Record<string, string> = {},
+): Promise<string> {
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'observability-preflight-'))
+  const port = await freePort()
+  const requests: { method: string; path: string; body?: unknown }[] = []
+  const fakeE2b = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url)
+      const record: { method: string; path: string; body?: unknown } = {
+        method: req.method,
+        path: url.pathname,
+      }
+      if (req.method === 'POST' && url.pathname === '/v2/sandboxes') {
+        record.body = await req.json()
+      }
+      requests.push(record)
+      if (req.method === 'GET' && url.pathname === '/v2/sandboxes') {
+        return Response.json([])
+      }
+      if (req.method === 'POST' && url.pathname === '/v2/sandboxes') {
+        return Response.json(
+          { code: 404, message: 'template "missing-template" not found' },
+          { status: 404 },
+        )
+      }
+      return Response.json({ code: 500, message: 'unexpected E2B request' }, { status: 500 })
+    },
+  })
+  const proc = Bun.spawn([process.execPath, 'src/server/index.ts'], {
+    cwd: projectRoot,
+    env: {
+      ...process.env,
+      ...authTestEnv(),
+      CONTAINER_RUNTIME: 'managed',
+      E2B_API_KEY: 'e2b_test_key',
+      E2B_TEMPLATE: 'missing-template',
+      E2B_API_URL: `http://127.0.0.1:${fakeE2b.port}`,
+      TERMINAL_TEST_SKIP_E2B_RESET: '',
+      ...envOverrides,
+      PORT: String(port),
+      TERMINAL_INSTANCES_DIR: join(tempRoot, 'instances'),
+      TERMINAL_WORKSPACES_DIR: join(tempRoot, 'workspaces'),
+    },
+    stdout: 'ignore',
+    stderr: 'pipe',
+  })
+  try {
+    const result = await Promise.race([
+      proc.exited.then((code) => ({ kind: 'exit' as const, code })),
+      sleep(10_000).then(() => ({ kind: 'timeout' as const })),
+    ])
+    if (result.kind === 'timeout') {
+      proc.kill('SIGKILL')
+      await proc.exited
+      throw new Error('Managed server did not stop after the template check failed')
+    }
+    expect(result.code).toBe(1)
+    const stderr =
+      proc.stderr instanceof ReadableStream ? await new Response(proc.stderr).text() : ''
+    expect(stderr).toContain(
+      'E2B template check failed for E2B_TEMPLATE "missing-template"',
+    )
+    expect(stderr).not.toContain('Coding terminal server listening')
+    expect(requests.map((req) => `${req.method} ${req.path}`)).toEqual([
+      'GET /v2/sandboxes',
+      'POST /v2/sandboxes',
+      'GET /v2/sandboxes',
+    ])
+    expect(requests[1]?.body).toMatchObject({ templateID: 'missing-template' })
+    expect(
+      existsSync(join(tempRoot, 'workspaces', '.locks', 'server-instance.lock')),
+    ).toBe(false)
+    await expect(fetch(`http://127.0.0.1:${port}/api/health`)).rejects.toThrow()
+    return stderr
+  } finally {
+    try {
+      proc.kill('SIGKILL')
+    } catch {}
+    await proc.exited
+    await fakeE2b.stop(true)
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
+}
+
+test('managed startup fails before listening when the template check fails', async () => {
+  const stderr = await expectMissingTemplateStartupFailure()
+  expect(stderr).not.toContain(TEST_SKIP_E2B_RESET_WARNING)
+})
+
+test('managed startup runs the template check in production even with the skip flag set', async () => {
+  const stderr = await expectMissingTemplateStartupFailure({
+    NODE_ENV: 'production',
+    TERMINAL_TEST_SKIP_E2B_RESET: '1',
+  })
+  expect(stderr).not.toContain(TEST_SKIP_E2B_RESET_WARNING)
 })
 
 async function startTestServer(
   prefix: string,
   envOverrides: Record<string, string> = {},
-): Promise<{ base: string; stop: () => Promise<void> }> {
+): Promise<{ base: string; stop: () => Promise<void>; stderr: Promise<string> }> {
   const port = await freePort()
   const tempRoot = mkdtempSync(join(projectRoot, '.runtime', prefix))
   const base = `http://127.0.0.1:${port}`
@@ -547,8 +682,12 @@ async function startTestServer(
       TERMINAL_WORKSPACES_DIR: join(tempRoot, 'workspaces'),
     },
     stdout: 'ignore',
-    stderr: 'ignore',
+    stderr: 'pipe',
   })
+  const stderr =
+    proc.stderr instanceof ReadableStream
+      ? new Response(proc.stderr).text()
+      : Promise.resolve('')
   const stop = async () => {
     try {
       proc.kill()
@@ -570,7 +709,7 @@ async function startTestServer(
     await stop()
     throw error
   }
-  return { base, stop }
+  return { base, stop, stderr }
 }
 
 async function freePort(): Promise<number> {

@@ -6,6 +6,8 @@ export const SESSION_TTL_MS = 15 * 60 * 1000
 export const START_TIMEOUT_MS = 60 * 1000
 /** Extra sandbox lifetime at create so a slow restore cannot expire before ready. */
 export const E2B_STARTUP_HEADROOM_MS = START_TIMEOUT_MS
+/** Lifetime of the short-lived E2B startup probe that checks the template. */
+export const E2B_TEMPLATE_CHECK_TIMEOUT_MS = 60 * 1000
 /** Bound for one E2B PTY kill or sandbox kill request. */
 export const E2B_CONTROL_TIMEOUT_MS = 15 * 1000
 /** Maximum time to copy a managed /root snapshot on stop. */

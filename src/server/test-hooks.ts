@@ -91,10 +91,21 @@ export function testPauseSandboxAfterAttach(
   )
 }
 
-/** Skips managed startup reclamation for image smoke tests with a fake E2B key. */
+/**
+ * Skips managed startup E2B reclamation and the template check only when both
+ * NODE_ENV=test and TERMINAL_TEST_SKIP_E2B_RESET=1 are set. This is for tests
+ * with a fake key; a deployment cannot bypass startup checks with the flag.
+ */
 export function testSkipE2BReset(): boolean {
-  return process.env.TERMINAL_TEST_SKIP_E2B_RESET === '1'
+  return (
+    process.env.NODE_ENV === 'test' &&
+    process.env.TERMINAL_TEST_SKIP_E2B_RESET === '1'
+  )
 }
+
+/** Warning logged whenever the test-only E2B startup skip is active. */
+export const TEST_SKIP_E2B_RESET_WARNING =
+  'WARNING: TERMINAL_TEST_SKIP_E2B_RESET=1 skipped the managed startup E2B sandbox reclamation and template check because NODE_ENV=test. Never set this flag in a deployment.'
 
 /** Throws inside a request for the configured pathname, for error fallback tests. */
 export function testThrowOnRequest(pathname: string): void {

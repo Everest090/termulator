@@ -21,6 +21,7 @@ bun run build
 step "Focused tests"
 bun test \
   tests/auth.test.ts \
+  tests/backup-restore.test.ts \
   tests/client-session.test.ts \
   tests/managed-runtime.test.ts \
   tests/observability.test.ts \

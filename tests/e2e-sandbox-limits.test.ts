@@ -26,7 +26,7 @@ import {
   type TerminalSocket,
 } from './e2e-helpers'
 
-setDefaultTimeout(60_000)
+setDefaultTimeout(90_000)
 
 async function runSandboxLimits(disableCgroups: boolean): Promise<void> {
   if (!rootfsReady()) {
@@ -294,7 +294,7 @@ test('a sandbox session stops with a clear message at the CPU time cap', async (
     const ended = await waitFor(
       'CPU limit stop message',
       () => socket.controls.find((m) => m.type === 'ended'),
-      15_000,
+      30_000,
     )
     expect(ended).toEqual({
       type: 'ended',

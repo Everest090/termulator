@@ -1,11 +1,15 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildWorkspaceZip } from '../src/server/archive'
 import {
   E2B_APP_TAG,
   E2BSandboxRuntime,
+  TEMPLATE_CHECK_COMMANDS,
+  TEMPLATE_CHECK_REQUIRED_TOOLS,
+  TEMPLATE_CHECK_SHELLS,
+  type E2BSandboxRuntimeOptions,
   type ManagedSandbox,
   type ManagedSandboxCommands,
   type ManagedSandboxCreateOptions,
@@ -19,6 +23,7 @@ import { createContainerRuntime, type ContainerStartOptions } from '../src/serve
 import {
   E2B_STARTUP_HEADROOM_MS,
   E2B_STOP_HEADROOM_MS,
+  E2B_TEMPLATE_CHECK_TIMEOUT_MS,
   SESSION_TTL_MS,
   SHUTDOWN_TIMEOUT_MS,
 } from '../src/server/session-config'
@@ -280,6 +285,7 @@ class FakeManagedSandbox implements ManagedSandbox {
   maxConcurrentSends = 0
   sandboxKills = 0
   killResult = true
+  killError: Error | null = null
   failPtyCreate = false
   readonly files = new FakeFilesystem()
   readonly commands = makeFakeCommands(this.files)
@@ -323,6 +329,7 @@ class FakeManagedSandbox implements ManagedSandbox {
   async kill(): Promise<boolean> {
     if (this.sandboxKillDelayMs > 0) await sleep(this.sandboxKillDelayMs)
     this.sandboxKills += 1
+    if (this.killError) throw this.killError
     return this.killResult
   }
 
@@ -454,6 +461,10 @@ test('managed runtime requires sign-in and runs a sandbox with no network', asyn
     )
 
     expect(apiCalls).toHaveLength(1)
+    const attemptId = apiCalls[0]!.metadata.attemptId
+    expect(attemptId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+    )
     expect(apiCalls[0]).toMatchObject({
       apiKey: 'e2b_test_key',
       template: 'coding-template',
@@ -464,6 +475,7 @@ test('managed runtime requires sign-in and runs a sandbox with no network', asyn
         app: E2B_APP_TAG,
         sessionId: sid(1),
         workspaceId: wid(1),
+        attemptId,
       },
     })
     expect(apiCalls[0]!.idempotencyKey).toMatch(/^[a-z0-9-]{1,255}$/)
@@ -535,6 +547,164 @@ test('managed runtime aborts a pending sandbox create and kills the late sandbox
     await expect(starting).rejects.toThrow('aborted')
     releaseCreate(sandbox)
     await waitFor('late sandbox cleanup', () => sandbox.sandboxKills === 1)
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('managed aborted create reclaims a late sandbox when direct kill fails', async () => {
+  const store = tempStore()
+  try {
+    const remote = new Map<string, ManagedSandboxSummary>()
+    const killed: string[] = []
+    let releaseCreate!: (value: ManagedSandbox) => void
+    const createGate = new Promise<ManagedSandbox>((resolve) => {
+      releaseCreate = resolve
+    })
+    const sandbox = new FakeManagedSandbox()
+    sandbox.killError = new Error('kill failed')
+    const sessionId = sid(5)
+    const workspaceId = wid(5)
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      controlTimeoutMs: 50,
+      createSandbox: (options) => {
+        remote.set('late-1', {
+          sandboxId: 'late-1',
+          metadata: { ...options.metadata },
+        })
+        return createGate
+      },
+      listSandboxes: async () => [...remote.values()],
+      killSandboxById: async (_apiKey, sandboxId) => {
+        killed.push(sandboxId)
+        return remote.delete(sandboxId)
+      },
+    })
+    const controller = new AbortController()
+    const starting = runtime.start(
+      startOptions({ sessionId, workspaceId, signal: controller.signal }),
+    )
+    controller.abort()
+    await expect(starting).rejects.toThrow('aborted')
+    releaseCreate(sandbox)
+    await waitFor('late sandbox reclamation', () => remote.size === 0)
+    expect(killed).toEqual(['late-1'])
+    expect(sandbox.sandboxKills).toBe(1)
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('managed late cleanup for an aborted attempt leaves a newer attempt active', async () => {
+  const store = tempStore()
+  try {
+    const remote = new Map<string, ManagedSandboxSummary>()
+    const listCalls: Record<string, string>[] = []
+    const killed: string[] = []
+    const sessionId = sid(7)
+    const workspaceId = wid(7)
+    let creates = 0
+    let firstAttemptId = ''
+    let secondAttemptId = ''
+    let releaseFirst!: (value: ManagedSandbox) => void
+    const firstGate = new Promise<ManagedSandbox>((resolve) => {
+      releaseFirst = resolve
+    })
+    const newerSandbox = new FakeManagedSandbox()
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      controlTimeoutMs: 50,
+      createSandbox: (options) => {
+        creates += 1
+        const sandboxId = creates === 1 ? 'attempt-a' : 'attempt-b'
+        remote.set(sandboxId, {
+          sandboxId,
+          metadata: { ...options.metadata },
+        })
+        if (creates === 1) {
+          firstAttemptId = options.metadata.attemptId ?? ''
+          return firstGate
+        }
+        secondAttemptId = options.metadata.attemptId ?? ''
+        return Promise.resolve(newerSandbox)
+      },
+      listSandboxes: async (_apiKey, metadata) => {
+        listCalls.push(metadata)
+        return [...remote.values()]
+      },
+      killSandboxById: async (_apiKey, sandboxId) => {
+        killed.push(sandboxId)
+        return remote.delete(sandboxId)
+      },
+    })
+    const controller = new AbortController()
+    const firstStart = runtime.start(
+      startOptions({ sessionId, workspaceId, signal: controller.signal }),
+    )
+    controller.abort()
+    await expect(firstStart).rejects.toThrow('aborted')
+    const newer = await runtime.start(startOptions({ sessionId, workspaceId }))
+    expect(creates).toBe(2)
+    expect(firstAttemptId).not.toBe('')
+    expect(secondAttemptId).not.toBe('')
+    expect(secondAttemptId).not.toBe(firstAttemptId)
+    expect(remote.has('attempt-a')).toBe(true)
+    expect(remote.has('attempt-b')).toBe(true)
+
+    const lateSandbox = new FakeManagedSandbox()
+    lateSandbox.killError = new Error('kill failed')
+    releaseFirst(lateSandbox)
+    await waitFor('late attempt reclamation', () => killed.length === 1)
+    expect(listCalls).toEqual([{ app: E2B_APP_TAG, attemptId: firstAttemptId }])
+    expect(killed).toEqual(['attempt-a'])
+    expect(remote.has('attempt-a')).toBe(false)
+    expect(remote.has('attempt-b')).toBe(true)
+    expect(await newer.stop()).toEqual({ ok: true })
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('managed aborted create reclaims a sandbox left by a rejected create request', async () => {
+  const store = tempStore()
+  try {
+    const remote = new Map<string, ManagedSandboxSummary>()
+    const killed: string[] = []
+    let rejectCreate!: (error: Error) => void
+    const createGate = new Promise<ManagedSandbox>((_resolve, reject) => {
+      rejectCreate = reject
+    })
+    const sessionId = sid(6)
+    const workspaceId = wid(6)
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      controlTimeoutMs: 50,
+      createSandbox: (options) => {
+        remote.set('lost-response', {
+          sandboxId: 'lost-response',
+          metadata: { ...options.metadata },
+        })
+        return createGate
+      },
+      listSandboxes: async () => [...remote.values()],
+      killSandboxById: async (_apiKey, sandboxId) => {
+        killed.push(sandboxId)
+        return remote.delete(sandboxId)
+      },
+    })
+    const controller = new AbortController()
+    const starting = runtime.start(
+      startOptions({ sessionId, workspaceId, signal: controller.signal }),
+    )
+    controller.abort()
+    await expect(starting).rejects.toThrow('aborted')
+    rejectCreate(new Error('create response lost'))
+    await waitFor('ambiguous create reclamation', () => remote.size === 0)
+    expect(killed).toEqual(['lost-response'])
   } finally {
     rmSync(store, { recursive: true, force: true })
   }
@@ -770,21 +940,42 @@ test('managed runtime bounds a hung sandbox kill after PTY start failure', async
       sandbox.sandboxKills += 1
       return new Promise<boolean>(() => {})
     }
+    let createCalls = 0
     const runtime = new E2BSandboxRuntime({
       apiKey: 'e2b_test_key',
       workspacesDir: store,
       controlTimeoutMs: 50,
-      createSandbox: async () => sandbox,
+      createSandbox: async () => {
+        createCalls += 1
+        return sandbox
+      },
+      listSandboxes: async () => {
+        throw new Error('reclaim list failed')
+      },
     })
-    const result = await Promise.race([
-      runtime.start(startOptions()).then(
-        () => 'resolved',
-        (error: Error) => `rejected:${error.message}`,
-      ),
-      sleep(2500).then(() => 'pending'),
-    ])
-    expect(result).toBe('rejected:PTY start failed')
-    expect(sandbox.sandboxKills).toBe(1)
+    const warnings: unknown[][] = []
+    const originalWarn = console.warn
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args)
+    }
+    try {
+      const result = await Promise.race([
+        runtime.start(startOptions()).then(
+          () => 'resolved',
+          (error: Error) => `rejected:${error.message}`,
+        ),
+        sleep(2500).then(() => 'pending'),
+      ])
+      expect(result).toBe('rejected:PTY start failed')
+      expect(sandbox.sandboxKills).toBe(1)
+
+      // The failed cleanup is recorded, so a retry must not create a duplicate.
+      await expect(runtime.start(startOptions())).rejects.toThrow('reclaim list failed')
+      expect(createCalls).toBe(1)
+    } finally {
+      console.warn = originalWarn
+    }
+    expect(String(warnings[0]?.[0])).toContain('will retry before creating')
   } finally {
     rmSync(store, { recursive: true, force: true })
   }
@@ -856,7 +1047,7 @@ test('managed runtime reports a failed sandbox stop', async () => {
   const store = tempStore()
   try {
     const sandbox = new FakeManagedSandbox()
-    sandbox.killResult = false
+    sandbox.killError = new Error('kill failed')
     const runtime = new E2BSandboxRuntime({
       apiKey: 'e2b_test_key',
       workspacesDir: store,
@@ -868,6 +1059,90 @@ test('managed runtime reports a failed sandbox stop', async () => {
     if (!stopped.ok) expect(stopped.message).toContain('could not be stopped cleanly')
     expect(sandbox.ptyKills).toEqual([77])
     expect(sandbox.sandboxKills).toBe(1)
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('managed stop treats a missing sandbox as already stopped', async () => {
+  const store = tempStore()
+  try {
+    const sandbox = new FakeManagedSandbox()
+    sandbox.killResult = false
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      createSandbox: async () => sandbox,
+    })
+    const workspaceId = wid(39)
+    const session = await runtime.start(
+      startOptions({ sessionId: sid(39), workspaceId }),
+    )
+    sandbox.files.seedFile('/root/saved.txt', 'saved before missing kill\n')
+    expect(await session.stop()).toEqual({ ok: true })
+    expect(sandbox.sandboxKills).toBe(1)
+    const saved = runtime.savedHomeDir(workspaceId)
+    expect(saved).not.toBeNull()
+    expect(readFileSync(join(saved!, 'saved.txt'), 'utf8')).toBe(
+      'saved before missing kill\n',
+    )
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('managed start reclaims a sandbox left by a failed stop before creating a new one', async () => {
+  const store = tempStore()
+  try {
+    const remote = new Map<string, ManagedSandboxSummary>()
+    const listCalls: Record<string, string>[] = []
+    const killed: string[] = []
+    let sandboxNumber = 0
+    let failedAttemptId = ''
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      createSandbox: async (options) => {
+        sandboxNumber += 1
+        const sandboxId = `sandbox-${sandboxNumber}`
+        const sandbox = new FakeManagedSandbox()
+        if (sandboxNumber === 1) {
+          failedAttemptId = options.metadata.attemptId ?? ''
+          sandbox.killError = new Error('kill timed out')
+        }
+        remote.set(sandboxId, {
+          sandboxId,
+          metadata: { ...options.metadata },
+        })
+        return sandbox
+      },
+      listSandboxes: async (_apiKey, metadata) => {
+        listCalls.push(metadata)
+        return [...remote.values()]
+      },
+      killSandboxById: async (_apiKey, sandboxId) => {
+        killed.push(sandboxId)
+        return remote.delete(sandboxId)
+      },
+    })
+    const workspaceId = wid(85)
+    const first = await runtime.start(
+      startOptions({ sessionId: sid(85), workspaceId }),
+    )
+    const failed = await first.stop()
+    expect(failed.ok).toBe(false)
+    if (!failed.ok) expect(failed.message).toContain('could not be stopped cleanly')
+    expect(remote.has('sandbox-1')).toBe(true)
+
+    const second = await runtime.start(
+      startOptions({ sessionId: sid(86), workspaceId }),
+    )
+    expect(failedAttemptId).not.toBe('')
+    expect(listCalls).toEqual([{ app: E2B_APP_TAG, attemptId: failedAttemptId }])
+    expect(killed).toEqual(['sandbox-1'])
+    expect(remote.has('sandbox-1')).toBe(false)
+    expect(remote.has('sandbox-2')).toBe(true)
+    expect(await second.stop()).toEqual({ ok: true })
   } finally {
     rmSync(store, { recursive: true, force: true })
   }
@@ -904,7 +1179,7 @@ test('managed stop reports a failed kill after a workspace lock failure', async 
   const store = tempStore()
   try {
     const sandbox = new FakeManagedSandbox()
-    sandbox.killResult = false
+    sandbox.killError = new Error('kill failed')
     const runtime = new E2BSandboxRuntime({
       apiKey: 'e2b_test_key',
       workspacesDir: store,
@@ -920,6 +1195,64 @@ test('managed stop reports a failed kill after a workspace lock failure', async 
     expect(await session.stop()).toEqual(stopped)
     expect(sandbox.ptyKills).toEqual([77])
     expect(sandbox.sandboxKills).toBe(1)
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
+test('managed start retries a failed kill after a workspace lock failure', async () => {
+  const store = tempStore()
+  try {
+    const remote = new Map<string, ManagedSandboxSummary>()
+    const listCalls: Record<string, string>[] = []
+    const killed: string[] = []
+    let creates = 0
+    let failedAttemptId = ''
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      createSandbox: async (options) => {
+        creates += 1
+        const sandboxId = `lock-fail-${creates}`
+        const sandbox = new FakeManagedSandbox()
+        if (creates === 1) {
+          failedAttemptId = options.metadata.attemptId ?? ''
+          sandbox.killError = new Error('kill failed')
+        }
+        remote.set(sandboxId, { sandboxId, metadata: { ...options.metadata } })
+        return sandbox
+      },
+      listSandboxes: async (_apiKey, metadata) => {
+        listCalls.push(metadata)
+        return [...remote.values()]
+      },
+      killSandboxById: async (_apiKey, sandboxId) => {
+        killed.push(sandboxId)
+        return remote.delete(sandboxId)
+      },
+    })
+    const workspaceId = wid(86)
+    const first = await runtime.start(
+      startOptions({ sessionId: sid(86), workspaceId }),
+    )
+    rmSync(store, { recursive: true, force: true })
+    writeFileSync(store, 'not a directory')
+    const stopped = await first.stop()
+    expect(stopped.ok).toBe(false)
+    if (!stopped.ok) expect(stopped.message).toContain('could not be stopped cleanly')
+    expect(remote.has('lock-fail-1')).toBe(true)
+
+    rmSync(store, { force: true })
+    mkdirSync(store)
+    const second = await runtime.start(
+      startOptions({ sessionId: sid(87), workspaceId }),
+    )
+    expect(failedAttemptId).not.toBe('')
+    expect(listCalls).toEqual([{ app: E2B_APP_TAG, attemptId: failedAttemptId }])
+    expect(killed).toEqual(['lock-fail-1'])
+    expect(remote.has('lock-fail-1')).toBe(false)
+    expect(remote.has('lock-fail-2')).toBe(true)
+    expect(await second.stop()).toEqual({ ok: true })
   } finally {
     rmSync(store, { recursive: true, force: true })
   }
@@ -1627,15 +1960,23 @@ test('managed create sends a unique valid idempotency key and tags each sandbox'
       expect(call.metadata).toMatchObject({ app: E2B_APP_TAG })
     }
     expect(calls[0]!.idempotencyKey).not.toBe(calls[1]!.idempotencyKey)
+    for (const call of calls) {
+      expect(call.metadata.attemptId).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+      )
+    }
+    expect(calls[0]!.metadata.attemptId).not.toBe(calls[1]!.metadata.attemptId)
     expect(calls[0]!.metadata).toEqual({
       app: E2B_APP_TAG,
       sessionId: sid(80),
       workspaceId: wid(80),
+      attemptId: calls[0]!.metadata.attemptId,
     })
     expect(calls[1]!.metadata).toEqual({
       app: E2B_APP_TAG,
       sessionId: sid(81),
       workspaceId: wid(81),
+      attemptId: calls[1]!.metadata.attemptId,
     })
   } finally {
     rmSync(store, { recursive: true, force: true })
@@ -1648,6 +1989,7 @@ test('managed reset and failed-create cleanup reclaim tagged sandboxes only', as
     const remote = new Map<string, ManagedSandboxSummary>()
     const killed: string[] = []
     const listCalls: { apiKey: string; metadata: Record<string, string> }[] = []
+    let failedAttemptId = ''
     remote.set('old-a', {
       sandboxId: 'old-a',
       metadata: { app: E2B_APP_TAG, sessionId: sid(70), workspaceId: wid(70) },
@@ -1655,6 +1997,15 @@ test('managed reset and failed-create cleanup reclaim tagged sandboxes only', as
     remote.set('old-b', {
       sandboxId: 'old-b',
       metadata: { app: E2B_APP_TAG, sessionId: sid(71), workspaceId: wid(71) },
+    })
+    remote.set('newer-attempt', {
+      sandboxId: 'newer-attempt',
+      metadata: {
+        app: E2B_APP_TAG,
+        sessionId: sid(72),
+        workspaceId: wid(72),
+        attemptId: 'newer-attempt-id',
+      },
     })
     remote.set('unrelated', {
       sandboxId: 'unrelated',
@@ -1665,20 +2016,16 @@ test('managed reset and failed-create cleanup reclaim tagged sandboxes only', as
       workspacesDir: store,
       listSandboxes: async (apiKey, metadata) => {
         listCalls.push({ apiKey, metadata })
-        // The real list API filters by metadata, but reset must still ignore an
-        // unrelated sandbox returned for an app-only query.
-        if (Object.keys(metadata).length === 1) return [...remote.values()]
-        return [...remote.values()].filter((item) =>
-          Object.entries(metadata).every(
-            ([key, value]) => item.metadata?.[key] === value,
-          ),
-        )
+        // The real list API filters by metadata, but cleanup and reset must
+        // ignore any sandbox returned outside the requested query.
+        return [...remote.values()]
       },
       killSandboxById: async (_apiKey, sandboxId) => {
         killed.push(sandboxId)
         return remote.delete(sandboxId)
       },
       createSandbox: async (options) => {
+        failedAttemptId = options.metadata.attemptId ?? ''
         // Simulate E2B creating a tagged sandbox but losing the create response.
         remote.set('failed-create', {
           sandboxId: 'failed-create',
@@ -1691,12 +2038,14 @@ test('managed reset and failed-create cleanup reclaim tagged sandboxes only', as
     await expect(
       runtime.start(startOptions({ sessionId: sid(72), workspaceId: wid(72) })),
     ).rejects.toThrow('create response lost')
+    expect(failedAttemptId).not.toBe('')
     expect(listCalls[0]).toEqual({
       apiKey: 'e2b_test_key',
-      metadata: { app: E2B_APP_TAG, sessionId: sid(72) },
+      metadata: { app: E2B_APP_TAG, attemptId: failedAttemptId },
     })
-    expect(killed).toContain('failed-create')
+    expect(killed).toEqual(['failed-create'])
     expect(remote.has('failed-create')).toBe(false)
+    expect(remote.has('newer-attempt')).toBe(true)
     expect(remote.has('old-a')).toBe(true)
 
     await runtime.reset()
@@ -1704,9 +2053,10 @@ test('managed reset and failed-create cleanup reclaim tagged sandboxes only', as
       apiKey: 'e2b_test_key',
       metadata: { app: E2B_APP_TAG },
     })
-    expect(killed).toEqual(expect.arrayContaining(['old-a', 'old-b']))
+    expect(killed).toEqual(expect.arrayContaining(['old-a', 'old-b', 'newer-attempt']))
     expect(remote.has('old-a')).toBe(false)
     expect(remote.has('old-b')).toBe(false)
+    expect(remote.has('newer-attempt')).toBe(false)
     expect(remote.has('unrelated')).toBe(true)
     expect(killed).not.toContain('unrelated')
   } finally {
@@ -1722,6 +2072,7 @@ test('managed same-session retry reclaims an orphan before creating a replacemen
     const listCalls: Record<string, string>[] = []
     let listAttempt = 0
     let createCalls = 0
+    let orphanAttemptId = ''
     const runtime = new E2BSandboxRuntime({
       apiKey: 'e2b_test_key',
       workspacesDir: store,
@@ -1742,6 +2093,7 @@ test('managed same-session retry reclaims an orphan before creating a replacemen
       createSandbox: async (options) => {
         createCalls += 1
         if (createCalls === 1) {
+          orphanAttemptId = options.metadata.attemptId ?? ''
           remote.set('orphan-1', {
             sandboxId: 'orphan-1',
             metadata: { ...options.metadata },
@@ -1773,9 +2125,10 @@ test('managed same-session retry reclaims an orphan before creating a replacemen
     expect(createCalls).toBe(2)
     expect(killed).toEqual(['orphan-1'])
     expect([...remote.keys()]).toEqual(['fresh-1'])
+    expect(orphanAttemptId).not.toBe('')
     expect(listCalls).toEqual([
-      { app: E2B_APP_TAG, sessionId: sid(73) },
-      { app: E2B_APP_TAG, sessionId: sid(73) },
+      { app: E2B_APP_TAG, attemptId: orphanAttemptId },
+      { app: E2B_APP_TAG, attemptId: orphanAttemptId },
     ])
     expect(String(warnings[0]?.[0])).toContain('will retry before creating')
   } finally {
@@ -1860,5 +2213,356 @@ test('createContainerRuntime selects local or managed and rejects unknown names'
   } finally {
     if (savedKey === undefined) delete process.env.E2B_API_KEY
     else process.env.E2B_API_KEY = savedKey
+  }
+})
+
+type PreflightFakeOptions = {
+  omitFiles?: boolean
+  filesListError?: Error
+  omitCommands?: boolean
+  commandResult?: { exitCode?: number; stdout?: string }
+  commandError?: Error
+  failPtyCreate?: boolean
+  ptyExitsEarly?: boolean
+  setTimeoutError?: Error
+  killError?: Error
+}
+
+function preflightFake(options: PreflightFakeOptions = {}) {
+  const calls = {
+    filesList: [] as { path: string; opts?: { user?: string } }[],
+    commandRuns: [] as {
+      cmd: string
+      opts?: Parameters<ManagedSandboxCommands['run']>[1]
+    }[],
+    ptyCreates: [] as Parameters<ManagedSandbox['pty']['create']>[0][],
+    ptyKills: [] as number[],
+    setTimeoutCalls: [] as number[],
+    kills: 0,
+  }
+  const files: ManagedSandboxFiles | undefined = options.omitFiles
+    ? undefined
+    : {
+        list: async (path, opts) => {
+          calls.filesList.push({ path, opts })
+          if (options.filesListError) throw options.filesListError
+          return []
+        },
+        read: async () => new Uint8Array(),
+        write: async () => undefined,
+        makeDir: async () => undefined,
+        rename: async () => undefined,
+        remove: async () => undefined,
+      }
+  const commands: ManagedSandboxCommands | undefined = options.omitCommands
+    ? undefined
+    : {
+        run: async (cmd, opts) => {
+          calls.commandRuns.push({ cmd, opts })
+          if (options.commandError) throw options.commandError
+          return options.commandResult ?? { exitCode: 0, stdout: '' }
+        },
+      }
+  const sandbox: ManagedSandbox = {
+    ...(files ? { files } : {}),
+    ...(commands ? { commands } : {}),
+    pty: {
+      create: async (opts) => {
+        calls.ptyCreates.push(opts)
+        if (options.failPtyCreate) throw new Error('PTY start failed')
+        return {
+          pid: 91,
+          wait: options.ptyExitsEarly
+            ? () => Promise.resolve({ exitCode: 1 })
+            : () => new Promise<{ exitCode?: number }>(() => {}),
+        }
+      },
+      sendInput: async () => {},
+      resize: async () => {},
+      kill: async (pid) => {
+        calls.ptyKills.push(pid)
+        return true
+      },
+    },
+    setTimeout: async (timeoutMs) => {
+      calls.setTimeoutCalls.push(timeoutMs)
+      if (options.setTimeoutError) throw options.setTimeoutError
+    },
+    kill: async () => {
+      calls.kills += 1
+      if (options.killError) throw options.killError
+      return true
+    },
+  }
+  return { sandbox, calls }
+}
+
+type PreflightFake = ReturnType<typeof preflightFake>
+
+function preflightRuntime(
+  fake: PreflightFake,
+  options: Partial<E2BSandboxRuntimeOptions> = {},
+): E2BSandboxRuntime {
+  return new E2BSandboxRuntime({
+    apiKey: 'e2b_test_key',
+    template: 'coding-template',
+    createSandbox: async () => fake.sandbox,
+    listSandboxes: async () => [],
+    ...options,
+  })
+}
+
+test('managed preflight checks the configured template and removes the probe sandbox', async () => {
+  const fake = preflightFake()
+  const created: ManagedSandboxCreateOptions[] = []
+  const listed: Record<string, string>[] = []
+  const runtime = preflightRuntime(fake, {
+    listSandboxes: async (_apiKey, metadata) => {
+      listed.push(metadata)
+      return []
+    },
+    createSandbox: async (options) => {
+      created.push(options)
+      return fake.sandbox
+    },
+  })
+
+  await runtime.preflight()
+
+  expect(created).toHaveLength(1)
+  const options = created[0]!
+  expect(options).toMatchObject({
+    apiKey: 'e2b_test_key',
+    template: 'coding-template',
+    timeoutMs: E2B_TEMPLATE_CHECK_TIMEOUT_MS,
+    allowInternetAccess: false,
+    network: { allowPublicTraffic: false },
+    metadata: { app: E2B_APP_TAG, preflight: 'template-check' },
+  })
+  expect(options.metadata.attemptId).toMatch(
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+  )
+  expect(options.idempotencyKey).toBe(
+    `coding-terminal-template-check-${options.metadata.attemptId}`,
+  )
+  expect(fake.calls.filesList).toEqual([{ path: '/root', opts: { user: 'root' } }])
+  expect(fake.calls.commandRuns).toHaveLength(1)
+  const toolRun = fake.calls.commandRuns[0]!
+  expect(toolRun.opts).toMatchObject({
+    user: 'root',
+    cwd: '/',
+    shell: [TEMPLATE_CHECK_SHELLS[0], '-c'],
+  })
+  const testedShells = [...toolRun.cmd.matchAll(/^test -x (\S+) \|\|/gm)].map(
+    (match) => match[1],
+  )
+  expect(testedShells).toEqual([...TEMPLATE_CHECK_SHELLS])
+  const testedCommands = [
+    ...toolRun.cmd.matchAll(/^for tool in ([^;]+); do$/gm),
+  ].flatMap((match) => match[1]!.split(/\s+/))
+  expect(testedCommands).toEqual([...TEMPLATE_CHECK_COMMANDS])
+  expect(TEMPLATE_CHECK_REQUIRED_TOOLS).toEqual([
+    ...TEMPLATE_CHECK_SHELLS,
+    ...TEMPLATE_CHECK_COMMANDS,
+  ])
+  expect(fake.calls.ptyCreates).toHaveLength(1)
+  expect(fake.calls.ptyCreates[0]).toMatchObject({
+    cols: 80,
+    rows: 24,
+    cwd: '/root',
+    user: 'root',
+    timeoutMs: 0,
+  })
+  expect(fake.calls.ptyKills).toEqual([91])
+  expect(fake.calls.setTimeoutCalls).toEqual([E2B_TEMPLATE_CHECK_TIMEOUT_MS])
+  expect(fake.calls.kills).toBe(1)
+  expect(listed).toEqual([])
+})
+
+test('managed preflight uses the default template when E2B_TEMPLATE is empty', async () => {
+  const fake = preflightFake()
+  const created: ManagedSandboxCreateOptions[] = []
+  const runtime = preflightRuntime(fake, {
+    template: '',
+    createSandbox: async (options) => {
+      created.push(options)
+      return fake.sandbox
+    },
+  })
+  await runtime.preflight()
+  expect(created[0]?.template).toBeUndefined()
+  expect(fake.calls.kills).toBe(1)
+})
+
+test('managed preflight does nothing without an E2B API key', async () => {
+  let createCalls = 0
+  const runtime = new E2BSandboxRuntime({
+    apiKey: '',
+    createSandbox: async () => {
+      createCalls += 1
+      throw new Error('preflight should not run')
+    },
+  })
+  await runtime.preflight()
+  expect(createCalls).toBe(0)
+})
+
+test('managed preflight reports a template that cannot start', async () => {
+  const attempts: ManagedSandboxCreateOptions[] = []
+  const listCalls: Record<string, string>[] = []
+  const runtime = new E2BSandboxRuntime({
+    apiKey: 'e2b_test_key',
+    template: 'bad-template',
+    listSandboxes: async (_apiKey, metadata) => {
+      listCalls.push(metadata)
+      return []
+    },
+    createSandbox: async (options) => {
+      attempts.push(options)
+      throw new Error('Template "bad-template" not found')
+    },
+  })
+  await expect(runtime.preflight()).rejects.toThrow(
+    'E2B template check failed for E2B_TEMPLATE "bad-template": Template "bad-template" not found',
+  )
+  expect(attempts).toHaveLength(1)
+  expect(listCalls).toEqual([
+    { app: E2B_APP_TAG, attemptId: attempts[0]!.metadata.attemptId },
+  ])
+
+  const defaultRuntime = preflightRuntime(preflightFake(), {
+    template: '',
+    createSandbox: async () => {
+      throw new Error('default template failed')
+    },
+  })
+  await expect(defaultRuntime.preflight()).rejects.toThrow(
+    'E2B template check failed for the default template ("base"): default template failed',
+  )
+})
+
+test('managed preflight rejects incomplete templates and damaged probes', async () => {
+  const cases: {
+    options: PreflightFakeOptions
+    error: string
+    noPty?: boolean
+    ptyKilled?: boolean
+  }[] = [
+    {
+      options: { omitFiles: true },
+      error: 'the sandbox files API is not available',
+    },
+    {
+      options: { filesListError: new Error('list failed') },
+      error: 'checking /root through the files API failed: list failed',
+    },
+    {
+      options: { omitCommands: true },
+      error: 'the sandbox commands API is not available',
+    },
+    {
+      options: {
+        commandResult: { exitCode: 1, stdout: 'missing: /bin/bash chmod ln\n' },
+      },
+      error: 'missing required tools or files: /bin/bash chmod ln',
+      noPty: true,
+    },
+    {
+      options: { failPtyCreate: true },
+      error: 'the root PTY could not start: PTY start failed',
+    },
+    {
+      options: { ptyExitsEarly: true },
+      error: 'the root PTY shell exited during the check',
+      ptyKilled: true,
+    },
+    {
+      options: { setTimeoutError: new Error('cannot extend') },
+      error: 'setting the sandbox lifetime failed: cannot extend',
+    },
+  ]
+  for (const item of cases) {
+    const fake = preflightFake(item.options)
+    await expect(preflightRuntime(fake).preflight()).rejects.toThrow(
+      `E2B template check failed for E2B_TEMPLATE "coding-template": ${item.error}`,
+    )
+    expect(fake.calls.kills).toBe(1)
+    if (item.noPty) expect(fake.calls.ptyCreates).toEqual([])
+    if (item.ptyKilled) expect(fake.calls.ptyKills).toEqual([91])
+  }
+})
+
+test('managed preflight falls back to attempt-scoped reclamation when probe kill fails', async () => {
+  const fake = preflightFake({ killError: new Error('kill failed') })
+  const listed: Record<string, string>[] = []
+  const killedById: string[] = []
+  const runtime = preflightRuntime(fake, {
+    listSandboxes: async (_apiKey, metadata) => {
+      listed.push(metadata)
+      return [
+        {
+          sandboxId: 'probe-1',
+          metadata: { app: E2B_APP_TAG, attemptId: metadata.attemptId },
+        },
+      ]
+    },
+    killSandboxById: async (_apiKey, sandboxId) => {
+      killedById.push(sandboxId)
+      return true
+    },
+  })
+  await runtime.preflight()
+  expect(fake.calls.kills).toBe(1)
+  expect(listed).toHaveLength(1)
+  expect(listed[0]).toMatchObject({ app: E2B_APP_TAG })
+  expect(listed[0]?.attemptId).toMatch(/^[0-9a-f-]{36}$/)
+  expect(killedById).toEqual(['probe-1'])
+})
+
+test('managed preflight times out a hung sandbox create and stops it late', async () => {
+  const fake = preflightFake()
+  let resolveCreate!: (sandbox: ManagedSandbox) => void
+  const runtime = preflightRuntime(fake, {
+    templateCheckTimeoutMs: 30,
+    controlTimeoutMs: 30,
+    createSandbox: () =>
+      new Promise<ManagedSandbox>((resolve) => {
+        resolveCreate = resolve
+      }),
+  })
+  await expect(runtime.preflight()).rejects.toThrow(
+    'E2B template check failed for E2B_TEMPLATE "coding-template": creating the probe sandbox timed out',
+  )
+  resolveCreate(fake.sandbox)
+  await waitFor('late probe cleanup', () => fake.calls.kills === 1)
+  expect(fake.calls.kills).toBe(1)
+})
+
+test('managed preflight fails when it cannot remove the probe sandbox', async () => {
+  const cases = [
+    {
+      options: { killError: new Error('kill failed') },
+      error: 'could not remove the check sandbox; the next server start will reclaim tagged sandboxes.',
+    },
+    {
+      options: {
+        commandResult: { exitCode: 1, stdout: 'missing: chmod\n' },
+        killError: new Error('kill failed'),
+      },
+      error:
+        'missing required tools or files: chmod. Also could not remove the check sandbox; the next server start will reclaim tagged sandboxes.',
+    },
+  ]
+  for (const item of cases) {
+    const fake = preflightFake(item.options)
+    const runtime = preflightRuntime(fake, {
+      listSandboxes: async () => {
+        throw new Error('list failed')
+      },
+    })
+    await expect(runtime.preflight()).rejects.toThrow(
+      `E2B template check failed for E2B_TEMPLATE "coding-template": ${item.error}`,
+    )
+    expect(fake.calls.kills).toBe(1)
   }
 })

@@ -78,7 +78,8 @@ events and counters, and HTTP sign-in failure logs and metrics.
 `bun run dev` runs `scripts/setup-rootfs.sh` first. It downloads a small Alpine
 Linux root filesystem (about 3 MB), installs Python 3, Node.js and npm with
 `apk`, and puts the result in `.runtime/rootfs` (about 115 MB on disk). The
-script is safe to run again: it skips work that is already done. `bun run
+script is safe to run again: it skips work that is already done and rebuilds
+the root filesystem if an earlier setup did not finish. `bun run
 start` starts the server without the download step and expects that folder to
 exist. The build writes the page to `dist/`.
 
@@ -340,6 +341,12 @@ methods:
   backend saves and removes its leftover containers. The managed backend lists
   and kills every E2B sandbox tagged `app=coding-terminal`, then fails startup
   if any tagged sandbox cannot be reclaimed.
+- `preflight()` (optional) — proves the backend can start a sandbox before the
+  server listens. The managed backend creates a short-lived probe sandbox from
+  the configured template, checks the files API, `/root`, a root PTY and
+  sandbox lifetime extension, and checks these required tools: `/bin/sh`,
+  `/bin/bash`, `chmod`, `ln`, `readlink`. Then it kills the probe. A missing
+  template or missing required tool fails startup with a clear error.
 - `savedHomeDir(workspaceId)` — local saved folder for workspace downloads,
   or `null` when no saved copy exists.
 
@@ -359,7 +366,9 @@ The sandbox interface has two implementations:
   timeout to the full session limit plus 60 seconds so the final workspace
   save can finish at the 15 minute boundary. A sandbox left by a server crash
   ends at that extended limit, and the next server start kills any tagged
-  sandbox that is still running.
+  sandbox that is still running. On startup, after reclamation, the server
+  runs the template preflight check. Startup fails before it listens when the
+  configured template cannot start or lacks a required tool.
 
 `createContainerRuntime()` picks the backend from `CONTAINER_RUNTIME`. The
 default is `local`. Use `CONTAINER_RUNTIME=managed` (or `e2b`) for the managed
@@ -388,6 +397,15 @@ Set `E2B_API_KEY` (and optionally `E2B_TEMPLATE`) and run:
 ```sh
 bun run test:e2b
 ```
+
+The `.github/workflows/e2b-smoke.yml` workflow runs these tests every week and
+can be started by hand. It reads the repository secrets `E2B_API_KEY` and
+optional `E2B_TEMPLATE`. The workflow fails with a clear message when
+`E2B_API_KEY` is absent, empty, or only whitespace; it does not skip the run.
+Without `E2B_TEMPLATE`, the tests use E2B's default `base` template. Set the
+`E2B_TEMPLATE` secret to a template name from the same project to run the
+workflow against that template. Confirm a custom template with a manual
+workflow run in GitHub.
 
 The runtime test creates real E2B sandboxes and checks that outbound network
 access is blocked, file upload and zip download work, a saved workspace
@@ -418,16 +436,17 @@ the server environment):
 - `TERMINAL_SIGN_IN_CODE` — shared sign-in code. Use a long random value.
 - `TERMINAL_SESSION_SECRET` — secret that signs the `ct_user` cookie. Keep it
   stable across restarts and use a long random value on a shared server. If it
-  is not set, the server makes a random secret at startup and all users must
-  sign in again after a restart.
+  is not set, the server warns at startup when sign-in is required, makes a
+  random secret, and all users must sign in again after a restart.
 - `TERMINAL_LOCAL_OPEN` — set to `1` to open local development on the local
   runtime without sign-in, even when allowlist values are set. It is ignored
   on the managed runtime.
 - `TERMINAL_MAX_SESSIONS` — maximum live sessions on the whole server. The
   default is `10`. Must be a positive whole number.
 - `TERMINAL_WORKSPACES_DIR` — folder for the persistent workspace store. Use
-  one server instance for this folder. The default is `.runtime/workspaces`
-  under the project.
+  one server instance for this folder. A managed server takes a lock in this
+  folder before startup cleanup and refuses to start while another live server
+  holds it. The default is `.runtime/workspaces` under the project.
 - `TERMINAL_AUDIT_LOG` — optional file for audit events, one JSON object per
   line. When it is not set, or set to `-`, audit events go to stdout.
 
@@ -616,10 +635,14 @@ after quota creation. Set `TERMINAL_TEST_SANDBOX_PAUSE_AFTER_QUOTA=1` to make
 a local sandbox start wait after quota creation until it is cancelled. Set
 `TERMINAL_TEST_SANDBOX_PAUSE_AFTER_ATTACH=1` to make a local sandbox start
 wait after the process is attached to its cgroup until it is cancelled. Set `TERMINAL_TEST_REQUIRE_SANDBOX_CGROUP=1` to make the real cgroup tests fail
-instead of skip when cgroup mode is unavailable. The container smoke test sets
-`TERMINAL_TEST_SKIP_E2B_RESET=1` to skip managed startup reclamation because
-its fake E2B key cannot pass real reclamation. All test-only environment
-settings live in
+instead of skip when cgroup mode is unavailable. `TERMINAL_TEST_SKIP_E2B_RESET=1`
+skips managed startup reclamation and the template check only when
+`NODE_ENV=test`. The server then logs:
+`WARNING: TERMINAL_TEST_SKIP_E2B_RESET=1 skipped the managed startup E2B sandbox reclamation and template check because NODE_ENV=test. Never set this flag in a deployment.`
+With any other `NODE_ENV` (for example `production`), the flag has no effect
+and both startup checks run. The container smoke test sets `NODE_ENV=test` and
+`TERMINAL_TEST_SKIP_E2B_RESET=1` because its fake E2B key cannot pass real E2B
+startup checks. All test-only environment settings live in
 `src/server/test-hooks.ts`. The end-to-end tests use these settings
 and the cgroup switch to test the fallback paths, the CPU limit stop message,
 and the saved `/root` files. On a Linux host that can
@@ -636,8 +659,16 @@ Lock entries live in a `.locks` folder inside the store. Each lock is a folder
 with one owner file named by a unique token, so a stale lock can be removed
 without deleting a live lock. A stale lock from a stopped process on the same
 host is removed. A lock on another host expires 15 minutes after it was
-created. The store also keeps leftover instance folders for local recovery.
-Tests use two processes against one store only to check the shared limit store.
+created. A managed server takes a renewable `server-instance` lease before
+startup E2B cleanup. It sends a heartbeat every 2 seconds and the lease
+becomes stale after 10 seconds without one. A second server that shares the
+store fails to start while the lease is live, so it cannot kill live
+sandboxes. A lease left by a crashed process is reclaimed at once on the same
+host, or after 10 seconds on another hostname. This lease only protects
+servers that share one workspace store. Always use one server for each E2B
+project. The store also keeps leftover instance folders for local recovery.
+Tests use two processes against one store only to check the shared limit
+store.
 
 ## Upload and download files
 

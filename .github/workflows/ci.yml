@@ -67,11 +67,13 @@ jobs:
       - name: Test container startup and health check
         run: |
           set -euo pipefail
-          # The fake key cannot pass real E2B startup reclamation, so skip it
-          # for this image smoke test. Production startup still reclaims.
+          # The fake key cannot pass real E2B startup reclamation and the
+          # template check. TERMINAL_TEST_SKIP_E2B_RESET only works with
+          # NODE_ENV=test and logs a warning; production startup runs both.
           docker run -d --name coding-terminal-ci \
             -p 127.0.0.1:3000:3000 \
             -e E2B_API_KEY=ci-test-key \
+            -e NODE_ENV=test \
             -e TERMINAL_TEST_SKIP_E2B_RESET=1 \
             -e TERMINAL_ALLOWED_EMAILS=ci@example.test \
             -e TERMINAL_SIGN_IN_CODE=ci-sign-in-code \
@@ -97,6 +99,7 @@ jobs:
           test "$status" = "healthy"
           docker logs coding-terminal-ci > /tmp/container.log 2>&1
           grep -Fq 'Coding terminal server listening on http://localhost:3000 (runtime: managed)' /tmp/container.log
+          grep -Fq 'WARNING: TERMINAL_TEST_SKIP_E2B_RESET=1 skipped the managed startup E2B sandbox reclamation and template check' /tmp/container.log
           if grep -Fq 'Sign-in is not configured.' /tmp/container.log; then
             echo 'Found missing sign-in warning in startup log' >&2
             exit 1
@@ -105,9 +108,15 @@ jobs:
             echo 'Found missing E2B key warning in startup log' >&2
             exit 1
           fi
+          if grep -Fq 'TERMINAL_SESSION_SECRET is not set.' /tmp/container.log; then
+            echo 'Found missing session secret warning in startup log' >&2
+            exit 1
+          fi
           test "$(docker exec coding-terminal-ci id -u)" = "1000"
+          test "$(docker exec coding-terminal-ci id -g)" = "1000"
           test "$(docker exec coding-terminal-ci id -un)" = "bun"
           docker exec coding-terminal-ci sh -eu -c '
+            test -d /data/workspaces/.locks/server-instance.lock
             probe=/data/workspaces/.ci-write-check
             printf "%s\n" ci-write-ok > "$probe"
             grep -Fxq ci-write-ok "$probe"
@@ -115,3 +124,62 @@ jobs:
           '
           curl -fsS http://127.0.0.1:3000/ > /tmp/page.html
           grep -Fq '<title>Coding Terminal</title>' /tmp/page.html
+
+      - name: Test backup restore into a fresh volume
+        run: |
+          set -euo pipefail
+          data_volume=coding-terminal-ci-data
+          restore_volume=coding-terminal-ci-restored
+          backup_dir="$(mktemp -d)"
+          app_name=coding-terminal-ci-restore
+          cleanup() {
+            docker rm -f "$app_name" >/dev/null 2>&1 || true
+            docker volume rm "$data_volume" "$restore_volume" >/dev/null 2>&1 || true
+            rm -rf "$backup_dir"
+          }
+          trap cleanup EXIT
+          docker volume create "$data_volume" >/dev/null
+          docker volume create "$restore_volume" >/dev/null
+          # Seed files owned by root, then check that the documented restore
+          # command gives the restored volume back to the non-root bun user.
+          docker run --rm -v "$data_volume:/data" alpine sh -eu -c '
+            mkdir -p /data/ci-restored/root
+            printf "%s\n" restored-ok > /data/ci-restored/root/restore.txt
+          '
+          bash scripts/backup-volume.sh "$data_volume" "$backup_dir"
+          bash scripts/restore-volume.sh "$restore_volume" "$backup_dir"
+          test "$(docker run --rm -v "$restore_volume:/data:ro" alpine stat -c '%u:%g' /data/ci-restored/root/restore.txt)" = "1000:1000"
+          docker run -d --name "$app_name" \
+            -p 127.0.0.1:3001:3000 \
+            -v "$restore_volume:/data/workspaces" \
+            -e E2B_API_KEY=ci-test-key \
+            -e NODE_ENV=test \
+            -e TERMINAL_TEST_SKIP_E2B_RESET=1 \
+            -e TERMINAL_ALLOWED_EMAILS=ci@example.test \
+            -e TERMINAL_SIGN_IN_CODE=ci-sign-in-code \
+            -e TERMINAL_SESSION_SECRET=ci-session-secret-0123456789abcdef \
+            coding-terminal:ci
+          rm -f /tmp/restored-health.json
+          ready=0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3001/api/health > /tmp/restored-health.json 2>/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" != 1 ]; then
+            echo 'The restored container did not become ready.' >&2
+            docker logs "$app_name" >&2 || true
+            exit 1
+          fi
+          cat /tmp/restored-health.json
+          grep -Eq '"runtime": *"managed"' /tmp/restored-health.json
+          grep -Eq '"workspaceStoreReady": *true' /tmp/restored-health.json
+          docker exec "$app_name" sh -eu -c '
+            test "$(id -u)" = "1000"
+            test "$(id -g)" = "1000"
+            grep -Fxq restored-ok /data/workspaces/ci-restored/root/restore.txt
+            printf "%s\n" restored-write > /data/workspaces/ci-restored/root/write-check.txt
+            grep -Fxq restored-write /data/workspaces/ci-restored/root/write-check.txt
+          '

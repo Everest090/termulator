@@ -35,8 +35,13 @@ The image uses `/data/workspaces` by default.
    and read the template name. Set `E2B_TEMPLATE` to that name. Leave
    `E2B_TEMPLATE` unset to use E2B's default template (`base`). If another
    project published the template, use `project-slug/template-name`.
-5. A custom template must support a root PTY in `/root` with `/bin/bash`,
-   expose the files API, and have `/bin/sh` with `chmod`, `ln`, and `readlink`.
+5. A custom template must expose the files API and support a root PTY in
+   `/root` with `/bin/bash`. It must also have these required tools: `/bin/sh`,
+   `/bin/bash`, `chmod`, `ln`, `readlink`. On startup, the server starts and
+   kills a short-lived probe sandbox with the selected template to check the
+   files API, `/root`, a root PTY, sandbox lifetime extension, and the required
+   tools. Startup fails before the server listens when the template is missing
+   or incomplete.
    The tests also need `curl` or `python3` inside the sandbox to check blocked
    network access. If neither exists, the smoke test fails with `NET-NO-TOOL`.
 
@@ -65,6 +70,12 @@ Do not set `TERMINAL_LOCAL_OPEN=1`. The managed runtime always requires
 sign-in. If `TERMINAL_SESSION_SECRET` is missing, the server makes a random
 secret at startup, so every user must sign in again after a restart.
 
+Do not set `TERMINAL_TEST_SKIP_E2B_RESET=1` in a deployment. It skips managed
+startup E2B reclamation and the template check only when `NODE_ENV=test`, and
+the server then logs a `WARNING` that both checks were skipped. With any other
+`NODE_ENV` (for example `production`), the flag has no effect and both startup
+checks run. The documented container setup does not set this flag.
+
 Generate long random values with `openssl rand -hex 32`. Use a different value
 for each secret. `E2B_SMOKE` is only for the opt-in E2B tests.
 
@@ -89,15 +100,34 @@ for each secret. `E2B_SMOKE` is only for the opt-in E2B tests.
   WebSocket token signing key are held in memory per process. A second
   instance cannot see or stop sessions on the first, and tokens issued by one
   instance are rejected by another. The sign-in cookie secret does not change
-  this.
+  this. On startup, a managed server takes a renewable lease in
+  `TERMINAL_WORKSPACES_DIR` before E2B cleanup and refuses to start while
+  another live server holds that store. The lease has a 2 second heartbeat and
+  expires after 10 seconds without one. A lease from a stopped process on the
+  same host is reclaimed at once; a lease from another hostname is reclaimed
+  after 10 seconds. This lease only protects servers that share one workspace
+  store. It does not stop a server that uses a different empty disk, so you
+  must still run one server for each E2B project.
 - Use one deployment per E2B project. On startup, the managed runtime lists
   and kills every E2B sandbox tagged `app=coding-terminal` in the API key's
-  project. Startup fails if this reclamation fails. New sandboxes carry the
-  same tag plus the session and workspace IDs, and each create sends an
-  idempotency key. After a failed create, the server tries to reclaim any
-  sandbox tagged for that session. If that reclaim fails, the next start for
-  the session or workspace retries it before creating another sandbox, and
-  fails instead of creating a duplicate if the retry cannot finish.
+  project. Startup fails if this reclamation fails. After reclamation, the
+  server creates a short-lived probe sandbox with the configured template (or
+  the default `base` template), checks the files API, `/root`, the required
+  tools, a root PTY and sandbox lifetime extension, then kills it. Startup
+  fails with an `E2B template check failed` message before the server listens
+  when the template is missing or cannot start, or when a required tool is
+  missing.
+  The probe uses the same kill-first, attempt-scoped reclamation cleanup as
+  session sandboxes and carries `app=coding-terminal`, so a later startup
+  reclamation removes one left by a failed cleanup; startup fails if the probe
+  cannot be removed. New sandboxes carry the same tag plus the session ID, workspace ID,
+  and a unique attempt ID, and each create sends an idempotency key. After a
+  failed or cancelled create, the server tries to reclaim only the sandbox
+  tagged for that attempt, so a newer attempt for the same session is never
+  removed. If that reclaim fails, or a stop could not kill its sandbox, the
+  next start for the session or workspace retries before creating another
+  sandbox, and fails instead of creating a duplicate if the retry cannot
+  finish.
 - Use a template that meets the requirements in [Get the E2B API key and
   template](#get-the-e2b-api-key-and-template). The app creates sandboxes with
   no internet access and no public traffic. Check that E2B quota and
@@ -119,6 +149,16 @@ sandboxes. The tests check the runtime directly and through the app server:
 ```sh
 bun run test:e2b
 ```
+
+The `.github/workflows/e2b-smoke.yml` workflow runs the same tests every week
+and can be started by hand. Add repository secrets `E2B_API_KEY` and, when
+needed, `E2B_TEMPLATE`. The workflow fails with a clear message when
+`E2B_API_KEY` is absent, empty, or only whitespace; it does not skip the run.
+Without `E2B_TEMPLATE`, the tests use E2B's default `base` template. To check a
+custom template, set the `E2B_TEMPLATE` secret to a template name from the same
+project and start the workflow by hand in GitHub. A local run without
+`E2B_TEMPLATE` uses only the default template.
+The container job also checks the backup restore flow.
 
 Build the image:
 
@@ -150,25 +190,30 @@ in front of `127.0.0.1:3000` and enable WebSocket forwarding for `/ws`.
 The persistent volume holds every saved workspace. Back it up regularly and
 test the restore. For a simple copy, stop the container first so files are not
 changing during the copy, or use a disk snapshot from the host. A named volume
-can be copied with a temporary container:
+can be backed up with the helper script:
 
 ```sh
-docker run --rm \
-  -v coding-terminal-data:/data:ro \
-  -v "$PWD":/backup \
-  alpine tar czf /backup/coding-terminal-data.tgz -C /data .
+bash scripts/backup-volume.sh coding-terminal-data "$PWD"
 ```
+
+The script uses a temporary Alpine container to read the volume and write
+`coding-terminal-data.tgz` into the current folder.
 
 Restore into a fresh volume before the first real deploy, and keep the backup
-outside the server. Stop the container first. Then restore the archive into
-the volume:
+outside the server. Stop the container first. Then restore the archive into the
+volume with the helper script:
 
 ```sh
-docker run --rm \
-  -v coding-terminal-data:/data \
-  -v "$PWD":/backup:ro \
-  alpine tar xzf /backup/coding-terminal-data.tgz -C /data
+bash scripts/restore-volume.sh coding-terminal-data "$PWD"
 ```
+
+The script uses a temporary Alpine container to unpack
+`coding-terminal-data.tgz` into the volume. It then sets the volume owner back
+to user and group `1000`, which is the non-root `bun` user in the image.
+Without that step, restored files could be owned by root and the server could
+not save workspaces. The container CI job runs the same backup and restore
+scripts. It checks the restored owner and checks that the `bun` user can read a
+restored file and write a new file in the restored workspace folder.
 
 Start the container again and check `/api/health` and a saved file.
 
@@ -191,16 +236,19 @@ the workspace store is not writable. Require all of these fields:
 ```
 
 In managed mode, `containerImageReady` only checks that `E2B_API_KEY` is not
-empty. It does not call E2B, validate the key or project, check that
-`E2B_TEMPLATE` exists, or check E2B quota, concurrency or reachability. The
-health route also returns 200 when the key is missing or the workspace store
-is not writable, so use the fields for readiness. `workspaceStoreReady` checks
-that the workspace disk can create the folders and replace the files used by
-saves, locks and shared limits. It is `false` when the disk is missing,
-read-only, or full. The Docker health check requires this field, so check it
-in a separate readiness probe too. Startup reclamation and a real session are
-the checks that call E2B. If the key is present but E2B rejects the key or is
-unreachable at startup, reclamation fails and the server does not start.
+empty. The health route does not call E2B or check E2B quota, concurrency or
+reachability. The health route also returns 200 when the key is missing or the
+workspace store is not writable, so use the fields for readiness.
+`workspaceStoreReady` checks that the workspace disk can create the folders
+and replace the files used by saves, locks and shared limits. It is `false`
+when the disk is missing, read-only, or full. The Docker health check requires
+this field, so check it in a separate readiness probe too. Startup does call
+E2B: it reclaims tagged sandboxes, then creates and kills a short-lived probe
+sandbox with the configured template to check the required tools, root PTY and
+sandbox lifetime extension. If the key is present but E2B rejects the key, is
+unreachable, the template is missing, or the template check fails, startup
+fails and the server does not listen. A real session remains the check for
+full session behavior and quota.
 
 **Sign-in configuration:** `GET /api/auth/me` without a cookie should return:
 
@@ -217,7 +265,12 @@ who can reach the server can read it. For a public deployment, set
 it should not be public.
 
 **Logs:** Startup log must include `(runtime: managed)`. There must be no
-warning about missing sign-in settings or a missing `E2B_API_KEY`.
+warning about missing sign-in settings, a missing `E2B_API_KEY`, or a missing
+`TERMINAL_SESSION_SECRET`. A test server started with `NODE_ENV=test` and
+`TERMINAL_TEST_SKIP_E2B_RESET=1` logs:
+`WARNING: TERMINAL_TEST_SKIP_E2B_RESET=1 skipped the managed startup E2B sandbox reclamation and template check because NODE_ENV=test. Never set this flag in a deployment.`
+If startup fails before listening, the log includes the error, such as
+`E2B template check failed for E2B_TEMPLATE "name": ...`.
 
 **Final check:** sign in once, run a terminal command, upload a file, download
 `workspace.zip`, and stop the session. Then check that `/api/metrics` shows the

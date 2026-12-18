@@ -57,6 +57,117 @@ LIMIT_FLAGS="$INSTANCE/limit-flags"
 : > "$ROOT/.limit-flags"
 mount --bind "$LIMIT_FLAGS" "$ROOT/.limit-flags" 2>/dev/null || true
 
+# A normal shell exit writes this host file. The interactive shell uses an
+# EXIT trap for exit, command exit, EOF (Ctrl-D), and unalias. Non-interactive
+# shells do not read ENV, so /bin/sh wraps command strings, script files and
+# stdin scripts and loads an exit alias that writes the same marker only when
+# the shell calls `exit`. The wrapper then skips limit probes, so a deliberate
+# shell exit keeps the generic exit message even when a disk or process limit
+# is active.
+EXPLICIT_EXIT="$INSTANCE/explicit-exit"
+: > "$EXPLICIT_EXIT"
+: > "$ROOT/.coding-terminal-explicit-exit"
+mount --bind "$EXPLICIT_EXIT" "$ROOT/.coding-terminal-explicit-exit" 2>/dev/null || true
+cat > "$ROOT/.coding-terminal-shell-env" <<'ENVEOF'
+ct_exit() {
+  st=$?
+  echo explicit > /.coding-terminal-explicit-exit
+  if [ "$#" -gt 0 ]; then command exit "$@"; fi
+  command exit "$st"
+}
+alias exit=ct_exit
+case $- in
+  *i*) trap 'echo explicit > /.coding-terminal-explicit-exit' 0 ;;
+esac
+ENVEOF
+chmod 644 "$ROOT/.coding-terminal-shell-env"
+
+# Non-interactive command strings, script files and stdin scripts need the
+# exit alias too. Parse shell options so combined flags like -ec keep all
+# options. Use only shell builtins because the process table may be full.
+rm -f "$ROOT/bin/sh"
+cat > "$ROOT/bin/sh" <<'SHEOF'
+#!/bin/busybox sh
+opts=
+command_mode=0
+stdin_mode=0
+noexec_mode=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --)
+      shift
+      break
+      ;;
+    -)
+      shift
+      break
+      ;;
+    -?*|+?*)
+      option=$1
+      opts="${opts:+$opts }$option"
+      shift
+      case "$option" in
+        -*c*) command_mode=1 ;;
+        -*s*) stdin_mode=1 ;;
+        -*n*) noexec_mode=1 ;;
+        +*n*) noexec_mode=0 ;;
+        -*o|+*o)
+          if [ "$#" -gt 0 ]; then
+            opts="$opts $1"
+            case "$option:$1" in
+              -o:noexec) noexec_mode=1 ;;
+              +o:noexec) noexec_mode=0 ;;
+            esac
+            shift
+          fi
+          ;;
+      esac
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+if [ "$noexec_mode" = 1 ]; then
+  set -- $opts "$@"
+  exec /bin/busybox sh "$@"
+fi
+if [ "$command_mode" = 1 ]; then
+  if [ "$#" -eq 0 ]; then
+    echo "sh: -c requires an argument" >&2
+    exit 2
+  fi
+  cmd=$1
+  shift
+  if [ "$#" -eq 0 ]; then set -- "$0"; fi
+  name=$1
+  shift
+  code='. /.coding-terminal-shell-env
+CT_CMD=$1
+shift
+eval "$CT_CMD"'
+  set -- $opts "$code" "$name" "$cmd" "$@"
+elif [ "$stdin_mode" = 1 ] || [ "$#" -eq 0 ]; then
+  if [ -t 0 ]; then
+    set -- $opts "$@"
+    exec /bin/busybox sh "$@"
+  fi
+  code='. /.coding-terminal-shell-env
+. /proc/self/fd/0'
+  set -- $opts -c "$code" "$0" "$@"
+else
+  script=$1
+  shift
+  code='. /.coding-terminal-shell-env
+CODING_SCRIPT=$0
+case "$CODING_SCRIPT" in */*) ;; *) CODING_SCRIPT=./$CODING_SCRIPT ;; esac
+. "$CODING_SCRIPT"'
+  set -- $opts -c "$code" "$script" "$@"
+fi
+exec /bin/busybox sh "$@"
+SHEOF
+chmod 755 "$ROOT/bin/sh"
+
 # Kernel limits for every process in this sandbox:
 # - RLIMIT_NPROC is counted for this user namespace, so it caps only this
 #   sandbox at its own process limit.
@@ -82,6 +193,7 @@ status=0
   /usr/sbin/chroot "$ROOT" /usr/bin/env -i \
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   HOME=/root TERM=xterm-256color LANG=C.UTF-8 \
+  ENV=/.coding-terminal-shell-env \
   /usr/bin/python3 -c '
 import errno, json, os, sys
 pid = os.fork()
@@ -98,8 +210,14 @@ if os.WIFSIGNALED(status):
 else:
     sig = 0
     code = os.WEXITSTATUS(status)
+explicit_exit = False
+try:
+    with open("/.coding-terminal-explicit-exit") as handle:
+        explicit_exit = handle.read().strip() == "explicit"
+except OSError:
+    pass
 process_limit = False
-if code == 2:
+if code == 2 and not explicit_exit:
     # The login shell itself used one process slot, so a full table now has
     # one free slot. Hold one probe child and try a second fork. The second
     # fork fails only when the table was full before the shell exited.
@@ -133,7 +251,9 @@ if code == 2:
     except OSError:
         pass
 disk_full = False
-if code != 0:
+if sig == 0 and code != 0 and not explicit_exit:
+    # A signal kill is not a full-disk write failure. SIGXFSZ is reported in
+    # the signal flag above and classified from that flag.
     probe_path = "/.coding-terminal-disk-probe"
     try:
         fd = os.open(probe_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

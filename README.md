@@ -266,6 +266,20 @@ available, or host watchdogs when not:
   `RLIMIT_CPU=60` seconds as a backstop. Each file can be at most 10 MB, and
   core dumps are off.
 
+A deliberate shell exit writes an explicit-exit marker, so it keeps the generic
+exit message even when a disk or process limit is active. The interactive
+shell uses an EXIT trap for `exit`, `command exit`, EOF (Ctrl-D), and removing
+or changing aliases. Non-interactive shells do not read `ENV`, so `/bin/sh`
+wraps `-c` command forms, including combined flags such as `-ec`, script files,
+and stdin scripts such as `sh -s` or `sh < script.sh`. It loads an `exit` alias
+that writes the marker; script failures and limit hits stay unmarked for the
+probes. This covers a shell replaced with `exec`, such as
+`exec /bin/sh -ec 'exit 2'` or `exec /bin/sh script.sh`. A program started
+with `exec` that exits without a shell exit builtin, such as `exec false`,
+still stays classified by the active limit probes. Non-interactive `command
+exit`, `/bin/ash`, and direct `/bin/busybox sh` calls still skip the wrapper
+marker.
+
 The base image is stored once on host disk (about 115 MB) and mounted as a
 shared read-only lower layer when overlayfs is allowed in the sandbox user
 namespace. Each sandbox then keeps only its own writable changes in its tmpfs,

@@ -283,7 +283,9 @@ test('CI health, log, user, lock, and page checks match the Dockerfile and serve
   expect(indexTs).toContain('ready ? 200 : 503')
   expect(indexTs).toContain('!shuttingDown')
   expect(indexTs).toContain('shuttingDown,')
-  expect(indexTs).toContain('testPauseShutdownMs()')
+  expect(indexTs).not.toContain('testPauseShutdownMs')
+  expect(indexTs).not.toContain('TERMINAL_TEST_PAUSE_SHUTDOWN')
+  expect(testHooksTs).not.toContain('testPauseShutdownMs')
 
   // The test job installs nginx for the reverse proxy example integration test.
   const ciWorkflow = Bun.YAML.parse(readProjectFile('.github/workflows/ci.yml')) as Workflow

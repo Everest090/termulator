@@ -274,12 +274,19 @@ To use the example on a host with a public DNS name:
    file, download `workspace.zip` and stop the session.
 
 The `tests/reverse-proxy.test.ts` test runs this example in nginx with a
-self-signed certificate. It checks the HTTP to HTTPS redirect, verified TLS,
-HTTPS readiness, the `Secure` cookie, `X-Forwarded-For` replacement with
-`TRUST_PROXY=1`, a 33 MiB request body, HTTP 413 for a larger body, a real
+self-signed certificate and a local sandbox. It checks the HTTP to HTTPS
+redirect, verified TLS, HTTPS readiness, the `Secure` cookie,
+`X-Forwarded-For` replacement with `TRUST_PROXY=1`, a real 33 MiB upload
+through `/api/workspace/upload` with a live session, the uploaded files in the
+sandbox and workspace usage, HTTP 413 from nginx for one extra byte, a real
 WebSocket upgrade for the app `/ws`, and WebSocket frame echo through the
-tunnel. CI installs nginx and runs this test as part of `bun test`. Run it
-locally with:
+tunnel. The upload uses four 7.75 MiB files plus a non-file padding field so
+the multipart body is exactly 33 MiB while the files stay under the 10 MiB
+file and 32 MiB workspace limits.
+
+The test needs the local container image and nginx. The `bun run test` command
+sets up the image, and CI installs nginx before it runs this test as part of
+`bun test`. Run it locally with:
 
 ```sh
 bun test tests/reverse-proxy.test.ts

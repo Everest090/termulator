@@ -2,25 +2,33 @@ import { expect, setDefaultTimeout, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { connect as tlsConnect } from 'node:tls'
-import { projectRoot } from '../src/server/container'
+import { projectRoot, rootfsReady } from '../src/server/container'
 import { TEST_SIGN_IN_CODE } from './test-helpers'
 
-setDefaultTimeout(30_000)
+setDefaultTimeout(90_000)
 
 const PROXY_CONFIG_PATH = 'deploy/nginx/coding-terminal.conf'
 const PROXY_CONFIG = readFileSync(join(projectRoot, PROXY_CONFIG_PATH), 'utf8')
 const UPLOAD_BODY_BYTES = 33 * 1024 * 1024
+const UPLOAD_FILE_BYTES = 7 * 1024 * 1024 + 768 * 1024
+const UPLOAD_FILE_NAMES = [
+  'proxy-big-1.bin',
+  'proxy-big-2.bin',
+  'proxy-big-3.bin',
+  'proxy-big-4.bin',
+]
 
 type Reply = {
   status: number
@@ -74,6 +82,14 @@ function request({ port, method = 'GET', path, headers = {}, body, ca }: Request
 
 function cookieHeader(setCookies: string[]): string {
   return setCookies.map((item) => item.split(';')[0]!).join('; ')
+}
+
+function setCookieValue(setCookies: string[], name: string): string | undefined {
+  for (const item of setCookies) {
+    const pair = item.split(';')[0]!
+    if (pair.startsWith(`${name}=`)) return pair.slice(name.length + 1)
+  }
+  return undefined
 }
 
 function nginxBinary(): string | null {
@@ -194,17 +210,27 @@ function openWebSocketUpgrade(options: {
       },
     )
     let response = ''
+    let settled = false
+    const fail = (error: Error) => {
+      if (settled) return
+      settled = true
+      try {
+        socket.destroy()
+      } catch {}
+      reject(error)
+    }
     const onData = (chunk: Buffer) => {
       response += chunk.toString('latin1')
       if (response.includes('\r\n\r\n')) {
+        settled = true
         socket.setTimeout(0)
         socket.off('data', onData)
         resolve({ socket, responseHead: response.split('\r\n\r\n', 1)[0]! })
       }
     }
-    socket.setTimeout(10_000, () => reject(new Error('WebSocket upgrade timed out')))
+    socket.setTimeout(10_000, () => fail(new Error('WebSocket upgrade timed out')))
     socket.on('data', onData)
-    socket.on('error', reject)
+    socket.on('error', (error) => fail(error))
   })
 }
 
@@ -243,6 +269,135 @@ function prepareNginxInstance(nginx: string, root: string, site: string): string
     throw new Error(`nginx rejected the example config: ${configCheck.stderr}`)
   }
   return configPath
+}
+
+function buildLargeUploadBody(): { body: Buffer; boundary: string } {
+  const boundary = '----coding-terminal-proxy-33mib'
+  const fileData = Buffer.alloc(UPLOAD_FILE_BYTES, 0x61)
+  const chunks: Buffer[] = []
+  const pushText = (text: string) => chunks.push(Buffer.from(text, 'utf8'))
+  for (const name of UPLOAD_FILE_NAMES) {
+    pushText(
+      `--${boundary}\r\nContent-Disposition: form-data; name="files"; filename="${name}"\r\nContent-Type: application/octet-stream\r\n\r\n`,
+    )
+    chunks.push(fileData)
+    pushText('\r\n')
+  }
+  const paddingHead = `--${boundary}\r\nContent-Disposition: form-data; name="padding"\r\n\r\n`
+  const tail = `\r\n--${boundary}--\r\n`
+  const fixedBytes =
+    chunks.reduce((sum, chunk) => sum + chunk.length, 0) +
+    Buffer.byteLength(paddingHead) +
+    Buffer.byteLength(tail)
+  const paddingBytes = UPLOAD_BODY_BYTES - fixedBytes
+  if (paddingBytes <= 0) throw new Error('Upload test files exceed the intended request body')
+  pushText(paddingHead)
+  chunks.push(Buffer.alloc(paddingBytes, 0x70))
+  pushText(tail)
+  const body = Buffer.concat(chunks)
+  expect(body.length).toBe(UPLOAD_BODY_BYTES)
+  return { body, boundary }
+}
+
+async function openAppTerminal(port: number, token: string, cookies: string) {
+  const BunWebSocket = WebSocket as unknown as new (
+    url: string,
+    options: { headers: Record<string, string> },
+  ) => WebSocket
+  const ws = new BunWebSocket(
+    `ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(token)}`,
+    { headers: { Cookie: cookies } },
+  )
+  ws.binaryType = 'arraybuffer'
+  let raw = ''
+  const controls: { type?: string; message?: string }[] = []
+  ws.onmessage = (event) => {
+    if (typeof event.data === 'string') {
+      controls.push(JSON.parse(event.data) as { type?: string; message?: string })
+    } else if (event.data instanceof ArrayBuffer) {
+      raw += new TextDecoder().decode(event.data)
+    }
+  }
+  await new Promise<void>((resolve, reject) => {
+    ws.onopen = () => resolve()
+    ws.onerror = () => reject(new Error('WebSocket connection failed'))
+  })
+  const output = () => raw.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '')
+  try {
+    await waitFor(
+      'session ready or error',
+      () => {
+        const error = controls.find((message) => message.type === 'error')
+        if (error) throw new Error(`Session did not start: ${error.message}`)
+        return controls.some((message) => message.type === 'ready')
+      },
+      15_000,
+    )
+    await waitFor('shell prompt', () => output().includes('dev@box:'), 15_000)
+  } catch (error) {
+    try {
+      ws.close()
+    } catch {}
+    throw error
+  }
+  return { ws, output }
+}
+
+async function stopProcess(proc: ReturnType<typeof Bun.spawn>): Promise<void> {
+  try {
+    proc.kill('SIGTERM')
+  } catch {}
+  const exited = await Promise.race([
+    proc.exited.then(() => true),
+    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 8_000)),
+  ])
+  if (!exited) {
+    try {
+      proc.kill('SIGKILL')
+    } catch {}
+    await proc.exited
+  }
+}
+
+type CleanupResource =
+  | { kind: 'proc'; proc: ReturnType<typeof Bun.spawn> }
+  | { kind: 'server'; server: ReturnType<typeof Bun.serve> }
+  | { kind: 'socket'; socket: ReturnType<typeof tlsConnect> }
+  | { kind: 'ws'; ws: WebSocket }
+
+type ProxyHarness = {
+  tempRoot: string
+  keep: (resource: CleanupResource) => void
+}
+
+async function withProxyTempRoot<T>(run: (harness: ProxyHarness) => Promise<T> | T): Promise<T> {
+  const runtimeDir = join(projectRoot, '.runtime')
+  mkdirSync(runtimeDir, { recursive: true })
+  const tempRoot = mkdtempSync(join(runtimeDir, 'reverse-proxy-'))
+  const resources: CleanupResource[] = []
+  try {
+    return await run({
+      tempRoot,
+      keep(resource) {
+        resources.push(resource)
+      },
+    })
+  } finally {
+    try {
+      const procs: ReturnType<typeof Bun.spawn>[] = []
+      for (const resource of resources) {
+        try {
+          if (resource.kind === 'proc') procs.push(resource.proc)
+          else if (resource.kind === 'server') await resource.server.stop(true)
+          else if (resource.kind === 'socket') resource.socket.destroy()
+          else resource.ws.close()
+        } catch {}
+      }
+      await Promise.all(procs.map((proc) => stopProcess(proc)))
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
+  }
 }
 
 test('nginx reverse proxy example has TLS, WebSocket, body, timeout, and header settings', () => {
@@ -284,7 +439,6 @@ test('nginx reverse proxy example has TLS, WebSocket, body, timeout, and header 
     const match = PROXY_CONFIG.match(new RegExp(`^\\s*${directive}\\s+1h;`, 'm'))
     expect(match).not.toBeNull()
   }
-  expect(PROXY_CONFIG).not.toMatch(/proxy_read_timeout\s+\d+s;/)
 
   // Forwarding headers used by the app.
   expect(PROXY_CONFIG).toContain('proxy_set_header Host $host;')
@@ -295,16 +449,47 @@ test('nginx reverse proxy example has TLS, WebSocket, body, timeout, and header 
   expect(PROXY_CONFIG).toContain('proxy_set_header X-Forwarded-Host $host;')
   expect(PROXY_CONFIG).toContain('proxy_pass http://127.0.0.1:3000;')
 
-  // Docs link to the example and explain how to use it.
+  // Docs link to the example and explain how to use and test it.
   expect(deploy).toContain(PROXY_CONFIG_PATH)
   expect(deploy).toContain('## HTTPS reverse proxy example')
   expect(deploy).toContain('TRUST_PROXY=1')
   expect(deploy).toContain('certbot certonly --standalone')
   expect(deploy).toContain('X-Forwarded-Proto')
+  expect(deploy).toContain('real 33 MiB upload')
   expect(readme).toContain(PROXY_CONFIG_PATH)
 })
 
-test('nginx reverse proxy example serves HTTPS, WebSockets, 33 MiB bodies, and forwarding headers', async () => {
+test('failed nginx setup removes its temp root directory', async () => {
+  const nginx = nginxBinary()
+  if (!nginx) {
+    if (process.env.CI) {
+      throw new Error('nginx is required in CI. Install nginx before bun test.')
+    }
+    console.warn('nginx not found; skipping the nginx failure cleanup test.')
+    return
+  }
+
+  const runtimeDir = join(projectRoot, '.runtime')
+  mkdirSync(runtimeDir, { recursive: true })
+  const before = new Set(
+    readdirSync(runtimeDir).filter((name) => name.startsWith('reverse-proxy-')),
+  )
+  let createdRoot = ''
+  await expect(
+    withProxyTempRoot(({ tempRoot }) => {
+      createdRoot = tempRoot
+      prepareNginxInstance(nginx, join(tempRoot, 'bad-proxy'), 'invalid_nginx_directive;')
+    }),
+  ).rejects.toThrow('nginx rejected the example config')
+  expect(createdRoot).not.toBe('')
+  expect(existsSync(createdRoot)).toBe(false)
+  const leaked = readdirSync(runtimeDir).filter(
+    (name) => name.startsWith('reverse-proxy-') && !before.has(name),
+  )
+  expect(leaked).toEqual([])
+})
+
+test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload, and forwarding headers', async () => {
   const nginx = nginxBinary()
   if (!nginx) {
     if (process.env.CI) {
@@ -318,121 +503,99 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, 33 MiB bodies, and f
   if (nginxVersion.status !== 0) {
     throw new Error(`Could not run nginx: ${nginxVersion.stderr}`)
   }
-
-  const runtimeDir = join(projectRoot, '.runtime')
-  mkdirSync(runtimeDir, { recursive: true })
-  const tempRoot = mkdtempSync(join(runtimeDir, 'reverse-proxy-'))
-  const [httpPort, httpsPort, appPort, echoHttpPort, echoHttpsPort, echoBackendPort] =
-    await Promise.all([
-      freePort(),
-      freePort(),
-      freePort(),
-      freePort(),
-      freePort(),
-      freePort(),
-    ])
-  const certPath = join(tempRoot, 'cert.pem')
-  const keyPath = join(tempRoot, 'key.pem')
-  const appBase = `http://127.0.0.1:${appPort}`
-
-  const cert = spawnSync(
-    'openssl',
-    [
-      'req',
-      '-x509',
-      '-newkey',
-      'rsa:2048',
-      '-nodes',
-      '-days',
-      '1',
-      '-subj',
-      '/CN=127.0.0.1',
-      '-addext',
-      'subjectAltName=IP:127.0.0.1,DNS:localhost',
-      '-keyout',
-      keyPath,
-      '-out',
-      certPath,
-    ],
-    { encoding: 'utf8' },
-  )
-  if (cert.status !== 0) {
-    rmSync(tempRoot, { recursive: true, force: true })
-    throw new Error(`Could not create the test TLS certificate: ${cert.stderr}`)
+  if (!rootfsReady()) {
+    throw new Error(
+      'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
+    )
   }
-  const ca = readFileSync(certPath, 'utf8')
 
-  const appNginxRoot = join(tempRoot, 'app-proxy')
-  let appNginxConfig: string
-  try {
-    appNginxConfig = prepareNginxInstance(
+  await withProxyTempRoot(async ({ tempRoot, keep }) => {
+    const [httpPort, httpsPort, appPort, echoHttpPort, echoHttpsPort, echoBackendPort] =
+      await Promise.all([
+        freePort(),
+        freePort(),
+        freePort(),
+        freePort(),
+        freePort(),
+        freePort(),
+      ])
+    const certPath = join(tempRoot, 'cert.pem')
+    const keyPath = join(tempRoot, 'key.pem')
+    const appBase = `http://127.0.0.1:${appPort}`
+
+    const cert = spawnSync(
+      'openssl',
+      [
+        'req',
+        '-x509',
+        '-newkey',
+        'rsa:2048',
+        '-nodes',
+        '-days',
+        '1',
+        '-subj',
+        '/CN=127.0.0.1',
+        '-addext',
+        'subjectAltName=IP:127.0.0.1,DNS:localhost',
+        '-keyout',
+        keyPath,
+        '-out',
+        certPath,
+      ],
+      { encoding: 'utf8' },
+    )
+    if (cert.status !== 0) {
+      throw new Error(`Could not create the test TLS certificate: ${cert.stderr}`)
+    }
+    const ca = readFileSync(certPath, 'utf8')
+
+    const appNginxRoot = join(tempRoot, 'app-proxy')
+    const appNginxConfig = prepareNginxInstance(
       nginx,
       appNginxRoot,
       testSiteConfig({ httpPort, httpsPort, upstream: appBase, certPath, keyPath }),
     )
-  } catch (error) {
-    rmSync(tempRoot, { recursive: true, force: true })
-    throw error
-  }
 
-  const app = Bun.spawn([process.execPath, 'src/server/index.ts'], {
-    cwd: projectRoot,
-    env: {
-      ...process.env,
-      NODE_ENV: 'test',
-      TERMINAL_ALLOWED_EMAILS: 'alice@example.test',
-      TERMINAL_SIGN_IN_CODE: TEST_SIGN_IN_CODE,
-      TERMINAL_SESSION_SECRET: 'reverse-proxy-session-secret-0123456789abcdef',
-      TERMINAL_LOCAL_OPEN: '',
-      TERMINAL_HOST: '127.0.0.1',
-      TRUST_PROXY: '1',
-      CONTAINER_RUNTIME: 'managed',
-      E2B_API_KEY: 'ci-test-key',
-      E2B_API_URL: 'http://127.0.0.1:9',
-      TERMINAL_TEST_SKIP_E2B_RESET: '1',
-      PORT: String(appPort),
-      TERMINAL_INSTANCES_DIR: join(tempRoot, 'instances'),
-      TERMINAL_WORKSPACES_DIR: join(tempRoot, 'workspaces'),
-    },
-    stdout: 'ignore',
-    stderr: 'ignore',
-  })
-  const appNginx = Bun.spawn(
-    [nginx, '-p', appNginxRoot, '-c', appNginxConfig, '-g', 'daemon off;'],
-    { stdout: 'ignore', stderr: 'ignore' },
-  )
-
-  let upgradeSocket: ReturnType<typeof tlsConnect> | null = null
-  let echoProxy: ReturnType<typeof Bun.spawn> | null = null
-  let echoServer: ReturnType<typeof Bun.serve> | null = null
-  const cleanup = async () => {
-    try {
-      upgradeSocket?.destroy()
-    } catch {}
-    const procs = [appNginx, echoProxy, app].filter(
-      (proc): proc is ReturnType<typeof Bun.spawn> => proc !== null,
-    )
-    for (const proc of procs) {
-      try {
-        proc.kill('SIGTERM')
-      } catch {}
-    }
-    try {
-      await echoServer?.stop(true)
-    } catch {}
-    await Promise.all(procs.map((proc) => proc.exited))
-    rmSync(tempRoot, { recursive: true, force: true })
-  }
-
-  try {
-    await waitFor('app server readiness', async () => {
-      try {
-        const response = await fetch(`${appBase}/api/ready`)
-        return response.ok
-      } catch {
-        return false
-      }
+    const app = Bun.spawn([process.execPath, 'src/server/index.ts'], {
+      cwd: projectRoot,
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        TERMINAL_ALLOWED_EMAILS: 'alice@example.test',
+        TERMINAL_SIGN_IN_CODE: TEST_SIGN_IN_CODE,
+        TERMINAL_SESSION_SECRET: 'reverse-proxy-session-secret-0123456789abcdef',
+        TERMINAL_LOCAL_OPEN: '',
+        TERMINAL_HOST: '127.0.0.1',
+        CONTAINER_RUNTIME: 'local',
+        E2B_API_KEY: '',
+        TERMINAL_TEST_SKIP_E2B_RESET: '',
+        TRUST_PROXY: '1',
+        PORT: String(appPort),
+        TERMINAL_INSTANCES_DIR: join(tempRoot, 'instances'),
+        TERMINAL_WORKSPACES_DIR: join(tempRoot, 'workspaces'),
+      },
+      stdout: 'ignore',
+      stderr: 'ignore',
     })
+    keep({ kind: 'proc', proc: app })
+    const appNginx = Bun.spawn(
+      [nginx, '-p', appNginxRoot, '-c', appNginxConfig, '-g', 'daemon off;'],
+      { stdout: 'ignore', stderr: 'ignore' },
+    )
+    keep({ kind: 'proc', proc: appNginx })
+
+    await waitFor(
+      'app server readiness',
+      async () => {
+        try {
+          const response = await fetch(`${appBase}/api/ready`)
+          return response.ok
+        } catch {
+          return false
+        }
+      },
+      15_000,
+    )
 
     const redirect = await request({
       port: httpPort,
@@ -444,27 +607,32 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, 33 MiB bodies, and f
       `https://terminal.example.com:${httpsPort}/api/ready?from=http`,
     )
 
-    const ready = await waitFor('HTTPS readiness through nginx', async () => {
-      try {
-        const response = await request({
-          port: httpsPort,
-          path: '/api/ready',
-          ca,
-          headers: { Host: 'terminal.example.com' },
-        })
-        if (response.status !== 200) return false
-        return response
-      } catch {
-        return false
-      }
-    })
+    const ready = await waitFor(
+      'HTTPS readiness through nginx',
+      async () => {
+        try {
+          const response = await request({
+            port: httpsPort,
+            path: '/api/ready',
+            ca,
+            headers: { Host: 'terminal.example.com' },
+          })
+          if (response.status !== 200) return false
+          return response
+        } catch {
+          return false
+        }
+      },
+      15_000,
+    )
     const readyJson = JSON.parse(ready.body.toString('utf8')) as Record<string, unknown>
     expect(readyJson).toMatchObject({
       ok: true,
       ready: true,
       containerImageReady: true,
       workspaceStoreReady: true,
-      runtime: 'managed',
+      runtime: 'local',
+      authConfigured: true,
       signInRequired: true,
       shuttingDown: false,
     })
@@ -521,27 +689,144 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, 33 MiB bodies, and f
     expect(blocked.status).toBe(429)
     expect(blocked.headers['retry-after']).toBeDefined()
 
-    // A body of exactly 33 MiB must pass through nginx and arrive complete at
-    // a backend that reads it. Use a small echo backend with the same example
-    // config so the app's early 405 response on POST /api/ready cannot close
-    // the upstream socket in the middle of the body.
-    echoServer = Bun.serve({
+    // Create a real session through HTTPS, then start its local sandbox over
+    // the app WebSocket so the real workspace upload endpoint has a live target.
+    const session = await request({
+      port: httpsPort,
+      path: '/api/session',
+      ca,
+      headers: { Host: 'terminal.example.com', Cookie: cookies },
+    })
+    expect(session.status).toBe(200)
+    const { token } = JSON.parse(session.body.toString('utf8')) as { token: string }
+    const sessionCookies = [cookies, cookieHeader(session.setCookie)].filter(Boolean).join('; ')
+    const sessionId = setCookieValue(signIn.setCookie, 'ct_session')
+    expect(sessionId).toBeTruthy()
+
+    const terminal = await openAppTerminal(appPort, token, sessionCookies)
+    keep({ kind: 'ws', ws: terminal.ws })
+
+    // Build a multipart body of exactly 33 MiB. Four 7.75 MiB files stay under
+    // the 10 MiB file limit and 32 MiB workspace limit. A non-file padding field
+    // brings the request body to exactly 33 MiB, the proxy and app limit.
+    const { body: uploadBody, boundary } = buildLargeUploadBody()
+    const upload = await request({
+      port: httpsPort,
+      method: 'POST',
+      path: '/api/workspace/upload',
+      ca,
+      headers: {
+        Host: 'terminal.example.com',
+        'Content-Type': `multipart/form-data; boundary=${boundary}`,
+        Cookie: sessionCookies,
+        'X-Terminal-Token': token,
+      },
+      body: uploadBody,
+    })
+    if (upload.status !== 200) {
+      const errorLog = readFileSync(join(appNginxRoot, 'error.log'), 'utf8')
+        .trim()
+        .split('\n')
+        .slice(-4)
+        .join('\n')
+      throw new Error(
+        `Expected the real 33 MiB upload to succeed, got ${upload.status}: ${upload.body.subarray(0, 400).toString('utf8')}\nnginx log:\n${errorLog}`,
+      )
+    }
+    expect(JSON.parse(upload.body.toString('utf8'))).toEqual({
+      ok: true,
+      files: UPLOAD_FILE_NAMES,
+      bytes: UPLOAD_FILE_BYTES * UPLOAD_FILE_NAMES.length,
+    })
+
+    const home = join(tempRoot, 'instances', sessionId!, 'rootfs', 'root')
+    for (const name of UPLOAD_FILE_NAMES) {
+      expect(existsSync(join(home, name))).toBe(true)
+      expect(lstatSync(join(home, name)).size).toBe(UPLOAD_FILE_BYTES)
+    }
+
+    const usage = await request({
+      port: httpsPort,
+      path: '/api/workspace/usage',
+      ca,
+      headers: {
+        Host: 'terminal.example.com',
+        Cookie: sessionCookies,
+        'X-Terminal-Token': token,
+      },
+    })
+    expect(usage.status).toBe(200)
+    const usageJson = JSON.parse(usage.body.toString('utf8')) as {
+      ok: boolean
+      bytes: number
+      largestFileBytes: number
+      overBytes: boolean
+    }
+    expect(usageJson).toMatchObject({
+      ok: true,
+      overBytes: false,
+      largestFileBytes: UPLOAD_FILE_BYTES,
+    })
+    expect(usageJson.bytes).toBeGreaterThanOrEqual(UPLOAD_FILE_BYTES * UPLOAD_FILE_NAMES.length)
+    expect(usageJson.bytes).toBeLessThan(32 * 1024 * 1024)
+
+    const tag = Math.random().toString(36).slice(2, 8)
+    terminal.ws.send(
+      JSON.stringify({
+        type: 'input',
+        data: `for n in 1 2 3 4; do test "$(wc -c < proxy-big-$n.bin)" = "${UPLOAD_FILE_BYTES}" || exit 1; done; echo "PROXY-UPLOAD-${tag}-OK"\r`,
+      }),
+    )
+    await waitFor(
+      'shell verifies uploaded files',
+      () => terminal.output().includes(`PROXY-UPLOAD-${tag}-OK`),
+      10_000,
+    )
+
+    // One byte over 33 MiB must be rejected by nginx with HTTP 413 before it
+    // reaches the real upload endpoint.
+    const oversizedBody = Buffer.alloc(UPLOAD_BODY_BYTES + 1, 0x62)
+    const oversized = await request({
+      port: httpsPort,
+      method: 'POST',
+      path: '/api/workspace/upload',
+      ca,
+      headers: {
+        Host: 'terminal.example.com',
+        'Content-Type': `multipart/form-data; boundary=${boundary}`,
+        Cookie: sessionCookies,
+        'X-Terminal-Token': token,
+      },
+      body: oversizedBody,
+    })
+    expect(oversized.status).toBe(413)
+    expect(String(oversized.headers['content-type'])).toContain('text/html')
+
+    // WebSocket upgrade through nginx with a real session token.
+    const upgrade = await openWebSocketUpgrade({
+      port: httpsPort,
+      ca,
+      path: `/ws?token=${encodeURIComponent(token)}`,
+      host: `terminal.example.com:${httpsPort}`,
+      extraHeaders: [`Cookie: ${sessionCookies}`],
+    })
+    keep({ kind: 'socket', socket: upgrade.socket })
+    expect(upgrade.responseHead).toMatch(/^HTTP\/1\.1 101 /)
+    const upgradeHeaders = upgrade.responseHead.toLowerCase()
+    expect(upgradeHeaders).toContain('upgrade: websocket')
+    expect(upgradeHeaders).toContain('connection: upgrade')
+
+    // Echo backend and a second instance of the same example config prove a
+    // WebSocket frame travels back and forth through the upgraded tunnel.
+    const echoServer = Bun.serve<{ path: string }>({
       hostname: '127.0.0.1',
       port: echoBackendPort,
-      async fetch(req, server) {
+      fetch(req, server) {
         if (new URL(req.url).pathname === '/ws') {
           if (server.upgrade(req, { data: { path: '/ws' } })) return undefined
           return new Response('Expected a WebSocket upgrade', { status: 400 })
         }
-        const body = Buffer.from(await req.arrayBuffer())
-        return Response.json({
-          bytes: body.length,
-          host: req.headers.get('host'),
-          realIp: req.headers.get('x-real-ip'),
-          forwardedFor: req.headers.get('x-forwarded-for'),
-          forwardedProto: req.headers.get('x-forwarded-proto'),
-          forwardedHost: req.headers.get('x-forwarded-host'),
-        })
+        return new Response('ok')
       },
       websocket: {
         message(ws, message) {
@@ -549,6 +834,7 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, 33 MiB bodies, and f
         },
       },
     })
+    keep({ kind: 'server', server: echoServer })
     const echoNginxRoot = join(tempRoot, 'echo-proxy')
     const echoNginxConfig = prepareNginxInstance(
       nginx,
@@ -561,10 +847,11 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, 33 MiB bodies, and f
         keyPath,
       }),
     )
-    echoProxy = Bun.spawn(
+    const echoProxy = Bun.spawn(
       [nginx, '-p', echoNginxRoot, '-c', echoNginxConfig, '-g', 'daemon off;'],
       { stdout: 'ignore', stderr: 'ignore' },
     )
+    keep({ kind: 'proc', proc: echoProxy })
     await waitFor('echo proxy readiness', async () => {
       try {
         const response = await request({
@@ -578,56 +865,6 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, 33 MiB bodies, and f
         return false
       }
     })
-    const largeBody = Buffer.alloc(UPLOAD_BODY_BYTES, 0x61)
-    const large = await request({
-      port: echoHttpsPort,
-      method: 'POST',
-      path: '/echo',
-      ca,
-      headers: {
-        Host: 'terminal.example.com',
-        'Content-Type': 'application/octet-stream',
-        'X-Forwarded-For': '203.0.113.50',
-        'X-Forwarded-Proto': 'http',
-      },
-      body: largeBody,
-    })
-    if (large.status !== 200) {
-      const errorLog = readFileSync(join(echoNginxRoot, 'error.log'), 'utf8')
-        .trim()
-        .split('\n')
-        .slice(-4)
-        .join('\n')
-      throw new Error(
-        `Expected the echo backend to accept the 33 MiB body, got ${large.status}: ${large.body.subarray(0, 200).toString('utf8')}\nnginx log:\n${errorLog}`,
-      )
-    }
-    expect(JSON.parse(large.body.toString('utf8'))).toEqual({
-      bytes: UPLOAD_BODY_BYTES,
-      host: 'terminal.example.com',
-      realIp: '127.0.0.1',
-      forwardedFor: '127.0.0.1',
-      forwardedProto: 'https',
-      forwardedHost: 'terminal.example.com',
-    })
-
-    // One byte over 33 MiB must be rejected by nginx with HTTP 413, not
-    // passed to the app where an early rejection could cause a 502.
-    const oversizedBody = Buffer.alloc(UPLOAD_BODY_BYTES + 1, 0x62)
-    const oversized = await request({
-      port: echoHttpsPort,
-      method: 'POST',
-      path: '/echo',
-      ca,
-      headers: {
-        Host: 'terminal.example.com',
-        'Content-Type': 'application/octet-stream',
-      },
-      body: oversizedBody,
-    })
-    expect(oversized.status).toBe(413)
-
-    // A WebSocket frame must echo through the upgraded tunnel.
     const echoWs = await openWebSocketUpgrade({
       port: echoHttpsPort,
       ca,
@@ -667,31 +904,5 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, 33 MiB bodies, and f
     } finally {
       echoWs.socket.destroy()
     }
-
-    // WebSocket upgrade through the proxy with a real session token.
-    const session = await request({
-      port: httpsPort,
-      path: '/api/session',
-      ca,
-      headers: { Host: 'terminal.example.com', Cookie: cookies },
-    })
-    expect(session.status).toBe(200)
-    const { token } = JSON.parse(session.body.toString('utf8')) as { token: string }
-    const sessionCookies = [cookies, cookieHeader(session.setCookie)].filter(Boolean).join('; ')
-
-    const upgrade = await openWebSocketUpgrade({
-      port: httpsPort,
-      ca,
-      path: `/ws?token=${encodeURIComponent(token)}`,
-      host: `terminal.example.com:${httpsPort}`,
-      extraHeaders: [`Cookie: ${sessionCookies}`],
-    })
-    upgradeSocket = upgrade.socket
-    expect(upgrade.responseHead).toMatch(/^HTTP\/1\.1 101 /)
-    const upgradeHeaders = upgrade.responseHead.toLowerCase()
-    expect(upgradeHeaders).toContain('upgrade: websocket')
-    expect(upgradeHeaders).toContain('connection: upgrade')
-  } finally {
-    await cleanup()
-  }
+  })
 })

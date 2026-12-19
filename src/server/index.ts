@@ -50,7 +50,6 @@ import {
 } from './session'
 import {
   TEST_SKIP_E2B_RESET_WARNING,
-  testPauseShutdownMs,
   testSkipE2BReset,
   testThrowOnRequest,
 } from './test-hooks'
@@ -919,8 +918,6 @@ async function shutdown(): Promise<void> {
   shuttingDown = true
   clearInterval(workspaceCleanup)
   clearInterval(rateLimitCleanup)
-  const pauseMs = testPauseShutdownMs()
-  if (pauseMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, pauseMs))
   await manager.shutdown()
   server.stop(true)
   process.exit(manager.shutdownTimedOut ? 1 : 0)

@@ -107,15 +107,6 @@ export function testSkipE2BReset(): boolean {
 export const TEST_SKIP_E2B_RESET_WARNING =
   'WARNING: TERMINAL_TEST_SKIP_E2B_RESET=1 skipped the managed startup E2B sandbox reclamation and template check because NODE_ENV=test. Never set this flag in a deployment.'
 
-/** Pauses graceful shutdown in tests so readiness can be checked during a drain. */
-export function testPauseShutdownMs(): number {
-  if (process.env.NODE_ENV !== 'test') return 0
-  const raw = process.env.TERMINAL_TEST_PAUSE_SHUTDOWN_MS?.trim() ?? ''
-  if (!/^\d+$/.test(raw)) return 0
-  const parsed = Number(raw)
-  return Number.isSafeInteger(parsed) && parsed <= 10_000 ? parsed : 0
-}
-
 /** Throws inside a request for the configured pathname, for error fallback tests. */
 export function testThrowOnRequest(pathname: string): void {
   const target = process.env.TERMINAL_TEST_THROW_REQUEST_PATH?.trim()

@@ -12,7 +12,8 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AuditLog, type AuditEvent } from '../src/server/audit'
-import { projectRoot } from '../src/server/container'
+import { workspaceIdForEmail } from '../src/server/auth'
+import { projectRoot, rootfsReady } from '../src/server/container'
 import { Metrics } from '../src/server/metrics'
 import type {
   ContainerRuntime,
@@ -27,7 +28,14 @@ import {
   testSkipE2BReset,
 } from '../src/server/test-hooks'
 import { pruneWorkspaces } from '../src/server/workspace'
-import { authTestEnv, signIn, TEST_SIGN_IN_CODE } from './test-helpers'
+import {
+  absorbCookies,
+  authTestEnv,
+  cookieHeader,
+  signIn,
+  TEST_SIGN_IN_CODE,
+  type CookieJar,
+} from './test-helpers'
 
 setDefaultTimeout(20_000)
 
@@ -667,29 +675,128 @@ test('readiness fails in managed mode when sign-in is not configured', async () 
 })
 
 test('readiness returns 503 during graceful shutdown while liveness stays 200', async () => {
+  if (!rootfsReady()) {
+    throw new Error(
+      'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
+    )
+  }
   const server = await startTestServer('observability-ready-shutdown-', {
-    CONTAINER_RUNTIME: 'managed',
-    E2B_API_KEY: 'ci-test-key',
-    E2B_API_URL: 'http://127.0.0.1:9',
-    NODE_ENV: 'test',
-    TERMINAL_TEST_SKIP_E2B_RESET: '1',
-    TERMINAL_TEST_PAUSE_SHUTDOWN_MS: '3000',
+    CONTAINER_RUNTIME: 'local',
   })
+  let socket: WebSocket | null = null
+  let releaseUpload: () => void = () => {}
   try {
     const before = await fetch(`${server.base}/api/ready`)
     expect(before.status).toBe(200)
     expect(await before.json()).toMatchObject({ ready: true, shuttingDown: false })
 
-    server.proc.kill('SIGTERM')
-    const during = await waitFor('readiness to fail during shutdown', async () => {
-      try {
-        const response = await fetch(`${server.base}/api/ready`)
-        if (response.status !== 503) return false
-        return response
-      } catch {
-        return false
-      }
+    const jar: CookieJar = new Map()
+    expect((await signIn(server.base, jar)).status).toBe(200)
+    const session = await fetch(`${server.base}/api/session`, {
+      headers: { Cookie: cookieHeader(jar) },
     })
+    expect(session.status).toBe(200)
+    absorbCookies(session, jar)
+    const { token } = (await session.json()) as { token: string }
+
+    const BunWebSocket = WebSocket as unknown as new (
+      url: string,
+      options: { headers: Record<string, string> },
+    ) => WebSocket
+    socket = new BunWebSocket(
+      `${server.base.replace('http://', 'ws://')}/ws?token=${encodeURIComponent(token)}`,
+      { headers: { Cookie: cookieHeader(jar) } },
+    )
+    socket.binaryType = 'arraybuffer'
+    const controls: { type?: string; message?: string }[] = []
+    let raw = ''
+    let output = ''
+    socket.onmessage = (event) => {
+      if (typeof event.data === 'string') {
+        controls.push(JSON.parse(event.data) as { type?: string; message?: string })
+      } else if (event.data instanceof ArrayBuffer) {
+        raw += new TextDecoder().decode(event.data)
+        output = raw.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '')
+      }
+    }
+    await new Promise<void>((resolve, reject) => {
+      socket!.onopen = () => resolve()
+      socket!.onerror = () => reject(new Error('WebSocket connection failed'))
+    })
+    await waitFor(
+      'live session ready',
+      () => {
+        const error = controls.find((message) => message.type === 'error')
+        if (error) throw new Error(`Session did not start: ${error.message}`)
+        return controls.some((message) => message.type === 'ready')
+      },
+      15_000,
+    )
+    await waitFor('shell prompt', () => output.includes('dev@box:'), 15_000)
+
+    // Hold a real upload open. The upload holds the workspace lock, so graceful
+    // shutdown stays in its drain state until the upload finishes.
+    const uploadHeaders = {
+      Cookie: cookieHeader(jar),
+      'X-Terminal-Token': token,
+    }
+    const boundary = '----shutdown-lock'
+    const encoder = new TextEncoder()
+    const head = encoder.encode(
+      `--${boundary}\r\n` +
+        'Content-Disposition: form-data; name="files"; filename="hold.txt"\r\n' +
+        'Content-Type: text/plain\r\n\r\n',
+    )
+    const bytes = encoder.encode('shutdown lock\n')
+    const tail = encoder.encode(`\r\n--${boundary}--\r\n`)
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    releaseUpload = release
+    const body = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        controller.enqueue(head)
+        controller.enqueue(bytes.subarray(0, 4))
+        await gate
+        controller.enqueue(bytes.subarray(4))
+        controller.enqueue(tail)
+        controller.close()
+      },
+    })
+    const upload = fetch(`${server.base}/api/workspace/upload`, {
+      method: 'POST',
+      headers: {
+        ...uploadHeaders,
+        'Content-Type': `multipart/form-data; boundary=${boundary}`,
+        'Content-Length': String(head.length + bytes.length + tail.length),
+      },
+      body,
+      duplex: 'half',
+    } as RequestInit)
+    void upload.catch(() => {})
+
+    const lockPath = join(
+      server.workspacesDir,
+      '.locks',
+      `${encodeURIComponent(workspaceIdForEmail('alice@example.test'))}.lock`,
+    )
+    await waitFor('upload to hold the workspace lock', () => existsSync(lockPath), 10_000)
+
+    server.proc.kill('SIGTERM')
+    const during = await waitFor(
+      'readiness to fail during shutdown',
+      async () => {
+        try {
+          const response = await fetch(`${server.base}/api/ready`)
+          if (response.status !== 503) return false
+          return response
+        } catch {
+          return false
+        }
+      },
+      10_000,
+    )
     expect(await during.json()).toMatchObject({
       ok: false,
       ready: false,
@@ -699,7 +806,23 @@ test('readiness returns 503 during graceful shutdown while liveness stays 200', 
     const health = await fetch(`${server.base}/api/health`)
     expect(health.status).toBe(200)
     expect(await health.json()).toMatchObject({ ok: true })
+
+    releaseUpload()
+    const uploadResponse = await upload
+    expect(uploadResponse.status).toBe(200)
+    await uploadResponse.arrayBuffer()
+
+    const exited = await Promise.race([
+      server.proc.exited.then(() => true),
+      sleep(10_000).then(() => false),
+    ])
+    expect(exited).toBe(true)
+    expect(server.proc.exitCode).toBe(0)
   } finally {
+    releaseUpload()
+    try {
+      socket?.close()
+    } catch {}
     await server.stop()
   }
 })
@@ -810,12 +933,15 @@ async function startTestServer(
 ): Promise<{
   base: string
   proc: ReturnType<typeof Bun.spawn>
+  tempRoot: string
+  workspacesDir: string
   stop: () => Promise<void>
   stderr: Promise<string>
 }> {
   const port = await freePort()
   const tempRoot = mkdtempSync(join(projectRoot, '.runtime', prefix))
   const base = `http://127.0.0.1:${port}`
+  const workspacesDir = join(tempRoot, 'workspaces')
   const proc = Bun.spawn([process.execPath, 'src/server/index.ts'], {
     cwd: projectRoot,
     env: {
@@ -824,7 +950,7 @@ async function startTestServer(
       ...envOverrides,
       PORT: String(port),
       TERMINAL_INSTANCES_DIR: join(tempRoot, 'instances'),
-      TERMINAL_WORKSPACES_DIR: join(tempRoot, 'workspaces'),
+      TERMINAL_WORKSPACES_DIR: workspacesDir,
     },
     stdout: 'ignore',
     stderr: 'pipe',
@@ -854,7 +980,7 @@ async function startTestServer(
     await stop()
     throw error
   }
-  return { base, proc, stop, stderr }
+  return { base, proc, tempRoot, workspacesDir, stop, stderr }
 }
 
 async function freePort(): Promise<number> {

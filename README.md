@@ -75,7 +75,12 @@ the fallback CPU watchdog. The sandbox-memory test checks process-tree memory
 accounting, sandbox tmpfs accounting and the fallback memory watchdog. The
 observability
 test checks session and limit-stop audit events and counters, prune-removal
-events and counters, and HTTP sign-in failure logs and metrics.
+events and counters, HTTP sign-in failure logs and metrics, and readiness
+during graceful shutdown. The reverse proxy test runs the nginx HTTPS example
+with a local sandbox and checks TLS, WebSocket upgrade and frames, a real
+33 MiB upload through the workspace upload endpoint, and nginx's 413 limit.
+It needs nginx and the local container image, and is skipped outside CI when
+nginx is missing.
 
 `bun run dev` runs `scripts/setup-rootfs.sh` first. It downloads a small Alpine
 Linux root filesystem (about 3 MB), installs Python 3, Node.js and npm with

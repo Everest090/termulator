@@ -174,8 +174,19 @@ Without `E2B_TEMPLATE`, the tests use E2B's default `base` template. To check a
 custom template, set the `E2B_TEMPLATE` secret to `coding-terminal:v1` (after
 `bun run e2b:template` builds it in the same project) and start the workflow by
 hand in GitHub. A local run without `E2B_TEMPLATE` uses only the default
-template.
-The container job also checks the backup restore flow.
+template. The workflow also builds the production image, starts it in
+production mode with a named volume, and runs a real managed terminal session
+through the browser API. It checks the command output, the saved `/root` file
+and session cleanup. To run the image session check by hand, build the image as
+`coding-terminal:e2b-smoke` and run
+`bun run scripts/e2b-image-smoke.ts coding-terminal:e2b-smoke` with
+`E2B_API_KEY` set.
+
+The container job checks that the production image fails cleanly before
+listening when `E2B_API_KEY` is missing or rejected. CI runs `bun audit` for
+dependency advisories and scans the built image with Trivy for fixable HIGH and
+CRITICAL vulnerabilities. The container job also checks the backup restore
+flow.
 
 Build the image:
 
@@ -387,10 +398,12 @@ down. The response has these fields:
 }
 ```
 
-`/api/health` is a liveness check. It returns HTTP 200 even when
-`E2B_API_KEY` is missing, the workspace store is not writable, or the server
-is shutting down. Use `/api/ready` for readiness and for load balancer health
-checks. The Docker health check uses `/api/ready`.
+`/api/health` is a liveness check. It returns HTTP 200 even when the
+workspace store is not writable or the server is shutting down. In managed
+mode, production startup refuses to listen when `E2B_API_KEY` is missing or
+rejected, so a missing-key `/api/health` response is reachable only with the
+test-only startup skip. Use `/api/ready` for readiness and for load balancer
+health checks. The Docker health check uses `/api/ready`.
 
 In managed mode, `containerImageReady` only checks that `E2B_API_KEY` is not
 empty. The readiness route does not call E2B or check E2B quota, concurrency
@@ -399,10 +412,13 @@ create the folders and replace the files used by saves, locks and shared
 limits. It is `false` when the disk is missing, read-only, or full. Startup
 does call E2B: it reclaims tagged sandboxes, then creates and kills a
 short-lived probe sandbox with the configured template to check the required
-tools, root PTY and sandbox lifetime extension. If the key is present but E2B
-rejects the key, is unreachable, the template is missing, or the template
-check fails, startup fails and the server does not listen. A real session
-remains the check for full session behavior and quota.
+tools, root PTY and sandbox lifetime extension. If `E2B_API_KEY` is missing,
+E2B rejects the key, E2B is unreachable, the template is missing, or the
+template check fails, startup fails with status 1 and the server does not
+listen. A real session remains the check for full session behavior and quota.
+The Dockerfile pins the `oven/bun:1.3.14-alpine` base image by digest and runs
+`apk upgrade` in the runtime stage so the image includes Alpine security
+updates.
 
 **Sign-in configuration:** `GET /api/auth/me` without a cookie should return:
 
@@ -424,7 +440,8 @@ warning about missing sign-in settings, a missing `E2B_API_KEY`, or a missing
 `TERMINAL_TEST_SKIP_E2B_RESET=1` logs:
 `WARNING: TERMINAL_TEST_SKIP_E2B_RESET=1 skipped the managed startup E2B sandbox reclamation and template check because NODE_ENV=test. Never set this flag in a deployment.`
 If startup fails before listening, the log includes the error, such as
-`E2B template check failed for E2B_TEMPLATE "name": ...`.
+`Managed E2B startup check failed: E2B_API_KEY is not set. Set E2B_API_KEY for the managed runtime.`
+or `E2B template check failed for E2B_TEMPLATE "name": ...`.
 
 **Final check:** sign in once, run a terminal command, upload a file, download
 `workspace.zip`, and stop the session. Then check that `/api/ready` returns

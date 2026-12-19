@@ -107,10 +107,15 @@ if (skipManagedStartupE2B) {
 }
 if (!skipManagedStartupE2B) {
   try {
+    if (runtime.name === 'managed' && !runtime.ready()) {
+      throw new Error('E2B_API_KEY is not set. Set E2B_API_KEY for the managed runtime.')
+    }
     await manager.reset()
     await runtime.preflight?.()
   } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error))
+    console.error(
+      `Managed E2B startup check failed: ${error instanceof Error ? error.message : String(error)}`,
+    )
     process.exit(1)
   }
 }

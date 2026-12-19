@@ -25,7 +25,12 @@ import {
 } from '../scripts/build-e2b-template'
 import { TEST_SKIP_E2B_RESET_WARNING } from '../src/server/test-hooks'
 
-type WorkflowStep = { name?: string; run?: string }
+type WorkflowStep = {
+  name?: string
+  run?: string
+  uses?: string
+  with?: Record<string, string>
+}
 type Workflow = { jobs?: Record<string, { steps?: WorkflowStep[] }> }
 
 const SMOKE_STEP = 'Test container startup and health check'
@@ -170,6 +175,18 @@ test('CI container image and runtime paths match the Dockerfile', () => {
   expect(smoke).toContain('coding-terminal:ci')
   expect(restore).toContain('coding-terminal:ci')
 
+  // Every base image uses the same pinned digest, and the runtime stage
+  // upgrades Alpine packages so the image scan has no known fixable HIGH bugs.
+  const baseImages = [
+    ...dockerfile.matchAll(/^FROM oven\/bun:([^\s]+)(?: AS \w+)?$/gm),
+  ].map((match) => match[1])
+  expect(baseImages).toHaveLength(2)
+  for (const image of baseImages) {
+    expect(image).toMatch(/^1\.3\.14-alpine@sha256:[0-9a-f]{64}$/)
+  }
+  expect(new Set(baseImages).size).toBe(1)
+  expect(dockerfile).toContain('apk upgrade --no-cache')
+
   expect(dockerfile).not.toMatch(/^USER bun$/m)
   expect(dockerfile).toContain('COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh')
   expect(dockerfile).toContain('apk add --no-cache su-exec')
@@ -182,6 +199,51 @@ test('CI container image and runtime paths match the Dockerfile', () => {
   expect(dockerfile).toContain('ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]')
   expect(dockerfile).toContain('CMD ["bun", "run", "src/server/index.ts"]')
   expect(dockerfile).toContain('"su-exec", "bun", "bun", "-e"')
+
+  // CI runs a dependency audit, scans the built image, and checks that the
+  // production image fails cleanly with a missing or bad E2B key.
+  const testSteps = Bun.YAML.parse(ci) as {
+    jobs?: Record<string, { steps?: WorkflowStep[] }>
+  }
+  const dependencyScan = testSteps.jobs?.test?.steps?.find(
+    (step) => step.name === 'Scan dependencies for vulnerabilities',
+  )
+  expect(dependencyScan?.run).toBe('bun audit')
+  const imageScan = containerSteps().find(
+    (step) => step.name === 'Scan production image for vulnerabilities',
+  )
+  expect(imageScan?.uses).toBe('aquasecurity/trivy-action@v0.36.0')
+  expect(imageScan?.with).toEqual({
+    'image-ref': 'coding-terminal:ci',
+    format: 'table',
+    'exit-code': '1',
+    'ignore-unfixed': 'true',
+    'vuln-type': 'os,library',
+    severity: 'CRITICAL,HIGH',
+    scanners: 'vuln',
+  })
+  const missingKeyStep = containerSteps().find(
+    (step) => step.name === 'Test production startup fails without an E2B key',
+  )
+  expect(missingKeyStep?.run).toContain('timeout 30 docker run --rm')
+  expect(missingKeyStep?.run).toContain('-e E2B_API_KEY=')
+  expect(missingKeyStep?.run).toContain(
+    "grep -Fq 'Managed E2B startup check failed: E2B_API_KEY is not set.'",
+  )
+  expect(missingKeyStep?.run).toContain("grep -Fq 'Coding terminal server listening'")
+  expect(missingKeyStep?.run).not.toContain('TERMINAL_TEST_SKIP_E2B_RESET=1')
+  const badKeyStep = containerSteps().find(
+    (step) => step.name === 'Test production startup fails with a bad E2B key',
+  )
+  expect(badKeyStep?.run).toContain('timeout 30 docker run --rm')
+  expect(badKeyStep?.run).toContain('--add-host host.docker.internal:host-gateway')
+  expect(badKeyStep?.run).toContain('E2B_API_URL=http://host.docker.internal:18080')
+  expect(badKeyStep?.run).toMatch(/E2B_API_KEY=e2b_0{40}/)
+  expect(badKeyStep?.run).toContain('Managed E2B startup check failed:')
+  expect(badKeyStep?.run).toContain('Invalid API key|Unauthorized|401')
+  expect(badKeyStep?.run).toContain('GET /v2/sandboxes')
+  expect(badKeyStep?.run).not.toContain('TERMINAL_TEST_SKIP_E2B_RESET=1')
+  expect(badKeyStep?.run).not.toContain('ci-test-key')
   expect(existsSync(join(projectRoot, 'src/server/index.ts'))).toBe(true)
   expect(existsSync(join(projectRoot, 'docker-entrypoint.sh'))).toBe(true)
   const entrypoint = readProjectFile('docker-entrypoint.sh')
@@ -664,22 +726,50 @@ test('scheduled E2B smoke workflow runs the real tests with configured secrets',
   const install = steps.find((step) => step.run?.includes('bun install --frozen-lockfile'))
   expect(install).toBeDefined()
 
-  // Secrets stay in the step env, and the run script stops with a clear
+  // Secrets stay in the step env, and each run script stops with a clear
   // message when the key is missing.
-  const runStep = steps.find((step) => step.name === 'Run real E2B tests')
-  expect(runStep).toBeDefined()
-  expect(runStep?.env).toEqual({
-    E2B_API_KEY: '${{ secrets.E2B_API_KEY }}',
-    E2B_TEMPLATE: '${{ secrets.E2B_TEMPLATE }}',
+  const secretSteps = [
+    { name: 'Run real E2B tests', expectedArgs: '[run test:e2b]' },
+    {
+      name: 'Run a real E2B session from the production image',
+      expectedArgs: '[run scripts/e2b-image-smoke.ts coding-terminal:e2b-smoke]',
+    },
+  ] as const
+  const resolvedSecretSteps = secretSteps.map((entry) => {
+    const step = steps.find((candidate) => candidate.name === entry.name)
+    expect(step).toBeDefined()
+    expect(step?.env).toEqual({
+      E2B_API_KEY: '${{ secrets.E2B_API_KEY }}',
+      E2B_TEMPLATE: '${{ secrets.E2B_TEMPLATE }}',
+    })
+    expect(step?.run ?? '').not.toContain('E2B_API_KEY=')
+    return { ...entry, step: step! }
   })
-  const run = runStep?.run ?? ''
-  expect(run).not.toContain('E2B_API_KEY=')
   expect(source).not.toContain('ci-test-key')
 
-  // Run the actual workflow step with a fake bun on PATH. Unset, empty, and
+  const buildImageStep = steps.find(
+    (step) => step.name === 'Build production image for the E2B session test',
+  )
+  expect(buildImageStep?.run).toBe('docker build -t coding-terminal:e2b-smoke .')
+  const imageRun = resolvedSecretSteps[1]!.step.run ?? ''
+  expect(imageRun).toContain('bun run scripts/e2b-image-smoke.ts coding-terminal:e2b-smoke')
+  expect(imageRun).not.toContain('TERMINAL_TEST_SKIP_E2B_RESET')
+
+  const imageSmokeScript = readProjectFile('scripts/e2b-image-smoke.ts')
+  expect(imageSmokeScript).toContain(
+    'E2B_API_KEY is required to run the production image E2B smoke test.',
+  )
+  expect(imageSmokeScript).toContain("'--env'")
+  expect(imageSmokeScript).toContain('NODE_ENV=production')
+  expect(imageSmokeScript).toContain('/root/e2b-image-smoke.txt')
+  expect(imageSmokeScript).toContain('/api/session/end')
+  expect(imageSmokeScript).toContain("['stop', '--time', '30'")
+  expect(imageSmokeScript).not.toContain('TERMINAL_TEST_SKIP_E2B_RESET=1')
+
+  // Run each actual workflow step with a fake bun on PATH. Unset, empty, and
   // whitespace-only keys must stop with the clear message before bun starts.
-  // A dummy key must start `bun run test:e2b`, and E2B_TEMPLATE must reach
-  // that process unchanged when it is set, empty, or unset.
+  // A dummy key must start the expected bun command, and E2B_TEMPLATE must
+  // reach that process unchanged when it is set, empty, or unset.
   const guardDir = mkdtempSync(join(tmpdir(), 'coding-terminal-e2b-guard-'))
   try {
     const binDir = join(guardDir, 'bin')
@@ -696,10 +786,15 @@ test('scheduled E2B smoke workflow runs the real tests with configured secrets',
       ].join('\n'),
     )
     chmodSync(fakeBun, 0o755)
-    const stepPath = join(guardDir, 'run.sh')
-    writeFileSync(stepPath, run)
-    const stepEnv = runStep?.env ?? {}
-    const runStepScript = (secrets: Record<string, string | undefined>) => {
+    const runStepScript = (
+      entry: (typeof resolvedSecretSteps)[number],
+      secrets: Record<string, string | undefined>,
+    ) => {
+      const stepPath = join(
+        guardDir,
+        `${entry.name.replace(/[^a-zA-Z0-9]+/g, '-')}.sh`,
+      )
+      writeFileSync(stepPath, entry.step.run ?? '')
       const env: Record<string, string> = {
         PATH: `${binDir}:${process.env.PATH ?? ''}`,
       }
@@ -709,7 +804,7 @@ test('scheduled E2B smoke workflow runs the real tests with configured secrets',
       }
       // Resolve the parsed step env through its secret expressions so a broken
       // workflow mapping fails here too, not only in the source assertion.
-      for (const [name, expression] of Object.entries(stepEnv)) {
+      for (const [name, expression] of Object.entries(entry.step.env ?? {})) {
         const match = /^\$\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}$/.exec(expression)
         if (!match) {
           throw new Error(`Run step env ${name} is not a repository secret: ${expression}`)
@@ -724,23 +819,28 @@ test('scheduled E2B smoke workflow runs the real tests with configured secrets',
         stderr: result.stderr.toString(),
       }
     }
-    for (const apiKey of [undefined, '', ' \t\n ']) {
-      const result = runStepScript({ E2B_API_KEY: apiKey, E2B_TEMPLATE: 'team-template' })
-      expect(result.exitCode).not.toBe(0)
-      expect(result.stderr).toContain('Repository secret E2B_API_KEY is not set.')
-      expect(result.stdout).not.toContain('FAKE_BUN_')
-    }
-    const templateCases: Array<[Record<string, string>, string]> = [
-      [{ E2B_API_KEY: 'e2b_test_key', E2B_TEMPLATE: 'team-template' }, '[team-template]'],
-      [{ E2B_API_KEY: 'e2b_test_key', E2B_TEMPLATE: '' }, '[]'],
-      [{ E2B_API_KEY: 'e2b_test_key' }, '[<unset>]'],
-    ]
-    for (const [secrets, expectedTemplate] of templateCases) {
-      const result = runStepScript(secrets)
-      expect(result.exitCode).toBe(0)
-      expect(result.stdout).toContain('FAKE_BUN_ARGS=[run test:e2b]')
-      expect(result.stdout).toContain('FAKE_BUN_KEY=[set]')
-      expect(result.stdout).toContain(`FAKE_BUN_TEMPLATE=${expectedTemplate}`)
+    for (const entry of resolvedSecretSteps) {
+      for (const apiKey of [undefined, '', ' \t\n ']) {
+        const result = runStepScript(entry, {
+          E2B_API_KEY: apiKey,
+          E2B_TEMPLATE: 'team-template',
+        })
+        expect(result.exitCode).not.toBe(0)
+        expect(result.stderr).toContain('Repository secret E2B_API_KEY is not set.')
+        expect(result.stdout).not.toContain('FAKE_BUN_')
+      }
+      const templateCases: Array<[Record<string, string>, string]> = [
+        [{ E2B_API_KEY: 'e2b_test_key', E2B_TEMPLATE: 'team-template' }, '[team-template]'],
+        [{ E2B_API_KEY: 'e2b_test_key', E2B_TEMPLATE: '' }, '[]'],
+        [{ E2B_API_KEY: 'e2b_test_key' }, '[<unset>]'],
+      ]
+      for (const [secrets, expectedTemplate] of templateCases) {
+        const result = runStepScript(entry, secrets)
+        expect(result.exitCode).toBe(0)
+        expect(result.stdout).toContain(`FAKE_BUN_ARGS=${entry.expectedArgs}`)
+        expect(result.stdout).toContain('FAKE_BUN_KEY=[set]')
+        expect(result.stdout).toContain(`FAKE_BUN_TEMPLATE=${expectedTemplate}`)
+      }
     }
   } finally {
     rmSync(guardDir, { recursive: true, force: true })

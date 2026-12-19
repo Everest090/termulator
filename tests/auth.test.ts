@@ -580,6 +580,9 @@ test('managed runtime requires sign-in even without auth settings or local open'
   const { base, proc, tempRoot } = await startTestServer({
     CONTAINER_RUNTIME: 'managed',
     E2B_API_KEY: '',
+    // The production image refuses to start without a key. This test checks
+    // sign-in behavior, so it uses the test-only startup skip.
+    TERMINAL_TEST_SKIP_E2B_RESET: '1',
     TERMINAL_ALLOWED_EMAILS: '',
     TERMINAL_SIGN_IN_CODE: '',
     TERMINAL_LOCAL_OPEN: '1',

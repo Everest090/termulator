@@ -364,10 +364,12 @@ test('metrics can require a bearer token', async () => {
   }
 })
 
-test('managed runtime health reports a missing E2B key without failing HTTP', async () => {
+test('managed runtime health reports a missing E2B key without failing HTTP when the test-only skip is active', async () => {
   const { base, stop } = await startTestServer('observability-managed-health-', {
     CONTAINER_RUNTIME: 'managed',
     E2B_API_KEY: '',
+    NODE_ENV: 'test',
+    TERMINAL_TEST_SKIP_E2B_RESET: '1',
   })
   try {
     const healthResponse = await fetch(`${base}/api/health`)
@@ -989,6 +991,102 @@ async function expectMissingTemplateStartupFailure(
     rmSync(tempRoot, { recursive: true, force: true })
   }
 }
+
+async function runManagedStartupFailure(
+  prefix: string,
+  envOverrides: Record<string, string>,
+  e2bFetch?: (req: Request) => Response | Promise<Response>,
+): Promise<{ stderr: string; requests: string[] }> {
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', prefix))
+  const port = await freePort()
+  const requests: string[] = []
+  let fakeE2b: ReturnType<typeof Bun.serve> | null = null
+  if (e2bFetch) {
+    fakeE2b = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(req) {
+        requests.push(`${req.method} ${new URL(req.url).pathname}`)
+        return e2bFetch(req)
+      },
+    })
+  }
+  const proc = Bun.spawn([process.execPath, 'src/server/index.ts'], {
+    cwd: projectRoot,
+    env: {
+      ...process.env,
+      ...authTestEnv(),
+      CONTAINER_RUNTIME: 'managed',
+      ...(fakeE2b
+        ? { E2B_API_URL: `http://127.0.0.1:${fakeE2b.port}` }
+        : {}),
+      ...envOverrides,
+      PORT: String(port),
+      TERMINAL_INSTANCES_DIR: join(tempRoot, 'instances'),
+      TERMINAL_WORKSPACES_DIR: join(tempRoot, 'workspaces'),
+    },
+    stdout: 'ignore',
+    stderr: 'pipe',
+  })
+  try {
+    const result = await Promise.race([
+      proc.exited.then((code) => ({ kind: 'exit' as const, code })),
+      sleep(10_000).then(() => ({ kind: 'timeout' as const })),
+    ])
+    if (result.kind === 'timeout') {
+      proc.kill('SIGKILL')
+      await proc.exited
+      throw new Error(`Managed server did not stop after startup failure (${prefix})`)
+    }
+    expect(result.code).toBe(1)
+    const stderr =
+      proc.stderr instanceof ReadableStream ? await new Response(proc.stderr).text() : ''
+    expect(stderr).not.toContain('Coding terminal server listening')
+    await expect(fetch(`http://127.0.0.1:${port}/api/health`)).rejects.toThrow()
+    return { stderr, requests }
+  } finally {
+    try {
+      proc.kill('SIGKILL')
+    } catch {}
+    await proc.exited
+    if (fakeE2b) await fakeE2b.stop(true)
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
+}
+
+test('managed startup fails before listening when E2B_API_KEY is missing in production', async () => {
+  const { stderr, requests } = await runManagedStartupFailure(
+    'observability-missing-key-',
+    {
+      NODE_ENV: 'production',
+      E2B_API_KEY: '',
+      // Production ignores the test-only skip flag.
+      TERMINAL_TEST_SKIP_E2B_RESET: '1',
+    },
+  )
+  expect(requests).toEqual([])
+  expect(stderr).toContain(
+    'Managed E2B startup check failed: E2B_API_KEY is not set.',
+  )
+  expect(stderr).not.toContain(TEST_SKIP_E2B_RESET_WARNING)
+})
+
+test('managed startup fails before listening with a bad E2B key in production', async () => {
+  const { stderr, requests } = await runManagedStartupFailure(
+    'observability-bad-key-',
+    {
+      NODE_ENV: 'production',
+      E2B_API_KEY: `e2b_${'0'.repeat(40)}`,
+      E2B_TEMPLATE: '',
+      TERMINAL_TEST_SKIP_E2B_RESET: '1',
+    },
+    () => Response.json({ code: 401, message: 'Invalid API key' }, { status: 401 }),
+  )
+  expect(requests).toEqual(['GET /v2/sandboxes'])
+  expect(stderr).toContain('Managed E2B startup check failed:')
+  expect(stderr).toMatch(/Invalid API key|Unauthorized|401/)
+  expect(stderr).not.toContain(TEST_SKIP_E2B_RESET_WARNING)
+})
 
 test('managed startup fails before listening when the template check fails', async () => {
   const stderr = await expectMissingTemplateStartupFailure()

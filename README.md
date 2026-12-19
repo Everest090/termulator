@@ -31,7 +31,11 @@ HTTP 200 with `"ok": true`.
 To deploy with the managed E2B runtime, see [DEPLOY.md](DEPLOY.md). The repo
 includes a production `Dockerfile`, `.dockerignore`, a `render.yaml`
 Blueprint for Render staging, and a tested nginx HTTPS reverse proxy example
-at `deploy/nginx/coding-terminal.conf`.
+at `deploy/nginx/coding-terminal.conf`. The Dockerfile pins the Bun base image
+by digest and upgrades Alpine packages in the runtime stage. CI runs
+`bun audit` for dependency advisories, scans the built image with Trivy for
+fixable HIGH and CRITICAL vulnerabilities, and checks that production startup
+fails cleanly when `E2B_API_KEY` is missing or rejected.
 
 `bun run test` sets up the image if needed and runs every test in `tests/`.
 The E2B tests are skipped unless `E2B_SMOKE=1`. Set `E2B_API_KEY` too so they
@@ -427,7 +431,13 @@ Without `E2B_TEMPLATE`, the tests use E2B's default `base` template. Set the
 `E2B_TEMPLATE` secret to `coding-terminal:v1` (after building it in the same
 project), or to another template name from the same project, to run the
 workflow against that template. Confirm a custom template with a manual
-workflow run in GitHub.
+workflow run in GitHub. The workflow also builds the production image, starts
+it in production mode with a named volume, and runs a real managed terminal
+session through the browser API. It checks the command output, the saved
+`/root` file and session cleanup. To run the image session check by hand,
+build the image as `coding-terminal:e2b-smoke` and run
+`bun run scripts/e2b-image-smoke.ts coding-terminal:e2b-smoke` with
+`E2B_API_KEY` set.
 
 The runtime test creates real E2B sandboxes and checks that outbound network
 access is blocked, file upload and zip download work, a saved workspace
@@ -551,8 +561,11 @@ bind address, sign-in configuration state, whether the workspace store can
 write and replace files (`workspaceStoreReady`), limit values, CPU limits and
 local memory and CPU quota modes (`cgroup` or `per-process`). `/api/health`
 is a liveness check and stays HTTP 200 during graceful shutdown. `/api/ready`
-returns HTTP 200 with `"ready": true` when the server can serve users. It
-returns HTTP 503 with `"ready": false` when the runtime is not ready, the
+returns HTTP 200 with `"ready": true` when the server can serve users. In
+managed mode, production startup refuses to listen when `E2B_API_KEY` is
+missing or rejected, so a missing-key `/api/health` response is reachable only
+with the test-only startup skip. `/api/ready` returns HTTP 503 with
+`"ready": false` when the runtime is not ready, the
 workspace store is not writable, sign-in is required but not configured, or
 the server is shutting down (`shuttingDown: true`). The Docker health check
 uses `/api/ready`.
@@ -674,7 +687,9 @@ skips managed startup reclamation and the template check only when
 `NODE_ENV=test`. The server then logs:
 `WARNING: TERMINAL_TEST_SKIP_E2B_RESET=1 skipped the managed startup E2B sandbox reclamation and template check because NODE_ENV=test. Never set this flag in a deployment.`
 With any other `NODE_ENV` (for example `production`), the flag has no effect
-and both startup checks run. The container smoke test sets `NODE_ENV=test` and
+and both startup checks run. In production, a missing or rejected
+`E2B_API_KEY` stops startup before the server listens. The container smoke
+test sets `NODE_ENV=test` and
 `TERMINAL_TEST_SKIP_E2B_RESET=1` because its fake E2B key cannot pass real E2B
 startup checks. All test-only environment settings live in
 `src/server/test-hooks.ts`. The end-to-end tests use these settings

@@ -345,8 +345,9 @@ methods:
   server listens. The managed backend creates a short-lived probe sandbox from
   the configured template, checks the files API, `/root`, a root PTY and
   sandbox lifetime extension, and checks these required tools: `/bin/sh`,
-  `/bin/bash`, `chmod`, `ln`, `readlink`. Then it kills the probe. A missing
-  template or missing required tool fails startup with a clear error.
+  `/bin/bash`, `chmod`, `ln`, `readlink`, `python3`. Then it kills the probe.
+  A missing template or missing required tool fails startup with a clear
+  error.
 - `savedHomeDir(workspaceId)` — local saved folder for workspace downloads,
   or `null` when no saved copy exists.
 
@@ -392,7 +393,18 @@ instance's sessions. Sign-in and limits apply to both runtime paths.
 the real E2B managed runtime. The server test starts the app in managed mode
 and runs a terminal session over WebSocket. The tests are skipped in normal
 test runs. See [DEPLOY.md](DEPLOY.md) for where to find the key and template.
-Set `E2B_API_KEY` (and optionally `E2B_TEMPLATE`) and run:
+The repo includes a versioned template, `coding-terminal:v1`, defined in
+`scripts/build-e2b-template.ts`. It uses the pinned `python:3.11.6-bookworm`
+image and checks the required tools at build time. Build it with
+`E2B_API_KEY` set and:
+
+```sh
+bun run e2b:template
+```
+
+Set `E2B_TEMPLATE=coding-terminal:v1` for the server and the smoke test, or
+leave it unset to use E2B's default `base` template. Set `E2B_API_KEY` (and
+optionally `E2B_TEMPLATE`) and run:
 
 ```sh
 bun run test:e2b
@@ -403,7 +415,8 @@ can be started by hand. It reads the repository secrets `E2B_API_KEY` and
 optional `E2B_TEMPLATE`. The workflow fails with a clear message when
 `E2B_API_KEY` is absent, empty, or only whitespace; it does not skip the run.
 Without `E2B_TEMPLATE`, the tests use E2B's default `base` template. Set the
-`E2B_TEMPLATE` secret to a template name from the same project to run the
+`E2B_TEMPLATE` secret to `coding-terminal:v1` (after building it in the same
+project), or to another template name from the same project, to run the
 workflow against that template. Confirm a custom template with a manual
 workflow run in GitHub.
 

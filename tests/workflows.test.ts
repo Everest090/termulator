@@ -14,6 +14,15 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { projectRoot } from '../src/server/container'
 import { TEMPLATE_CHECK_REQUIRED_TOOLS } from '../src/server/e2b-runtime'
+import {
+  E2B_TEMPLATE_BASE_IMAGE,
+  E2B_TEMPLATE_CPU_COUNT,
+  E2B_TEMPLATE_MEMORY_MB,
+  E2B_TEMPLATE_NAME,
+  E2B_TEMPLATE_REFERENCE,
+  E2B_TEMPLATE_VERSION,
+  templateToolCheckCommand,
+} from '../scripts/build-e2b-template'
 import { TEST_SKIP_E2B_RESET_WARNING } from '../src/server/test-hooks'
 
 type WorkflowStep = { name?: string; run?: string }
@@ -212,7 +221,31 @@ test('CI health, log, user, lock, and page checks match the Dockerfile and serve
     expect(prose).toContain('TERMINAL_TEST_SKIP_E2B_RESET=1')
     expect(prose).toContain(TEST_SKIP_E2B_RESET_WARNING)
   }
+  // The repo E2B template is pinned, versioned, and checks every required tool
+  // plus curl before the build finishes.
+  expect(E2B_TEMPLATE_NAME).toBe('coding-terminal')
+  expect(E2B_TEMPLATE_VERSION).toBe('v1')
+  expect(E2B_TEMPLATE_REFERENCE).toBe(`${E2B_TEMPLATE_NAME}:${E2B_TEMPLATE_VERSION}`)
+  expect(E2B_TEMPLATE_BASE_IMAGE).toBe('python:3.11.6-bookworm')
+  expect(E2B_TEMPLATE_CPU_COUNT).toBe(2)
+  expect(E2B_TEMPLATE_MEMORY_MB).toBe(512)
+  const templateCheck = templateToolCheckCommand()
+  for (const tool of TEMPLATE_CHECK_REQUIRED_TOOLS) {
+    expect(templateCheck).toContain(tool)
+  }
+  expect(templateCheck).toContain('curl')
+  expect(templateCheck).toContain(E2B_TEMPLATE_REFERENCE)
+  const packageJson = JSON.parse(readProjectFile('package.json')) as {
+    scripts?: Record<string, string>
+  }
+  expect(packageJson.scripts?.['e2b:template']).toBe(
+    'bun run scripts/build-e2b-template.ts',
+  )
   const envExample = readProjectFile('.env.example')
+  for (const doc of [deploy, readme, envExample]) {
+    expect(doc).toContain('bun run e2b:template')
+    expect(doc).toContain(E2B_TEMPLATE_REFERENCE)
+  }
   expect(envExample).toContain('NODE_ENV=test')
   expect(envExample).toContain('TERMINAL_TEST_SKIP_E2B_RESET=1')
   expect(envExample).toContain('WARNING')

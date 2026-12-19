@@ -35,7 +35,7 @@ export const E2B_APP_TAG = 'coding-terminal'
 /** Shell paths the startup template probe requires. */
 export const TEMPLATE_CHECK_SHELLS = ['/bin/sh', '/bin/bash'] as const
 /** Commands the startup template probe requires on PATH. */
-export const TEMPLATE_CHECK_COMMANDS = ['chmod', 'ln', 'readlink'] as const
+export const TEMPLATE_CHECK_COMMANDS = ['chmod', 'ln', 'readlink', 'python3'] as const
 /**
  * Every shell path and command the template probe requires, in one list.
  * The probe command, docs checks, and tests all use this definition.

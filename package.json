@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit",
     "check": "bash scripts/check-local.sh",
     "test": "bash scripts/setup-rootfs.sh && bun test",
+    "e2b:template": "bun run scripts/build-e2b-template.ts",
     "test:e2b": "E2B_SMOKE=1 bun test tests/e2b-smoke.test.ts tests/e2b-server.test.ts"
   },
   "dependencies": {

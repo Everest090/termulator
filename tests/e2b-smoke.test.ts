@@ -10,6 +10,7 @@ import {
 } from '../src/server/e2b-runtime'
 import type { ContainerSession } from '../src/server/runtime'
 import { E2B_STOP_HEADROOM_MS } from '../src/server/session-config'
+import { E2B_TEMPLATE_REFERENCE } from '../scripts/build-e2b-template'
 
 const smokeRequested = process.env.E2B_SMOKE === '1'
 const MAIN_TIMEOUT_MS = 120_000
@@ -147,6 +148,7 @@ test.skipIf(!smokeRequested)(
     expect(runtime.ready()).toBe(true)
     await runtime.preflight()
 
+    console.log(`E2B smoke template: ${template ?? 'base (default)'}`)
     const decoder = new TextDecoder()
     const openSession = async (sessionId: string, timeoutMs: number) => {
       let output = ''
@@ -185,6 +187,12 @@ test.skipIf(!smokeRequested)(
     try {
       const first = await openSession(crypto.randomUUID(), MAIN_TIMEOUT_MS)
       expect(first.session.workspace).toBeDefined()
+
+      // A sandbox from the repo template carries its version marker.
+      if (template === E2B_TEMPLATE_REFERENCE) {
+        const marker = await runCommand(first, 'cat /etc/coding-terminal-template')
+        expect(marker.output).toContain(E2B_TEMPLATE_REFERENCE)
+      }
 
       // No network: an HTTP request must get no response inside the sandbox.
       // A plain TCP connect can succeed because E2B's firewall accepts it first.

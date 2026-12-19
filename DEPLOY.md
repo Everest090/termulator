@@ -31,19 +31,33 @@ The image uses `/data/workspaces` by default.
 3. For the API key, open [API keys](https://console.e2b.dev/?tab=keys), create
    or copy a key, and save it as `E2B_API_KEY`. The key starts with `e2b_`.
    Save it as a secret. Do not paste it into chat or commit it.
-4. For the template, open [Templates](https://console.e2b.dev/?tab=templates)
-   and read the template name. Set `E2B_TEMPLATE` to that name. Leave
-   `E2B_TEMPLATE` unset to use E2B's default template (`base`). If another
-   project published the template, use `project-slug/template-name`.
+4. For the template, use the versioned template in this repo,
+   `coding-terminal:v1`. Its definition is in `scripts/build-e2b-template.ts`.
+   It uses the pinned `python:3.11.6-bookworm` image and the same resources as
+   E2B's `base` template (2 vCPU, 512 MB). Build or rebuild it in the same E2B
+   project with:
+
+   ```sh
+   bun run e2b:template
+   ```
+
+   Set `E2B_TEMPLATE` to `coding-terminal:v1`. To pin one build, use the
+   build ID from the build output as `coding-terminal:<build-id>`. To change
+   the template, edit the definition, increase `E2B_TEMPLATE_VERSION`, build,
+   test with the smoke workflow, then update `E2B_TEMPLATE` on the server and
+   in GitHub. You can also set `E2B_TEMPLATE` to a template name from
+   [Templates](https://console.e2b.dev/?tab=templates) in the same project,
+   or leave it unset for E2B's default template (`base`). If another project
+   published the template, use `project-slug/template-name`.
 5. A custom template must expose the files API and support a root PTY in
    `/root` with `/bin/bash`. It must also have these required tools: `/bin/sh`,
-   `/bin/bash`, `chmod`, `ln`, `readlink`. On startup, the server starts and
-   kills a short-lived probe sandbox with the selected template to check the
-   files API, `/root`, a root PTY, sandbox lifetime extension, and the required
-   tools. Startup fails before the server listens when the template is missing
-   or incomplete.
-   The tests also need `curl` or `python3` inside the sandbox to check blocked
-   network access. If neither exists, the smoke test fails with `NET-NO-TOOL`.
+   `/bin/bash`, `chmod`, `ln`, `readlink`, `python3`. On startup, the server
+   starts and kills a short-lived probe sandbox with the selected template to
+   check the files API, `/root`, a root PTY, sandbox lifetime extension, and
+   the required tools. Startup fails before the server listens when the
+   template is missing or incomplete. The smoke test uses `python3` or `curl`
+   inside the sandbox to check blocked network access; the repo template also
+   checks for `curl` at build time.
 
 ## Secrets and settings
 
@@ -54,7 +68,7 @@ command line in production.
 |---|---|---|---|
 | `CONTAINER_RUNTIME` | Yes | No | `managed` |
 | `E2B_API_KEY` | Yes | **Yes** | E2B project API key; starts with `e2b_` |
-| `E2B_TEMPLATE` | No | No | Template name from the same E2B project; omit for the default template |
+| `E2B_TEMPLATE` | No | No | Template reference; use `coding-terminal:v1` from this repo, or omit for the default template |
 | `TERMINAL_ALLOWED_EMAILS` | Yes | No | Comma-separated approved emails |
 | `TERMINAL_SIGN_IN_CODE` | Yes | **Yes** | Long random shared code |
 | `TERMINAL_SESSION_SECRET` | Yes | **Yes** | Long random value; keep it stable across restarts |
@@ -155,9 +169,10 @@ and can be started by hand. Add repository secrets `E2B_API_KEY` and, when
 needed, `E2B_TEMPLATE`. The workflow fails with a clear message when
 `E2B_API_KEY` is absent, empty, or only whitespace; it does not skip the run.
 Without `E2B_TEMPLATE`, the tests use E2B's default `base` template. To check a
-custom template, set the `E2B_TEMPLATE` secret to a template name from the same
-project and start the workflow by hand in GitHub. A local run without
-`E2B_TEMPLATE` uses only the default template.
+custom template, set the `E2B_TEMPLATE` secret to `coding-terminal:v1` (after
+`bun run e2b:template` builds it in the same project) and start the workflow by
+hand in GitHub. A local run without `E2B_TEMPLATE` uses only the default
+template.
 The container job also checks the backup restore flow.
 
 Build the image:

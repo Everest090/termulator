@@ -95,8 +95,13 @@ function lockKey(workspaceId: string, resolvedDir: string): string {
   return `${resolvedDir}\0${workspaceId}`
 }
 
-function lockPath(workspaceId: string, resolvedDir: string): string {
-  return join(resolvedDir, LOCK_DIR, `${encodeURIComponent(workspaceId)}.lock`)
+/**
+ * Returns the per-workspace lock directory under the resolved workspace store.
+ * The lock entry is a directory so each owner can write its token file inside
+ * it before claiming the lock with an atomic rename.
+ */
+export function workspaceLockPath(workspaceId: string, workspacesDir: string): string {
+  return join(resolve(workspacesDir), LOCK_DIR, `${encodeURIComponent(workspaceId)}.lock`)
 }
 
 function fileOlderThan(path: string, ms: number): boolean {
@@ -188,7 +193,7 @@ type LockCandidate = {
 function prepareLock(name: string, resolvedDir: string): LockCandidate {
   const locksDir = join(resolvedDir, LOCK_DIR)
   mkdirSync(locksDir, { recursive: true })
-  const path = lockPath(name, resolvedDir)
+  const path = workspaceLockPath(name, resolvedDir)
   const token = crypto.randomUUID()
   const tempDir = join(locksDir, `.acquire-${process.pid}-${token}`)
   const processStart = processStartTime(process.pid)

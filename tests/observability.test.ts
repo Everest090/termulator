@@ -28,6 +28,7 @@ import {
   testSkipE2BReset,
 } from '../src/server/test-hooks'
 import { pruneWorkspaces } from '../src/server/workspace'
+import { workspaceLockPath } from '../src/server/workspace-lock'
 import {
   absorbCookies,
   authTestEnv,
@@ -674,7 +675,15 @@ test('readiness fails in managed mode when sign-in is not configured', async () 
   expect(await server.stderr).toContain(TEST_SKIP_E2B_RESET_WARNING)
 })
 
-test('readiness returns 503 during graceful shutdown while liveness stays 200', async () => {
+type ShutdownReadinessOptions = {
+  failBeforeUploadAwait?: boolean
+  forceUploadRejectionOnCleanup?: boolean
+  onUploadSettled?: (outcome: 'fulfilled' | 'rejected') => void
+}
+
+async function runShutdownReadinessScenario(
+  options: ShutdownReadinessOptions = {},
+): Promise<void> {
   if (!rootfsReady()) {
     throw new Error(
       'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
@@ -685,6 +694,7 @@ test('readiness returns 503 during graceful shutdown while liveness stays 200', 
   })
   let socket: WebSocket | null = null
   let releaseUpload: () => void = () => {}
+  let upload: Promise<Response> | null = null
   try {
     const before = await fetch(`${server.base}/api/ready`)
     expect(before.status).toBe(200)
@@ -768,7 +778,7 @@ test('readiness returns 503 during graceful shutdown while liveness stays 200', 
         }
       },
     })
-    const upload = fetch(`${server.base}/api/workspace/upload`, {
+    upload = fetch(`${server.base}/api/workspace/upload`, {
       method: 'POST',
       headers: {
         ...uploadHeaders,
@@ -784,18 +794,40 @@ test('readiness returns 503 during graceful shutdown while liveness stays 200', 
     })
     // Attach a rejection handler now so cleanup cannot report an unhandled
     // rejection when an assertion fails before the upload is awaited.
-    void trackedUpload.catch(() => {})
-
-    const lockPath = join(
-      server.workspacesDir,
-      '.locks',
-      `${encodeURIComponent(workspaceIdForEmail('alice@example.test'))}.lock`,
+    void trackedUpload.then(
+      () => options.onUploadSettled?.('fulfilled'),
+      () => options.onUploadSettled?.('rejected'),
     )
-    await waitFor('upload to hold the workspace lock', () => existsSync(lockPath), 10_000)
+
+    await waitFor(
+      'upload to hold the workspace lock',
+      () =>
+        existsSync(
+          workspaceLockPath(
+            workspaceIdForEmail('alice@example.test'),
+            server.workspacesDir,
+          ),
+        ),
+      10_000,
+    )
     // The lock is a server-side signal that the upload handler is inside the
     // workspace lock and waiting on the gated body. The request must still be
     // pending when shutdown starts.
     expect(uploadSettled).toBe(false)
+    if (options.failBeforeUploadAwait) {
+      let assertionError: unknown
+      try {
+        // Deliberately fail before the upload request is awaited, then let the
+        // finally block run the same cleanup path a real failure would run.
+        expect(uploadSettled).toBe(true)
+      } catch (error) {
+        assertionError = error
+      }
+      if (!assertionError) throw new Error('Expected the forced assertion to fail.')
+      throw new Error('Forced assertion failure before upload await', {
+        cause: assertionError,
+      })
+    }
 
     server.proc.kill('SIGTERM')
     const during = await waitFor(
@@ -833,12 +865,42 @@ test('readiness returns 503 during graceful shutdown while liveness stays 200', 
     expect(exited).toBe(true)
     expect(server.proc.exitCode).toBe(0)
   } finally {
+    if (options.forceUploadRejectionOnCleanup) {
+      // Drop the server before the gated body finishes so the pending upload
+      // rejects during cleanup and exercises the attached rejection handler.
+      try {
+        server.proc.kill('SIGKILL')
+      } catch {}
+      await server.proc.exited
+    }
     releaseUpload()
     try {
       socket?.close()
     } catch {}
     await server.stop()
+    if (upload) await upload.catch(() => {})
   }
+}
+
+test('readiness returns 503 during graceful shutdown while liveness stays 200', async () => {
+  await runShutdownReadinessScenario()
+})
+
+test('cleanup after an assertion failure before the upload await leaves no unhandled rejection', async () => {
+  const uploadOutcomes: ('fulfilled' | 'rejected')[] = []
+  await expect(
+    runShutdownReadinessScenario({
+      failBeforeUploadAwait: true,
+      forceUploadRejectionOnCleanup: true,
+      onUploadSettled: (outcome) => {
+        uploadOutcomes.push(outcome)
+      },
+    }),
+  ).rejects.toThrow('Forced assertion failure before upload await')
+  // Bun's test runner fails the run if any process-level unhandled rejection
+  // is emitted. Give it a turn to report any rejection from cleanup.
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  expect(uploadOutcomes).toEqual(['rejected'])
 })
 
 async function expectMissingTemplateStartupFailure(

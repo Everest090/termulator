@@ -759,9 +759,13 @@ test('readiness returns 503 during graceful shutdown while liveness stays 200', 
         controller.enqueue(head)
         controller.enqueue(bytes.subarray(0, 4))
         await gate
-        controller.enqueue(bytes.subarray(4))
-        controller.enqueue(tail)
-        controller.close()
+        try {
+          controller.enqueue(bytes.subarray(4))
+          controller.enqueue(tail)
+          controller.close()
+        } catch {
+          // Cleanup can cancel the stream if an assertion fails first.
+        }
       },
     })
     const upload = fetch(`${server.base}/api/workspace/upload`, {
@@ -774,7 +778,13 @@ test('readiness returns 503 during graceful shutdown while liveness stays 200', 
       body,
       duplex: 'half',
     } as RequestInit)
-    void upload.catch(() => {})
+    let uploadSettled = false
+    const trackedUpload = upload.finally(() => {
+      uploadSettled = true
+    })
+    // Attach a rejection handler now so cleanup cannot report an unhandled
+    // rejection when an assertion fails before the upload is awaited.
+    void trackedUpload.catch(() => {})
 
     const lockPath = join(
       server.workspacesDir,
@@ -782,6 +792,10 @@ test('readiness returns 503 during graceful shutdown while liveness stays 200', 
       `${encodeURIComponent(workspaceIdForEmail('alice@example.test'))}.lock`,
     )
     await waitFor('upload to hold the workspace lock', () => existsSync(lockPath), 10_000)
+    // The lock is a server-side signal that the upload handler is inside the
+    // workspace lock and waiting on the gated body. The request must still be
+    // pending when shutdown starts.
+    expect(uploadSettled).toBe(false)
 
     server.proc.kill('SIGTERM')
     const during = await waitFor(

@@ -694,6 +694,89 @@ test('pending output is capped before the session is ready', async () => {
   await manager.shutdown()
 })
 
+test('terminal output made while the browser is disconnected is replayed on reconnect', async () => {
+  const runtime = new FakeRuntime()
+  const manager = new SessionManager(runtime)
+  const first = new FakeSocket()
+  await manager.attach(sid(70), wid(70), '203.0.113.70', first, 'alice@example.test')
+  const container = runtime.containers.get(sid(70))!
+  container.emitOutput('before disconnect\r\n')
+  expect(first.output()).toBe('before disconnect\r\n')
+
+  manager.detach(sid(70), first)
+  container.emitOutput('missed one\r\n')
+  container.emitOutput('missed two\r\n')
+
+  const second = new FakeSocket()
+  await manager.attach(sid(70), wid(70), '203.0.113.70', second, 'alice@example.test')
+  expect(runtime.startCalls).toBe(1)
+  expect(second.controls()).toContainEqual(expect.objectContaining({ type: 'ready' }))
+  expect(second.output()).toBe('missed one\r\nmissed two\r\n')
+  expect(second.output()).not.toContain('before disconnect')
+
+  container.emitOutput('after reconnect\r\n')
+  expect(second.output()).toBe('missed one\r\nmissed two\r\nafter reconnect\r\n')
+
+  const third = new FakeSocket()
+  await manager.attach(sid(70), wid(70), '203.0.113.70', third, 'alice@example.test')
+  expect(second.closed).toEqual({ code: 4001, reason: 'Replaced by a newer connection' })
+  expect(third.output()).toBe('')
+  await manager.shutdown()
+})
+
+test('a failed reconnect replay keeps unsent output for the next reconnect', async () => {
+  class FailingSocket extends FakeSocket {
+    failNextOutput = true
+    send(data: string | Uint8Array): void {
+      if (typeof data !== 'string' && this.failNextOutput) {
+        this.failNextOutput = false
+        throw new Error('send failed')
+      }
+      super.send(data)
+    }
+  }
+
+  const runtime = new FakeRuntime()
+  const manager = new SessionManager(runtime)
+  const first = new FakeSocket()
+  await manager.attach(sid(72), wid(72), '203.0.113.72', first, 'alice@example.test')
+  const container = runtime.containers.get(sid(72))!
+  manager.detach(sid(72), first)
+  container.emitOutput('missed output')
+
+  const failing = new FailingSocket()
+  await manager.attach(sid(72), wid(72), '203.0.113.72', failing, 'alice@example.test')
+  expect(failing.controls()).toContainEqual(expect.objectContaining({ type: 'ready' }))
+  expect(failing.output()).toBe('')
+
+  const next = new FakeSocket()
+  await manager.attach(sid(72), wid(72), '203.0.113.72', next, 'alice@example.test')
+  expect(failing.closed).toEqual({ code: 4001, reason: 'Replaced by a newer connection' })
+  expect(next.output()).toBe('missed output')
+  await manager.shutdown()
+})
+
+test('reconnect output keeps only the newest bytes and shows a drop notice', async () => {
+  const runtime = new FakeRuntime()
+  const manager = new SessionManager(runtime, new SessionLimiter(), 10, {
+    maxReconnectOutputBytes: 8,
+  })
+  const first = new FakeSocket()
+  await manager.attach(sid(71), wid(71), '203.0.113.71', first, 'alice@example.test')
+  const container = runtime.containers.get(sid(71))!
+  manager.detach(sid(71), first)
+  container.emitOutput('old')
+  container.emitOutput('0123456789')
+
+  const second = new FakeSocket()
+  await manager.attach(sid(71), wid(71), '203.0.113.71', second, 'alice@example.test')
+  expect(second.output()).toContain('Some output while reconnecting was dropped.')
+  expect(second.output()).toContain('23456789')
+  expect(second.output()).not.toContain('old')
+  expect(second.output()).not.toContain('01234567')
+  await manager.shutdown()
+})
+
 test('shutdown returns at its deadline when a start is hung', async () => {
   const runtime = new FakeRuntime()
   let releaseStart!: () => void

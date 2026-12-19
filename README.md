@@ -503,7 +503,11 @@ runtime then fails to start.
 - Global live sessions: 10 by default. Set `TERMINAL_MAX_SESSIONS` to change it.
 - Windows: a session ends after 15 minutes; a disconnected browser keeps its
   container for 60 seconds. The page reconnects automatically during that
-  time and shows a Reconnect button for an immediate retry.
+  time and shows a Reconnect button for an immediate retry. On reconnect, the
+  server sends up to 1 MB of terminal output produced after it saw the browser
+  disconnect or after a send failed. If more output was produced, older output
+  is dropped and the page shows a short notice. Output produced during a
+  silent network drop before the server sees the drop can be missing.
 
 A user is the signed-in email from the `ct_user` cookie. In open local
 development the user is `local@dev.local`. A browser cannot get a new user
@@ -519,9 +523,11 @@ The constants and messages live in `src/server/limits.ts` and
 `src/server/sandbox-limits.ts`, and `/api/health` reports the runtime name,
 bind address, sign-in configuration state, whether the workspace store can
 write and replace files (`workspaceStoreReady`), limit values, CPU limits and
-local memory and CPU quota modes (`cgroup` or `per-process`). The Docker
-health check requires `workspaceStoreReady` so a missing or read-only disk
-fails readiness.
+local memory and CPU quota modes (`cgroup` or `per-process`). `/api/ready`
+returns HTTP 200 with `"ready": true` when the server can serve users. It
+returns HTTP 503 with `"ready": false` when the runtime is not ready, the
+workspace store is not writable, or sign-in is required but not configured.
+The Docker health check uses `/api/ready`.
 
 ### Audit logs and metrics
 

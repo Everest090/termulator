@@ -21,15 +21,6 @@ type Workflow = { jobs?: Record<string, { steps?: WorkflowStep[] }> }
 
 const SMOKE_STEP = 'Test container startup and health check'
 const RESTORE_STEP = 'Test backup restore into a fresh volume'
-const HEALTH_FIELDS = [
-  'ok',
-  'containerImageReady',
-  'workspaceStoreReady',
-  'runtime',
-  'authConfigured',
-  'signInRequired',
-] as const
-
 function readProjectFile(path: string): string {
   return readFileSync(join(projectRoot, path), 'utf8')
 }
@@ -190,19 +181,10 @@ test('CI health, log, user, lock, and page checks match the Dockerfile and serve
   const smoke = containerStep(SMOKE_STEP)
   const restore = containerStep(RESTORE_STEP)
 
-  // The /api/health route builds the JSON fields asserted below.
-  const healthStart = indexTs.indexOf("url.pathname === '/api/health'")
-  const healthEnd = indexTs.indexOf("url.pathname === '/api/metrics'")
-  expect(healthStart).toBeGreaterThan(-1)
-  expect(healthEnd).toBeGreaterThan(healthStart)
-  const healthBlock = indexTs.slice(healthStart, healthEnd)
-  expect(healthBlock).toContain('ok: true')
-  expect(healthBlock).toContain('containerImageReady: runtime.ready()')
-  expect(healthBlock).toContain('workspaceStoreReady: cachedWorkspaceStoreReady()')
-  expect(healthBlock).toContain('runtime: runtime.name')
-  expect(healthBlock).toContain('authConfigured: auth.configured()')
-  expect(healthBlock).toContain('signInRequired: !localOpen')
-  for (const field of HEALTH_FIELDS) expect(healthBlock).toContain(`${field}:`)
+  // Readiness is served by /api/ready and uses the shared readiness snapshot.
+  expect(indexTs).toContain("url.pathname === '/api/ready'")
+  expect(indexTs).toContain('function readinessSnapshot()')
+  expect(indexTs).toContain('ready ? 200 : 503')
 
   // Managed mode is always ready with a key, always requires sign-in, and
   // exposes the runtime name asserted by the workflow.
@@ -238,8 +220,8 @@ test('CI health, log, user, lock, and page checks match the Dockerfile and serve
   expect(testHooksTs).toContain("TERMINAL_TEST_SKIP_E2B_RESET === '1'")
   expect(testHooksTs).toContain('export const TEST_SKIP_E2B_RESET_WARNING')
 
-  // CI greps, the Dockerfile health check, and DEPLOY.md all use the same
-  // health fields and values.
+  // CI greps, the Dockerfile health check, and DEPLOY.md agree on the health
+  // and readiness checks.
   const healthGreps = [
     ['runtime', '"runtime": *"managed"'],
     ['containerImageReady', '"containerImageReady": *true'],
@@ -249,12 +231,19 @@ test('CI health, log, user, lock, and page checks match the Dockerfile and serve
   ] as const
   for (const [field, pattern] of healthGreps) {
     expect(smoke).toContain(`grep -Eq '${pattern}' /tmp/health.json`)
-    expect(dockerfile).toContain(field)
     expect(deploy).toContain(`"${field}"`)
   }
-  expect(dockerfile).toContain(
-    "h.ok && h.runtime === 'managed' && h.containerImageReady && h.workspaceStoreReady && h.authConfigured && h.signInRequired",
+  expect(smoke).toContain('curl -fsS http://127.0.0.1:3000/api/ready > /tmp/ready.json')
+  expect(smoke).toContain("grep -Eq '\"ready\": *true' /tmp/ready.json")
+  expect(restore).toContain(
+    'curl -fsS http://127.0.0.1:3001/api/ready > /tmp/restored-ready.json',
   )
+  expect(restore).toContain("grep -Eq '\"ready\": *true' /tmp/restored-ready.json")
+  expect(dockerfile).toContain('/api/ready')
+  expect(dockerfile).toContain('h.ready === true')
+  expect(deploy).toContain('/api/ready')
+  expect(deploy).toContain('"ready": true')
+  expect(readme).toContain('/api/ready')
   expect(deploy).toContain('"ok": true')
   expect(deploy).toContain('"runtime": "managed"')
   expect(restore).toContain('grep -Eq \'"runtime": *"managed"\' /tmp/restored-health.json')

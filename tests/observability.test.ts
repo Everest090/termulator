@@ -373,6 +373,18 @@ test('managed runtime health reports a missing E2B key without failing HTTP', as
       sandboxMemoryQuota: 'managed',
       sandboxCpuQuota: 'managed',
     })
+    const readyResponse = await fetch(`${base}/api/ready`)
+    expect(readyResponse.status).toBe(503)
+    expect(readyResponse.headers.get('cache-control')).toContain('no-store')
+    expect(await readyResponse.json()).toEqual({
+      ok: false,
+      ready: false,
+      containerImageReady: false,
+      workspaceStoreReady: true,
+      runtime: 'managed',
+      authConfigured: true,
+      signInRequired: true,
+    })
 
     const me = (await (await fetch(`${base}/api/auth/me`)).json()) as {
       configured: boolean
@@ -485,6 +497,15 @@ test('health reports an unwritable workspace store and session limits return JSO
       workspaceStoreReady: false,
       runtime: 'local',
     })
+    const readyResponse = await fetch(`${base}/api/ready`)
+    expect(readyResponse.status).toBe(503)
+    expect(await readyResponse.json()).toMatchObject({
+      ok: false,
+      ready: false,
+      workspaceStoreReady: false,
+      runtime: 'local',
+      signInRequired: false,
+    })
 
     const session = await fetch(`${base}/api/session`)
     expect(session.status).toBe(503)
@@ -552,11 +573,88 @@ test('managed startup skips E2B checks only in a test context and logs a warning
       authConfigured: true,
       signInRequired: true,
     })
+    const readyResponse = await fetch(`${server.base}/api/ready`)
+    expect(readyResponse.status).toBe(200)
+    expect(await readyResponse.json()).toEqual({
+      ok: true,
+      ready: true,
+      containerImageReady: true,
+      workspaceStoreReady: true,
+      runtime: 'managed',
+      authConfigured: true,
+      signInRequired: true,
+    })
     const meResponse = await fetch(`${server.base}/api/auth/me`)
     expect(meResponse.status).toBe(200)
     expect(await meResponse.json()).toEqual({
       configured: true,
       signedIn: false,
+    })
+  } finally {
+    await server.stop()
+  }
+  expect(await server.stderr).toContain(TEST_SKIP_E2B_RESET_WARNING)
+})
+
+test('readiness passes in open local development without sign-in settings and rejects other methods', async () => {
+  const server = await startTestServer('observability-ready-open-', {
+    TERMINAL_ALLOWED_EMAILS: '',
+    TERMINAL_SIGN_IN_CODE: '',
+    TERMINAL_LOCAL_OPEN: '1',
+  })
+  try {
+    const readyResponse = await fetch(`${server.base}/api/ready`)
+    expect(readyResponse.status).toBe(200)
+    expect(await readyResponse.json()).toEqual({
+      ok: true,
+      ready: true,
+      containerImageReady: true,
+      workspaceStoreReady: true,
+      runtime: 'local',
+      authConfigured: false,
+      signInRequired: false,
+    })
+    const head = await fetch(`${server.base}/api/ready`, { method: 'HEAD' })
+    expect(head.status).toBe(200)
+    const post = await fetch(`${server.base}/api/ready`, { method: 'POST' })
+    expect(post.status).toBe(405)
+    expect(await post.json()).toEqual({ error: 'Method not allowed.' })
+  } finally {
+    await server.stop()
+  }
+})
+
+test('readiness fails in managed mode when sign-in is not configured', async () => {
+  const server = await startTestServer('observability-ready-auth-', {
+    CONTAINER_RUNTIME: 'managed',
+    E2B_API_KEY: 'ci-test-key',
+    E2B_API_URL: 'http://127.0.0.1:9',
+    NODE_ENV: 'test',
+    TERMINAL_TEST_SKIP_E2B_RESET: '1',
+    TERMINAL_ALLOWED_EMAILS: '',
+    TERMINAL_SIGN_IN_CODE: '',
+  })
+  try {
+    const healthResponse = await fetch(`${server.base}/api/health`)
+    expect(healthResponse.status).toBe(200)
+    expect(await healthResponse.json()).toMatchObject({
+      ok: true,
+      runtime: 'managed',
+      containerImageReady: true,
+      workspaceStoreReady: true,
+      authConfigured: false,
+      signInRequired: true,
+    })
+    const readyResponse = await fetch(`${server.base}/api/ready`)
+    expect(readyResponse.status).toBe(503)
+    expect(await readyResponse.json()).toEqual({
+      ok: false,
+      ready: false,
+      containerImageReady: true,
+      workspaceStoreReady: true,
+      runtime: 'managed',
+      authConfigured: false,
+      signInRequired: true,
     })
   } finally {
     await server.stop()

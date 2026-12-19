@@ -157,6 +157,22 @@ function cachedWorkspaceStoreReady(): boolean {
   workspaceReadyCache = { value, checkedAt: now }
   return value
 }
+function readinessSnapshot() {
+  const containerImageReady = runtime.ready()
+  const workspaceStoreReady = cachedWorkspaceStoreReady()
+  const authConfigured = auth.configured()
+  const signInRequired = !localOpen
+  const ready =
+    containerImageReady && workspaceStoreReady && (!signInRequired || authConfigured)
+  return {
+    ready,
+    containerImageReady,
+    workspaceStoreReady,
+    runtime: runtime.name,
+    authConfigured,
+    signInRequired,
+  }
+}
 const RATE_LIMIT_CLEANUP_MS = 60 * 1000
 const recentRateLimitAudits = new Map<string, number>()
 function shouldRecordRateLimit(key: string): boolean {
@@ -604,18 +620,27 @@ const server = Bun.serve<SocketData>({
       return json({ token: await wsToken(id) }, 200, cookies)
     }
 
+    if (url.pathname === '/api/ready') {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return json({ error: 'Method not allowed.' }, 405)
+      }
+      const state = readinessSnapshot()
+      return json({ ok: state.ready, ...state }, state.ready ? 200 : 503)
+    }
+
     if (url.pathname === '/api/health') {
       if (req.method !== 'GET' && req.method !== 'HEAD') {
         return json({ error: 'Method not allowed.' }, 405)
       }
+      const state = readinessSnapshot()
       return json({
         ok: true,
-        containerImageReady: runtime.ready(),
-        workspaceStoreReady: cachedWorkspaceStoreReady(),
-        runtime: runtime.name,
+        containerImageReady: state.containerImageReady,
+        workspaceStoreReady: state.workspaceStoreReady,
+        runtime: state.runtime,
         listenHost: listen.hostname,
-        authConfigured: auth.configured(),
-        signInRequired: !localOpen,
+        authConfigured: state.authConfigured,
+        signInRequired: state.signInRequired,
         sessions: manager.count(),
         maxSessions: MAX_SESSIONS,
         maxSessionsPerUser: MAX_LIVE_SESSIONS_PER_USER,

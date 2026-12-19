@@ -221,12 +221,15 @@ Start the container again and check `/api/health` and a saved file.
 
 **Liveness:** `GET /api/health` must return HTTP 200 with `"ok": true`.
 
-**Readiness:** `/api/health` returns 200 even when `E2B_API_KEY` is missing or
-the workspace store is not writable. Require all of these fields:
+**Readiness:** `GET /api/ready` must return HTTP 200 with `"ready": true`.
+It returns HTTP 503 when the runtime is not ready, the workspace store is not
+writable, or sign-in is required and not configured. The response has these
+fields:
 
 ```json
 {
   "ok": true,
+  "ready": true,
   "containerImageReady": true,
   "workspaceStoreReady": true,
   "runtime": "managed",
@@ -235,20 +238,21 @@ the workspace store is not writable. Require all of these fields:
 }
 ```
 
+`/api/health` returns HTTP 200 even when `E2B_API_KEY` is missing or the
+workspace store is not writable, so use `/api/ready` or check the fields for
+readiness. The Docker health check uses `/api/ready`.
+
 In managed mode, `containerImageReady` only checks that `E2B_API_KEY` is not
-empty. The health route does not call E2B or check E2B quota, concurrency or
-reachability. The health route also returns 200 when the key is missing or the
-workspace store is not writable, so use the fields for readiness.
-`workspaceStoreReady` checks that the workspace disk can create the folders
-and replace the files used by saves, locks and shared limits. It is `false`
-when the disk is missing, read-only, or full. The Docker health check requires
-this field, so check it in a separate readiness probe too. Startup does call
-E2B: it reclaims tagged sandboxes, then creates and kills a short-lived probe
-sandbox with the configured template to check the required tools, root PTY and
-sandbox lifetime extension. If the key is present but E2B rejects the key, is
-unreachable, the template is missing, or the template check fails, startup
-fails and the server does not listen. A real session remains the check for
-full session behavior and quota.
+empty. The readiness route does not call E2B or check E2B quota, concurrency
+or reachability. `workspaceStoreReady` checks that the workspace disk can
+create the folders and replace the files used by saves, locks and shared
+limits. It is `false` when the disk is missing, read-only, or full. Startup
+does call E2B: it reclaims tagged sandboxes, then creates and kills a
+short-lived probe sandbox with the configured template to check the required
+tools, root PTY and sandbox lifetime extension. If the key is present but E2B
+rejects the key, is unreachable, the template is missing, or the template
+check fails, startup fails and the server does not listen. A real session
+remains the check for full session behavior and quota.
 
 **Sign-in configuration:** `GET /api/auth/me` without a cookie should return:
 
@@ -273,5 +277,6 @@ If startup fails before listening, the log includes the error, such as
 `E2B template check failed for E2B_TEMPLATE "name": ...`.
 
 **Final check:** sign in once, run a terminal command, upload a file, download
-`workspace.zip`, and stop the session. Then check that `/api/metrics` shows the
-session ended and active sessions return to zero.
+`workspace.zip`, and stop the session. Then check that `/api/ready` returns
+HTTP 200 and `/api/metrics` shows the session ended and active sessions return
+to zero.

@@ -26,6 +26,11 @@ export { DEFAULT_MAX_SESSIONS, MAX_SESSIONS, parseMaxSessions } from './session-
 export { SHUTDOWN_TIMEOUT_MS, SESSION_TTL_MS, START_TIMEOUT_MS } from './timeouts'
 const DISCONNECT_GRACE_MS = 60 * 1000
 const MAX_OUTPUT_BYTES = 64 * 1024 * 1024
+const RECONNECT_OUTPUT_LIMIT_BYTES = 1024 * 1024
+const ENCODER = new TextEncoder()
+const RECONNECT_OUTPUT_TRUNCATED_MESSAGE = ENCODER.encode(
+  '\r\n\x1b[33m[Some output while reconnecting was dropped.]\x1b[0m\r\n',
+)
 const MAX_INPUT_BYTES = 64 * 1024
 const SWEEP_MS = 5_000
 const OUTPUT_LIMIT_MESSAGE =
@@ -57,6 +62,9 @@ type Session = {
   /** Time the browser disconnected, or null while a browser is attached. */
   idleSince: number | null
   outputBytes: number
+  reconnectOutput: Uint8Array[]
+  reconnectOutputBytes: number
+  reconnectOutputDropped: boolean
   socket: ClientSocket | null
   finished: boolean
   /** Set once the stop and cleanup work starts. */
@@ -83,6 +91,7 @@ export type SessionManagerOptions = {
   startTimeoutMs?: number
   shutdownTimeoutMs?: number
   maxPendingOutputBytes?: number
+  maxReconnectOutputBytes?: number
   audit?: AuditLog
   metrics?: Metrics
   now?: () => number
@@ -100,6 +109,7 @@ export class SessionManager {
   private readonly startTimeoutMs: number
   private readonly shutdownTimeoutMs: number
   private readonly maxPendingOutputBytes: number
+  private readonly maxReconnectOutputBytes: number
   private readonly audit: AuditLog
   private readonly metrics: Metrics
   private readonly now: () => number
@@ -113,6 +123,10 @@ export class SessionManager {
     this.startTimeoutMs = options.startTimeoutMs ?? START_TIMEOUT_MS
     this.shutdownTimeoutMs = options.shutdownTimeoutMs ?? SHUTDOWN_TIMEOUT_MS
     this.maxPendingOutputBytes = options.maxPendingOutputBytes ?? MAX_OUTPUT_BYTES
+    this.maxReconnectOutputBytes = Math.max(
+      1,
+      options.maxReconnectOutputBytes ?? RECONNECT_OUTPUT_LIMIT_BYTES,
+    )
     this.audit = options.audit ?? auditLog
     this.metrics = options.metrics ?? operatorMetrics
     this.now = options.now ?? (() => Date.now())
@@ -189,6 +203,7 @@ export class SessionManager {
         sandboxMemoryQuota: existing.container.sandboxMemoryQuota,
         sandboxCpuQuota: existing.container.sandboxCpuQuota,
       })
+      this.replayReconnectOutput(existing, ws)
       return
     }
 
@@ -394,6 +409,9 @@ export class SessionManager {
       expiresAt: startedAt + SESSION_TTL_MS,
       idleSince: null,
       outputBytes: 0,
+      reconnectOutput: [],
+      reconnectOutputBytes: 0,
+      reconnectOutputDropped: false,
       socket: ws,
       finished: false,
       done: null,
@@ -664,6 +682,58 @@ export class SessionManager {
     } catch {}
   }
 
+  private bufferReconnectOutput(session: Session, data: Uint8Array): void {
+    if (data.byteLength >= this.maxReconnectOutputBytes) {
+      const kept = data.slice(data.byteLength - this.maxReconnectOutputBytes)
+      if (session.reconnectOutput.length > 0 || data.byteLength > this.maxReconnectOutputBytes) {
+        session.reconnectOutputDropped = true
+      }
+      session.reconnectOutput = [kept]
+      session.reconnectOutputBytes = kept.byteLength
+      return
+    }
+    while (
+      session.reconnectOutputBytes + data.byteLength >
+      this.maxReconnectOutputBytes
+    ) {
+      const dropped = session.reconnectOutput.shift()
+      if (!dropped) break
+      session.reconnectOutputBytes -= dropped.byteLength
+      session.reconnectOutputDropped = true
+    }
+    session.reconnectOutput.push(data.slice())
+    session.reconnectOutputBytes += data.byteLength
+  }
+
+  private replayReconnectOutput(session: Session, ws: ClientSocket): void {
+    if (session.reconnectOutput.length === 0 && !session.reconnectOutputDropped) return
+    if (session.reconnectOutputDropped) {
+      if (!this.sendBytes(ws, RECONNECT_OUTPUT_TRUNCATED_MESSAGE)) return
+      session.reconnectOutputDropped = false
+    }
+    while (session.reconnectOutput.length > 0) {
+      const chunk = session.reconnectOutput[0]!
+      if (!this.sendBytes(ws, chunk)) return
+      session.reconnectOutput.shift()
+      session.reconnectOutputBytes -= chunk.byteLength
+    }
+  }
+
+  private sendBytes(ws: ClientSocket, data: Uint8Array): boolean {
+    try {
+      ws.send(data)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private clearReconnectOutput(session: Session): void {
+    session.reconnectOutput = []
+    session.reconnectOutputBytes = 0
+    session.reconnectOutputDropped = false
+  }
+
   private onOutput(session: Session, data: Uint8Array): void {
     if (session.finished) return
     session.outputBytes += data.byteLength
@@ -671,10 +741,14 @@ export class SessionManager {
       void this.startEnd(session, 'output-limit', OUTPUT_LIMIT_MESSAGE, 'output')
       return
     }
-    if (session.socket) {
-      try {
-        session.socket.send(data)
-      } catch {}
+    if (!session.socket) {
+      this.bufferReconnectOutput(session, data)
+      return
+    }
+    try {
+      session.socket.send(data)
+    } catch {
+      this.bufferReconnectOutput(session, data)
     }
   }
 
@@ -684,6 +758,7 @@ export class SessionManager {
     const durationMs = Math.max(0, this.now() - session.startedAt)
     const socket = session.socket
     session.socket = null
+    this.clearReconnectOutput(session)
     session.done = (async () => {
       const stopped = await this.stopContainer(session)
       await session.releaseLimit()
@@ -713,6 +788,7 @@ export class SessionManager {
     const durationMs = Math.max(0, this.now() - session.startedAt)
     const socket = session.socket
     session.socket = null
+    this.clearReconnectOutput(session)
     session.done = (async () => {
       const stopped = await this.stopContainer(session)
       await session.releaseLimit()

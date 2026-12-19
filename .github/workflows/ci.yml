@@ -90,6 +90,9 @@ jobs:
           grep -Eq '"workspaceStoreReady": *true' /tmp/health.json
           grep -Eq '"authConfigured": *true' /tmp/health.json
           grep -Eq '"signInRequired": *true' /tmp/health.json
+          curl -fsS http://127.0.0.1:3000/api/ready > /tmp/ready.json
+          cat /tmp/ready.json
+          grep -Eq '"ready": *true' /tmp/ready.json
           status=starting
           for i in $(seq 1 45); do
             status=$(docker inspect --format '{{.State.Health.Status}}' coding-terminal-ci)
@@ -176,6 +179,8 @@ jobs:
           cat /tmp/restored-health.json
           grep -Eq '"runtime": *"managed"' /tmp/restored-health.json
           grep -Eq '"workspaceStoreReady": *true' /tmp/restored-health.json
+          curl -fsS http://127.0.0.1:3001/api/ready > /tmp/restored-ready.json
+          grep -Eq '"ready": *true' /tmp/restored-ready.json
           docker exec "$app_name" sh -eu -c '
             test "$(id -u)" = "1000"
             test "$(id -g)" = "1000"

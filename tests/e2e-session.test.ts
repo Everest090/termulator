@@ -202,6 +202,59 @@ test('a terminal session runs a command in a hidden container and is removed on 
   }
 })
 
+test('a reconnecting browser receives output produced while it was disconnected', async () => {
+  if (!rootfsReady()) {
+    throw new Error(
+      'Container image is missing. Run "bun run test" or "bash scripts/setup-rootfs.sh" first.',
+    )
+  }
+
+  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-reconnect-'))
+  const workspacesDir = join(tempRoot, 'workspaces')
+  const servers: SharedServer[] = []
+  const sockets: TerminalSocket[] = []
+  try {
+    const server = await startSharedStoreServer(tempRoot, workspacesDir, 'reconnect', servers)
+    const jar: CookieJar = new Map()
+    expect((await signIn(server.base, jar)).status).toBe(200)
+    const first = await openLiveSession(server, jar, sockets)
+    const tag = Math.random().toString(36).slice(2, 8)
+
+    // Start a command whose output arrives after the browser socket closes.
+    first.ws.send(
+      JSON.stringify({
+        type: 'input',
+        data: `T=${tag}; sleep 1; echo MISSED-$T; echo DONE-$T\r`,
+      }),
+    )
+    await waitFor('command echo', () => first.output().includes('sleep 1'))
+    first.close()
+    await first.closed
+    await new Promise((resolve) => setTimeout(resolve, 1600))
+
+    const second = await connectSocket(server.base, server.port, jar)
+    sockets.push(second)
+    const started = await waitForStart(second)
+    expect(started.ok).toBe(true)
+    expect(second.sessionId).toBe(first.sessionId)
+    await waitFor('replayed output', () => second.output().includes(`DONE-${tag}`), 10_000)
+    expect(second.output()).toContain(`MISSED-${tag}`)
+    expect(first.output()).not.toContain(`MISSED-${tag}`)
+
+    second.ws.send(JSON.stringify({ type: 'input', data: 'exit 0\r' }))
+    await waitFor('exit', () => second.controls.find((m) => m.type === 'exit'), 15_000)
+  } finally {
+    for (const socket of sockets) socket.close()
+    for (const server of servers) {
+      try {
+        server.proc.kill('SIGKILL')
+      } catch {}
+      await server.proc.exited
+    }
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
+})
+
 test('per-user and per-IP limits block extra live sessions and release them when sessions end', async () => {
   if (!rootfsReady()) {
     throw new Error(

@@ -115,10 +115,10 @@ jobs:
             echo 'Found missing session secret warning in startup log' >&2
             exit 1
           fi
-          test "$(docker exec coding-terminal-ci id -u)" = "1000"
-          test "$(docker exec coding-terminal-ci id -g)" = "1000"
-          test "$(docker exec coding-terminal-ci id -un)" = "bun"
-          docker exec coding-terminal-ci sh -eu -c '
+          test "$(docker exec coding-terminal-ci stat -c '%u' /proc/1)" = "1000"
+          test "$(docker exec coding-terminal-ci stat -c '%g' /proc/1)" = "1000"
+          test "$(docker exec -u bun coding-terminal-ci id -un)" = "bun"
+          docker exec -u bun coding-terminal-ci sh -eu -c '
             test -d /data/workspaces/.locks/server-instance.lock
             probe=/data/workspaces/.ci-write-check
             printf "%s\n" ci-write-ok > "$probe"
@@ -182,9 +182,68 @@ jobs:
           curl -fsS http://127.0.0.1:3001/api/ready > /tmp/restored-ready.json
           grep -Eq '"ready": *true' /tmp/restored-ready.json
           docker exec "$app_name" sh -eu -c '
+            test "$(stat -c "%u" /proc/1)" = "1000"
+            test "$(stat -c "%g" /proc/1)" = "1000"
+          '
+          docker exec -u bun "$app_name" sh -eu -c '
             test "$(id -u)" = "1000"
             test "$(id -g)" = "1000"
             grep -Fxq restored-ok /data/workspaces/ci-restored/root/restore.txt
             printf "%s\n" restored-write > /data/workspaces/ci-restored/root/write-check.txt
             grep -Fxq restored-write /data/workspaces/ci-restored/root/write-check.txt
+          '
+
+      - name: Test root-owned workspace volume
+        run: |
+          set -euo pipefail
+          app_name=coding-terminal-ci-rootvol
+          data_volume=coding-terminal-ci-rootvol-data
+          cleanup() {
+            docker rm -f "$app_name" >/dev/null 2>&1 || true
+            docker volume rm "$data_volume" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker volume create "$data_volume" >/dev/null
+          # Render mounts a persistent disk root-owned. The entrypoint must fix
+          # the owner before the server starts as bun.
+          docker run --rm -v "$data_volume:/data" alpine sh -eu -c '
+            mkdir -p /data/root-owned
+            printf "%s\n" old > /data/root-owned/old.txt
+            chown -R 0:0 /data
+            chmod 0755 /data
+          '
+          docker run -d --name "$app_name" \
+            -p 127.0.0.1:3002:3000 \
+            -v "$data_volume:/data/workspaces" \
+            -e E2B_API_KEY=ci-test-key \
+            -e NODE_ENV=test \
+            -e TERMINAL_TEST_SKIP_E2B_RESET=1 \
+            -e TERMINAL_ALLOWED_EMAILS=ci@example.test \
+            -e TERMINAL_SIGN_IN_CODE=ci-sign-in-code \
+            -e TERMINAL_SESSION_SECRET=ci-session-secret-0123456789abcdef \
+            coding-terminal:ci
+          ready=0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3002/api/ready > /tmp/rootvol-ready.json 2>/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" != 1 ]; then
+            echo 'The root-owned volume container did not become ready.' >&2
+            docker logs "$app_name" >&2 || true
+            exit 1
+          fi
+          cat /tmp/rootvol-ready.json
+          grep -Eq '"ready": *true' /tmp/rootvol-ready.json
+          grep -Eq '"workspaceStoreReady": *true' /tmp/rootvol-ready.json
+          docker exec "$app_name" sh -eu -c '
+            test "$(stat -c "%u" /proc/1)" = "1000"
+            test "$(stat -c "%u:%g" /data/workspaces)" = "1000:1000"
+          '
+          docker exec -u bun "$app_name" sh -eu -c '
+            test -f /data/workspaces/root-owned/old.txt
+            printf "%s\n" rootvol-write > /data/workspaces/rootvol-write.txt
+            grep -Fxq rootvol-write /data/workspaces/rootvol-write.txt
           '

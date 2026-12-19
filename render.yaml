@@ -1,0 +1,39 @@
+services:
+  - type: web
+    name: coding-terminal-staging
+    runtime: docker
+    plan: 0.5c-512mb
+    region: oregon
+    branch: main
+    numInstances: 1
+    autoDeployTrigger: commit
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/ready
+    envVars:
+      - key: CONTAINER_RUNTIME
+        value: managed
+      - key: TERMINAL_HOST
+        value: 0.0.0.0
+      - key: PORT
+        value: "10000"
+      - key: TERMINAL_WORKSPACES_DIR
+        value: /data/workspaces
+      - key: TRUST_PROXY
+        value: "1"
+      - key: E2B_TEMPLATE
+        value: coding-terminal:v1
+      - key: E2B_API_KEY
+        sync: false
+      - key: TERMINAL_ALLOWED_EMAILS
+        sync: false
+      - key: TERMINAL_SIGN_IN_CODE
+        sync: false
+      - key: TERMINAL_SESSION_SECRET
+        generateValue: true
+      - key: TERMINAL_METRICS_TOKEN
+        generateValue: true
+    disk:
+      name: coding-terminal-data
+      mountPath: /data/workspaces
+      sizeGB: 1

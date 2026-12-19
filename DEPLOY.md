@@ -196,9 +196,49 @@ docker run -d \
   coding-terminal
 ```
 
-The container runs as the non-root `bun` user. With a bind mount instead of a
-named volume, make the host folder writable by that user. Put the reverse proxy
-in front of `127.0.0.1:3000` and enable WebSocket forwarding for `/ws`.
+The container entrypoint starts as root, gives the workspace folder to the
+non-root `bun` user, then starts the server as `bun`. This also fixes a root-owned
+bind mount or cloud disk. With a bind mount instead of a named volume, the
+entrypoint must be able to change the folder owner. Put the reverse proxy in
+front of `127.0.0.1:3000` and enable WebSocket forwarding for `/ws`.
+
+## Render staging
+
+The repo includes `render.yaml`, a Blueprint for a paid Render staging web
+service. Render supplies HTTPS, the reverse proxy and WebSockets, and checks
+`/api/ready`. The Blueprint sets one instance, plan `0.5c-512mb` (0.5 CPU,
+512 MB), and a 1 GB disk at `/data/workspaces`. It sets `PORT=10000` to match
+Render's routed port, `TRUST_PROXY=1` to use Render's forwarded client IP, and
+`E2B_TEMPLATE=coding-terminal:v1`.
+
+To create the staging service:
+
+1. Sign in at [Render](https://dashboard.render.com/) and connect the private
+   GitHub repo `Everest090/coding-terminal`.
+2. Click **New → Blueprint** and select the repo. Render reads `render.yaml`
+   from `main`.
+3. Enter values for the variables with `sync: false`: `E2B_API_KEY` from the
+   same E2B project as the template, `TERMINAL_ALLOWED_EMAILS`, and
+   `TERMINAL_SIGN_IN_CODE`. Render generates `TERMINAL_SESSION_SECRET` and
+   `TERMINAL_METRICS_TOKEN`. Confirm the paid plan and the 1 GB disk.
+4. Apply the Blueprint and wait for the build, deploy and health check to pass.
+   Open `https://coding-terminal-staging.onrender.com`.
+5. Sign in, run a command, upload a file, download `workspace.zip`, stop the
+   session, and check `/api/ready` and `/api/health`.
+
+Render limits for this setup:
+
+- A persistent disk needs a paid web service ($7/month for `0.5c-512mb` plus
+  $0.25/month for a 1 GB disk at the time of writing). A disk limits the
+  service to one instance and disables zero-downtime deploys.
+- Render does not let a service with a disk change the default 30 second
+  shutdown delay. The server tries to stop sessions and save workspaces for up
+  to 70 seconds on `SIGTERM`; a slow stop that passes 30 seconds on Render is
+  cut off. Normal stops take less than a second.
+- Render mounts a new disk as root. The image entrypoint starts as root, gives
+  the workspace folder to `bun`, then starts the server as `bun`.
+- Add a custom domain under **Settings → Custom Domains** when one is
+  available. Render supplies and renews the TLS certificate.
 
 ## Backups
 

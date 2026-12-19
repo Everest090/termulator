@@ -30,6 +30,7 @@ type Workflow = { jobs?: Record<string, { steps?: WorkflowStep[] }> }
 
 const SMOKE_STEP = 'Test container startup and health check'
 const RESTORE_STEP = 'Test backup restore into a fresh volume'
+const ROOT_VOLUME_STEP = 'Test root-owned workspace volume'
 function readProjectFile(path: string): string {
   return readFileSync(join(projectRoot, path), 'utf8')
 }
@@ -146,6 +147,14 @@ test('CI container image and runtime paths match the Dockerfile', () => {
   const buildStep = containerStep('Build production image')
   const smoke = containerStep(SMOKE_STEP)
   const restore = containerStep(RESTORE_STEP)
+  const rootVolume = containerStep(ROOT_VOLUME_STEP)
+  expect(rootVolume).toContain('-v "$data_volume:/data/workspaces"')
+  expect(rootVolume).toContain('chown -R 0:0 /data')
+  expect(rootVolume).toContain('coding-terminal:ci')
+  expect(rootVolume).toContain('grep -Eq \'"ready": *true\' /tmp/rootvol-ready.json')
+  expect(rootVolume).toContain('grep -Eq \'"workspaceStoreReady": *true\' /tmp/rootvol-ready.json')
+  expect(rootVolume).toContain('test "$(stat -c "%u:%g" /data/workspaces)" = "1000:1000"')
+  expect(rootVolume).toContain('test -f /data/workspaces/root-owned/old.txt')
 
   // Every workflow job pins the Bun version from the Dockerfile.
   const bunVersion = dockerfileBunVersion()
@@ -161,13 +170,22 @@ test('CI container image and runtime paths match the Dockerfile', () => {
   expect(smoke).toContain('coding-terminal:ci')
   expect(restore).toContain('coding-terminal:ci')
 
-  expect(dockerfile).toMatch(/^USER bun$/m)
-  expect(dockerfile).toContain('RUN mkdir -p /data/workspaces && chown -R bun:bun /data')
+  expect(dockerfile).not.toMatch(/^USER bun$/m)
+  expect(dockerfile).toContain('COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh')
+  expect(dockerfile).toContain('apk add --no-cache su-exec')
+  expect(dockerfile).toContain('mkdir -p /data/workspaces')
+  expect(dockerfile).toContain('chown -R bun:bun /data')
   expect(dockerfile).toContain('VOLUME ["/data/workspaces"]')
   expect(dockerfile).toContain('EXPOSE 3000')
   expect(dockerfile).toContain('COPY src/server ./src/server')
+  expect(dockerfile).toContain('ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]')
   expect(dockerfile).toContain('CMD ["bun", "run", "src/server/index.ts"]')
+  expect(dockerfile).toContain('"su-exec", "bun", "bun", "-e"')
   expect(existsSync(join(projectRoot, 'src/server/index.ts'))).toBe(true)
+  expect(existsSync(join(projectRoot, 'docker-entrypoint.sh'))).toBe(true)
+  const entrypoint = readProjectFile('docker-entrypoint.sh')
+  expect(entrypoint).toContain('chown -R bun:bun "$workspace_dir"')
+  expect(entrypoint).toContain('exec su-exec bun:bun "$@"')
 
   for (const assignment of [
     'CONTAINER_RUNTIME=managed',
@@ -177,6 +195,75 @@ test('CI container image and runtime paths match the Dockerfile', () => {
   ]) {
     expect(dockerfile).toContain(assignment)
   }
+})
+
+test('Render Blueprint matches the staging setup and docs', () => {
+  type BlueprintEnv = {
+    key: string
+    value?: string
+    sync?: boolean
+    generateValue?: boolean
+  }
+  type BlueprintService = {
+    type?: string
+    name?: string
+    runtime?: string
+    plan?: string
+    branch?: string
+    numInstances?: number
+    healthCheckPath?: string
+    dockerfilePath?: string
+    dockerContext?: string
+    envVars?: BlueprintEnv[]
+    disk?: { name?: string; mountPath?: string; sizeGB?: number }
+  }
+  const blueprint = Bun.YAML.parse(readProjectFile('render.yaml')) as {
+    services?: BlueprintService[]
+  }
+  expect(blueprint.services).toHaveLength(1)
+  const service = blueprint.services![0]!
+  expect(service).toMatchObject({
+    type: "web",
+    name: "coding-terminal-staging",
+    runtime: "docker",
+    plan: "0.5c-512mb",
+    branch: "main",
+    numInstances: 1,
+    healthCheckPath: "/api/ready",
+    dockerfilePath: "./Dockerfile",
+    dockerContext: ".",
+    disk: {
+      name: "coding-terminal-data",
+      mountPath: "/data/workspaces",
+      sizeGB: 1,
+    },
+  })
+  const env = new Map((service.envVars ?? []).map((entry) => [entry.key, entry]))
+  expect(env.get("CONTAINER_RUNTIME")?.value).toBe("managed")
+  expect(env.get("TERMINAL_HOST")?.value).toBe("0.0.0.0")
+  expect(env.get("PORT")?.value).toBe("10000")
+  expect(env.get("TERMINAL_WORKSPACES_DIR")?.value).toBe("/data/workspaces")
+  expect(env.get("TRUST_PROXY")?.value).toBe("1")
+  expect(env.get("E2B_TEMPLATE")?.value).toBe(E2B_TEMPLATE_REFERENCE)
+  for (const key of ["E2B_API_KEY", "TERMINAL_ALLOWED_EMAILS", "TERMINAL_SIGN_IN_CODE"]) {
+    expect(env.get(key)?.sync).toBe(false)
+    expect(env.get(key)?.value).toBeUndefined()
+  }
+  for (const key of ["TERMINAL_SESSION_SECRET", "TERMINAL_METRICS_TOKEN"]) {
+    expect(env.get(key)?.generateValue).toBe(true)
+    expect(env.get(key)?.value).toBeUndefined()
+  }
+
+  const deploy = readProjectFile("DEPLOY.md")
+  const readme = readProjectFile("README.md")
+  expect(deploy).toContain("## Render staging")
+  expect(deploy).toContain("`render.yaml`")
+  expect(deploy).toContain("coding-terminal-staging.onrender.com")
+  expect(deploy).toContain("E2B_TEMPLATE=coding-terminal:v1")
+  expect(deploy).toContain("New → Blueprint")
+  expect(deploy).toContain("30 second")
+  expect(deploy).toContain("entrypoint")
+  expect(readme).toContain("render.yaml")
 })
 
 test('CI health, log, user, lock, and page checks match the Dockerfile and server', () => {
@@ -332,10 +419,21 @@ test('CI health, log, user, lock, and page checks match the Dockerfile and serve
   expect(smoke).toContain('-p 127.0.0.1:3000:3000')
   expect(restore).toContain('-p 127.0.0.1:3001:3000')
 
-  // Container user and workspace paths.
-  expect(smoke).toContain('test "$(docker exec coding-terminal-ci id -u)" = "1000"')
-  expect(smoke).toContain('test "$(docker exec coding-terminal-ci id -g)" = "1000"')
-  expect(smoke).toContain('test "$(docker exec coding-terminal-ci id -un)" = "bun"')
+  // The container entrypoint fixes the workspace owner as root, then the
+  // server process runs as the non-root bun user.
+  expect(smoke).toContain(
+    "test \"$(docker exec coding-terminal-ci stat -c '%u' /proc/1)\" = \"1000\"",
+  )
+  expect(smoke).toContain(
+    "test \"$(docker exec coding-terminal-ci stat -c '%g' /proc/1)\" = \"1000\"",
+  )
+  expect(smoke).toContain(
+    'test "$(docker exec -u bun coding-terminal-ci id -un)" = "bun"',
+  )
+  expect(smoke).toContain('docker exec -u bun coding-terminal-ci sh -eu -c')
+  expect(restore).toContain('test "$(stat -c "%u" /proc/1)" = "1000"')
+  expect(restore).toContain('test "$(stat -c "%g" /proc/1)" = "1000"')
+  expect(restore).toContain('docker exec -u bun "$app_name" sh -eu -c')
   expect(restore).toContain('test "$(id -u)" = "1000"')
   expect(restore).toContain('test "$(id -g)" = "1000"')
   expect(restore).toContain('-v "$restore_volume:/data/workspaces"')

@@ -21,10 +21,14 @@ COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --production
 COPY --from=build /app/dist ./dist
 COPY src/server ./src/server
-RUN mkdir -p /data/workspaces && chown -R bun:bun /data
-USER bun
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN apk add --no-cache su-exec \
+    && chmod 0755 /usr/local/bin/docker-entrypoint.sh \
+    && mkdir -p /data/workspaces \
+    && chown -R bun:bun /data
 EXPOSE 3000
 VOLUME ["/data/workspaces"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD ["bun", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || '3000') + '/api/ready').then(async (r) => { const h = await r.json(); process.exit(r.ok && h.ready === true ? 0 : 1) }).catch(() => process.exit(1))"]
+  CMD ["su-exec", "bun", "bun", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || '3000') + '/api/ready').then(async (r) => { const h = await r.json(); process.exit(r.ok && h.ready === true ? 0 : 1) }).catch(() => process.exit(1))"]
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["bun", "run", "src/server/index.ts"]

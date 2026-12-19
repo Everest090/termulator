@@ -29,7 +29,8 @@ With `bun run dev` running, `curl http://127.0.0.1:3000/api/health` must return
 HTTP 200 with `"ok": true`.
 
 To deploy with the managed E2B runtime, see [DEPLOY.md](DEPLOY.md). The repo
-includes a production `Dockerfile` and `.dockerignore`.
+includes a production `Dockerfile`, `.dockerignore`, and a `render.yaml`
+Blueprint for Render staging.
 
 `bun run test` sets up the image if needed and runs every test in `tests/`.
 The E2B tests are skipped unless `E2B_SMOKE=1`. Set `E2B_API_KEY` too so they

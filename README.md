@@ -29,8 +29,9 @@ With `bun run dev` running, `curl http://127.0.0.1:3000/api/health` must return
 HTTP 200 with `"ok": true`.
 
 To deploy with the managed E2B runtime, see [DEPLOY.md](DEPLOY.md). The repo
-includes a production `Dockerfile`, `.dockerignore`, and a `render.yaml`
-Blueprint for Render staging.
+includes a production `Dockerfile`, `.dockerignore`, a `render.yaml`
+Blueprint for Render staging, and a tested nginx HTTPS reverse proxy example
+at `deploy/nginx/coding-terminal.conf`.
 
 `bun run test` sets up the image if needed and runs every test in `tests/`.
 The E2B tests are skipped unless `E2B_SMOKE=1`. Set `E2B_API_KEY` too so they
@@ -530,18 +531,22 @@ Multiple browsers signed in as the same email share the per-user limits and
 saved workspace. The per-IP limit uses the socket address by default.
 Behind a trusted reverse proxy, set `TRUST_PROXY=1` to use the first address
 in `X-Forwarded-For`. Do not set it when clients can send their own
-`X-Forwarded-For` header. These limits are abuse guards, not a hardened
-sandbox.
+`X-Forwarded-For` header. The nginx example at
+`deploy/nginx/coding-terminal.conf` replaces any client `X-Forwarded-For`
+value with the real client address, so it is safe to use with
+`TRUST_PROXY=1`. These limits are abuse guards, not a hardened sandbox.
 
 The constants and messages live in `src/server/limits.ts` and
 `src/server/sandbox-limits.ts`, and `/api/health` reports the runtime name,
 bind address, sign-in configuration state, whether the workspace store can
 write and replace files (`workspaceStoreReady`), limit values, CPU limits and
-local memory and CPU quota modes (`cgroup` or `per-process`). `/api/ready`
+local memory and CPU quota modes (`cgroup` or `per-process`). `/api/health`
+is a liveness check and stays HTTP 200 during graceful shutdown. `/api/ready`
 returns HTTP 200 with `"ready": true` when the server can serve users. It
 returns HTTP 503 with `"ready": false` when the runtime is not ready, the
-workspace store is not writable, or sign-in is required but not configured.
-The Docker health check uses `/api/ready`.
+workspace store is not writable, sign-in is required but not configured, or
+the server is shutting down (`shuttingDown: true`). The Docker health check
+uses `/api/ready`.
 
 ### Audit logs and metrics
 

@@ -105,6 +105,8 @@ for each secret. `E2B_SMOKE` is only for the opt-in E2B tests.
   `Secure` flag.
 - The reverse proxy must pass WebSocket upgrades for `/ws`, accept request
   bodies of at least 33 MB, and allow idle connections longer than 15 minutes.
+  See [HTTPS reverse proxy example (nginx)](#https-reverse-proxy-example-nginx)
+  for a tested configuration that meets these requirements.
 - Give the process at least 75–90 seconds after `SIGTERM` to stop sessions
   and save files. The server waits up to 70 seconds: 15 seconds to stop the
   PTY, 30 seconds to save the workspace, 15 seconds to kill the sandbox and
@@ -202,6 +204,90 @@ bind mount or cloud disk. With a bind mount instead of a named volume, the
 entrypoint must be able to change the folder owner. Put the reverse proxy in
 front of `127.0.0.1:3000` and enable WebSocket forwarding for `/ws`.
 
+## HTTPS reverse proxy example (nginx)
+
+The repo includes a tested nginx example at
+[`deploy/nginx/coding-terminal.conf`](deploy/nginx/coding-terminal.conf). It:
+
+- serves HTTPS with TLS 1.2 and 1.3 and redirects HTTP to HTTPS;
+- forwards WebSocket upgrades for `/ws` with `proxy_http_version 1.1`;
+- accepts request bodies up to 33 MiB, the largest upload the app allows, and
+  rejects larger bodies at the proxy with HTTP 413;
+- sets one hour idle timeouts for proxies, uploads and slow clients, longer than
+  the 15 minute minimum;
+- sends `Host`, `X-Real-IP`, `X-Forwarded-Host` and `X-Forwarded-Proto: https`
+  so sign-in cookies get the `Secure` flag;
+- replaces any client `X-Forwarded-For` value with `$remote_addr`. The app uses
+  the first address in `X-Forwarded-For` when `TRUST_PROXY=1`, so replacing the
+  header stops a client from faking its IP address.
+
+To use the example on a host with a public DNS name:
+
+1. Point the domain's `A` and/or `AAAA` records at the host. Open ports 80
+   and 443 in the firewall.
+2. Install nginx and Certbot, then get a certificate. Stop nginx first if it is
+   already running. The hooks stop and start nginx during renewals so the
+   standalone challenge can bind port 80:
+
+   ```sh
+   sudo apt-get install -y nginx certbot
+   sudo certbot certonly --standalone \
+     --pre-hook "systemctl stop nginx" \
+     --post-hook "systemctl start nginx" \
+     -d terminal.example.com
+   ```
+
+   Replace `terminal.example.com` with your domain. Certbot writes the files
+   to `/etc/letsencrypt/live/terminal.example.com/`.
+3. Copy the example, replace every `terminal.example.com` with your domain,
+   enable the site and reload nginx:
+
+   ```sh
+   sudo cp deploy/nginx/coding-terminal.conf /etc/nginx/sites-available/coding-terminal.conf
+   ```
+
+   Edit `/etc/nginx/sites-available/coding-terminal.conf` and replace every
+   `terminal.example.com` with your domain. Then enable the site and reload
+   nginx:
+
+   ```sh
+   sudo ln -sf /etc/nginx/sites-available/coding-terminal.conf /etc/nginx/sites-enabled/coding-terminal.conf
+   sudo nginx -t
+   sudo systemctl reload nginx
+   ```
+
+4. Start the app on `127.0.0.1:3000` and set `TRUST_PROXY=1`. Keep the app
+   port private. With Docker, publish it to the host loopback with
+   `-p 127.0.0.1:3000:3000` instead of `-p 3000:3000`. On a bare host, set
+   `TERMINAL_HOST=127.0.0.1`. Do not open port 3000 to the public network.
+5. Check the proxy from another machine:
+
+   ```sh
+   curl -I http://terminal.example.com/api/ready
+   curl -fsS https://terminal.example.com/api/ready
+   curl -fsS https://terminal.example.com/api/health
+   ```
+
+   The first request returns HTTP 308 and points to HTTPS. The other two
+   return HTTP 200. Then open the HTTPS site, sign in, check that the browser
+   shows the sign-in cookie as `Secure`, start a terminal session, upload a
+   file, download `workspace.zip` and stop the session.
+
+The `tests/reverse-proxy.test.ts` test runs this example in nginx with a
+self-signed certificate. It checks the HTTP to HTTPS redirect, verified TLS,
+HTTPS readiness, the `Secure` cookie, `X-Forwarded-For` replacement with
+`TRUST_PROXY=1`, a 33 MiB request body, HTTP 413 for a larger body, a real
+WebSocket upgrade for the app `/ws`, and WebSocket frame echo through the
+tunnel. CI installs nginx and runs this test as part of `bun test`. Run it
+locally with:
+
+```sh
+bun test tests/reverse-proxy.test.ts
+```
+
+If nginx is not installed, the integration test is skipped outside CI. The
+static config checks still run.
+
 ## Render staging
 
 The repo includes `render.yaml`, a Blueprint for a paid Render staging web
@@ -278,8 +364,8 @@ Start the container again and check `/api/health` and a saved file.
 
 **Readiness:** `GET /api/ready` must return HTTP 200 with `"ready": true`.
 It returns HTTP 503 when the runtime is not ready, the workspace store is not
-writable, or sign-in is required and not configured. The response has these
-fields:
+writable, sign-in is required and not configured, or the server is shutting
+down. The response has these fields:
 
 ```json
 {
@@ -289,13 +375,15 @@ fields:
   "workspaceStoreReady": true,
   "runtime": "managed",
   "authConfigured": true,
-  "signInRequired": true
+  "signInRequired": true,
+  "shuttingDown": false
 }
 ```
 
-`/api/health` returns HTTP 200 even when `E2B_API_KEY` is missing or the
-workspace store is not writable, so use `/api/ready` or check the fields for
-readiness. The Docker health check uses `/api/ready`.
+`/api/health` is a liveness check. It returns HTTP 200 even when
+`E2B_API_KEY` is missing, the workspace store is not writable, or the server
+is shutting down. Use `/api/ready` for readiness and for load balancer health
+checks. The Docker health check uses `/api/ready`.
 
 In managed mode, `containerImageReady` only checks that `E2B_API_KEY` is not
 empty. The readiness route does not call E2B or check E2B quota, concurrency

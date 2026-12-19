@@ -384,6 +384,7 @@ test('managed runtime health reports a missing E2B key without failing HTTP', as
       runtime: 'managed',
       authConfigured: true,
       signInRequired: true,
+      shuttingDown: false,
     })
 
     const me = (await (await fetch(`${base}/api/auth/me`)).json()) as {
@@ -583,6 +584,7 @@ test('managed startup skips E2B checks only in a test context and logs a warning
       runtime: 'managed',
       authConfigured: true,
       signInRequired: true,
+      shuttingDown: false,
     })
     const meResponse = await fetch(`${server.base}/api/auth/me`)
     expect(meResponse.status).toBe(200)
@@ -613,6 +615,7 @@ test('readiness passes in open local development without sign-in settings and re
       runtime: 'local',
       authConfigured: false,
       signInRequired: false,
+      shuttingDown: false,
     })
     const head = await fetch(`${server.base}/api/ready`, { method: 'HEAD' })
     expect(head.status).toBe(200)
@@ -655,11 +658,50 @@ test('readiness fails in managed mode when sign-in is not configured', async () 
       runtime: 'managed',
       authConfigured: false,
       signInRequired: true,
+      shuttingDown: false,
     })
   } finally {
     await server.stop()
   }
   expect(await server.stderr).toContain(TEST_SKIP_E2B_RESET_WARNING)
+})
+
+test('readiness returns 503 during graceful shutdown while liveness stays 200', async () => {
+  const server = await startTestServer('observability-ready-shutdown-', {
+    CONTAINER_RUNTIME: 'managed',
+    E2B_API_KEY: 'ci-test-key',
+    E2B_API_URL: 'http://127.0.0.1:9',
+    NODE_ENV: 'test',
+    TERMINAL_TEST_SKIP_E2B_RESET: '1',
+    TERMINAL_TEST_PAUSE_SHUTDOWN_MS: '3000',
+  })
+  try {
+    const before = await fetch(`${server.base}/api/ready`)
+    expect(before.status).toBe(200)
+    expect(await before.json()).toMatchObject({ ready: true, shuttingDown: false })
+
+    server.proc.kill('SIGTERM')
+    const during = await waitFor('readiness to fail during shutdown', async () => {
+      try {
+        const response = await fetch(`${server.base}/api/ready`)
+        if (response.status !== 503) return false
+        return response
+      } catch {
+        return false
+      }
+    })
+    expect(await during.json()).toMatchObject({
+      ok: false,
+      ready: false,
+      shuttingDown: true,
+    })
+
+    const health = await fetch(`${server.base}/api/health`)
+    expect(health.status).toBe(200)
+    expect(await health.json()).toMatchObject({ ok: true })
+  } finally {
+    await server.stop()
+  }
 })
 
 async function expectMissingTemplateStartupFailure(
@@ -765,7 +807,12 @@ test('managed startup runs the template check in production even with the skip f
 async function startTestServer(
   prefix: string,
   envOverrides: Record<string, string> = {},
-): Promise<{ base: string; stop: () => Promise<void>; stderr: Promise<string> }> {
+): Promise<{
+  base: string
+  proc: ReturnType<typeof Bun.spawn>
+  stop: () => Promise<void>
+  stderr: Promise<string>
+}> {
   const port = await freePort()
   const tempRoot = mkdtempSync(join(projectRoot, '.runtime', prefix))
   const base = `http://127.0.0.1:${port}`
@@ -807,7 +854,7 @@ async function startTestServer(
     await stop()
     throw error
   }
-  return { base, stop, stderr }
+  return { base, proc, stop, stderr }
 }
 
 async function freePort(): Promise<number> {

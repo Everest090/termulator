@@ -25,6 +25,8 @@ jobs:
           fi
       - name: Prepare sandbox root filesystem
         run: bash scripts/setup-rootfs.sh
+      - name: Install nginx for the reverse proxy example test
+        run: sudo apt-get update && sudo apt-get install -y nginx
       - name: Typecheck
         run: bun run typecheck
       - name: Build client

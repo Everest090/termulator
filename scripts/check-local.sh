@@ -25,6 +25,7 @@ bun test \
   tests/client-session.test.ts \
   tests/managed-runtime.test.ts \
   tests/observability.test.ts \
+  tests/reverse-proxy.test.ts \
   tests/runtime.test.ts \
   tests/sandbox-cgroup.test.ts \
   tests/sandbox-cpu.test.ts \

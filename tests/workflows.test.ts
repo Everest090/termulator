@@ -281,6 +281,18 @@ test('CI health, log, user, lock, and page checks match the Dockerfile and serve
   expect(indexTs).toContain("url.pathname === '/api/ready'")
   expect(indexTs).toContain('function readinessSnapshot()')
   expect(indexTs).toContain('ready ? 200 : 503')
+  expect(indexTs).toContain('!shuttingDown')
+  expect(indexTs).toContain('shuttingDown,')
+  expect(indexTs).toContain('testPauseShutdownMs()')
+
+  // The test job installs nginx for the reverse proxy example integration test.
+  const ciWorkflow = Bun.YAML.parse(readProjectFile('.github/workflows/ci.yml')) as Workflow
+  const testSteps = ciWorkflow.jobs?.test?.steps ?? []
+  const nginxStep = testSteps.find(
+    (step) => step.name === 'Install nginx for the reverse proxy example test',
+  )
+  expect(nginxStep?.run).toBe('sudo apt-get update && sudo apt-get install -y nginx')
+  expect(testSteps.some((step) => step.run === 'bun test')).toBe(true)
 
   // Managed mode is always ready with a key, always requires sign-in, and
   // exposes the runtime name asserted by the workflow.

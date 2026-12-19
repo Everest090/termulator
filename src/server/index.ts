@@ -50,6 +50,7 @@ import {
 } from './session'
 import {
   TEST_SKIP_E2B_RESET_WARNING,
+  testPauseShutdownMs,
   testSkipE2BReset,
   testThrowOnRequest,
 } from './test-hooks'
@@ -148,6 +149,7 @@ const apiLimitsByIp = new RateLimiter(
 const uploadsInProgress = new Set<string>()
 const WORKSPACE_READY_CACHE_MS = 5000
 let workspaceReadyCache: { value: boolean; checkedAt: number } | null = null
+let shuttingDown = false
 function cachedWorkspaceStoreReady(): boolean {
   const now = Date.now()
   if (workspaceReadyCache && now - workspaceReadyCache.checkedAt < WORKSPACE_READY_CACHE_MS) {
@@ -163,7 +165,10 @@ function readinessSnapshot() {
   const authConfigured = auth.configured()
   const signInRequired = !localOpen
   const ready =
-    containerImageReady && workspaceStoreReady && (!signInRequired || authConfigured)
+    containerImageReady &&
+    workspaceStoreReady &&
+    (!signInRequired || authConfigured) &&
+    !shuttingDown
   return {
     ready,
     containerImageReady,
@@ -171,6 +176,7 @@ function readinessSnapshot() {
     runtime: runtime.name,
     authConfigured,
     signInRequired,
+    shuttingDown,
   }
 }
 const RATE_LIMIT_CLEANUP_MS = 60 * 1000
@@ -908,12 +914,13 @@ if (!runtime.ready()) {
   console.warn(runtime.notReadyMessage)
 }
 
-let shuttingDown = false
 async function shutdown(): Promise<void> {
   if (shuttingDown) return
   shuttingDown = true
   clearInterval(workspaceCleanup)
   clearInterval(rateLimitCleanup)
+  const pauseMs = testPauseShutdownMs()
+  if (pauseMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, pauseMs))
   await manager.shutdown()
   server.stop(true)
   process.exit(manager.shutdownTimedOut ? 1 : 0)

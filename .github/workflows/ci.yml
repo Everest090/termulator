@@ -162,7 +162,7 @@ jobs:
           trap cleanup EXIT
           ready=0
           for i in $(seq 1 20); do
-            if curl -fsS http://127.0.0.1:18080/ready >/dev/null 2>&1; then
+            if curl -sS -o /dev/null http://127.0.0.1:18080/ready 2>/dev/null; then
               ready=1
               break
             fi

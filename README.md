@@ -213,7 +213,9 @@ namespaces, the same kernel features Docker uses:
 The server enforces these limits:
 
 - A session stops 15 minutes after it starts.
-- A session stops 60 seconds after the browser disconnects.
+- A session stops 60 seconds after the browser disconnects. Buffered output
+  for that session is dropped at the timeout. A reconnect at or after the
+  timeout is refused, so reload the page to start a new session.
 - A pending sandbox start stops after 60 seconds if it is not ready. It releases its slot at once and stops any sandbox that finishes later.
 - A session stops when its total output passes 64 MB. Output sent before the session is ready counts toward this limit.
 - On server shutdown, the server rejects new terminal connections, cancels pending starts, and waits up to 70 seconds for active and starting sessions to stop and save files. If that deadline is reached, it logs an error and exits with status 1.
@@ -527,7 +529,9 @@ runtime then fails to start.
   server sends up to 1 MB of terminal output produced after it saw the browser
   disconnect or after a send failed. If more output was produced, older output
   is dropped and the page shows a short notice. Output produced during a
-  silent network drop before the server sees the drop can be missing.
+  silent network drop before the server sees the drop can be missing. A
+  reconnect that arrives at or after the 60 second timeout is refused and
+  cannot receive the buffered output. Reload the page to start a new session.
 
 A user is the signed-in email from the `ct_user` cookie. In open local
 development the user is `local@dev.local`. A browser cannot get a new user

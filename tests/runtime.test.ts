@@ -777,6 +777,112 @@ test('reconnect output keeps only the newest bytes and shows a drop notice', asy
   await manager.shutdown()
 })
 
+test('reconnect within the 60 second window keeps the sandbox and replays missed output', async () => {
+  let now = 1_700_000_000_000
+  const runtime = new FakeRuntime()
+  const manager = new SessionManager(runtime, new SessionLimiter(), 10, { now: () => now })
+  const first = new FakeSocket()
+  await manager.attach(sid(80), wid(80), '203.0.113.80', first, 'alice@example.test')
+  const container = runtime.containers.get(sid(80))!
+  manager.detach(sid(80), first)
+
+  now += 59_999
+  container.emitOutput('missed inside the window\r\n')
+  const second = new FakeSocket()
+  await manager.attach(sid(80), wid(80), '203.0.113.80', second, 'alice@example.test')
+
+  expect(runtime.startCalls).toBe(1)
+  expect(container.stopped).toBe(false)
+  expect(second.controls()).toContainEqual(expect.objectContaining({ type: 'ready' }))
+  expect(second.output()).toBe('missed inside the window\r\n')
+  expect(second.controls().some((message) => message.type === 'error')).toBe(false)
+  await manager.shutdown()
+})
+
+test('reconnect at the 60 second timeout is refused and drops missed output', async () => {
+  let now = 1_700_000_000_000
+  const runtime = new FakeRuntime()
+  const manager = new SessionManager(runtime, new SessionLimiter(), 10, { now: () => now })
+  const first = new FakeSocket()
+  await manager.attach(sid(81), wid(81), '203.0.113.81', first, 'alice@example.test')
+  const container = runtime.containers.get(sid(81))!
+  manager.detach(sid(81), first)
+
+  container.emitOutput('missed after the timeout\r\n')
+  now += 60_000
+  const late = new FakeSocket()
+  await manager.attach(sid(81), wid(81), '203.0.113.81', late, 'alice@example.test')
+
+  expect(runtime.startCalls).toBe(1)
+  expect(late.output()).toBe('')
+  expect(late.controls()).toContainEqual({
+    type: 'error',
+    message:
+      'This session closed after the browser disconnected. Reload the page to start a new session.',
+  })
+  expect(late.closed).toEqual({ code: 1013, reason: 'Closed' })
+  await waitFor('timed out session cleanup', () => container.stopped && manager.count() === 0)
+  expect(manager.reconnectTimedOut(sid(81))).toBe(true)
+
+  // A second attempt with the same old token is still refused.
+  const stale = new FakeSocket()
+  await manager.attach(sid(81), wid(81), '203.0.113.81', stale, 'alice@example.test')
+  expect(runtime.startCalls).toBe(1)
+  expect(stale.output()).toBe('')
+  expect(stale.controls()).toContainEqual({
+    type: 'error',
+    message:
+      'This session closed after the browser disconnected. Reload the page to start a new session.',
+  })
+  expect(stale.closed).toEqual({ code: 1013, reason: 'Closed' })
+  await manager.shutdown()
+})
+
+test('the sweeper stops a disconnected session after the 60 second window', async () => {
+  let now = 1_700_000_000_000
+  const runtime = new FakeRuntime()
+  const manager = new SessionManager(runtime, new SessionLimiter(), 10, { now: () => now })
+  const first = new FakeSocket()
+  await manager.attach(sid(82), wid(82), '203.0.113.82', first, 'alice@example.test')
+  const container = runtime.containers.get(sid(82))!
+  manager.detach(sid(82), first)
+  container.emitOutput('buffered while disconnected\r\n')
+
+  now += 59_999
+  manager.sweep()
+  expect(manager.count()).toBe(1)
+  expect(container.stopped).toBe(false)
+
+  now += 1
+  manager.sweep()
+  await waitFor('sweeper stop after the disconnect timeout', () =>
+    container.stopped && manager.count() === 0,
+  )
+  expect(manager.reconnectTimedOut(sid(82))).toBe(true)
+
+  // A stale reconnect with the timed-out session ID is refused even after the
+  // sweeper removed the old session, so it cannot start a sandbox by surprise.
+  const stale = new FakeSocket()
+  await manager.attach(sid(82), wid(82), '203.0.113.82', stale, 'alice@example.test')
+  expect(runtime.startCalls).toBe(1)
+  expect(stale.output()).toBe('')
+  expect(stale.controls()).toContainEqual({
+    type: 'error',
+    message:
+      'This session closed after the browser disconnected. Reload the page to start a new session.',
+  })
+  expect(stale.closed).toEqual({ code: 1013, reason: 'Closed' })
+
+  // A reload gets a fresh session cookie ID and starts a new sandbox with no
+  // old output.
+  const next = new FakeSocket()
+  await manager.attach(sid(83), wid(82), '203.0.113.82', next, 'alice@example.test')
+  expect(runtime.startCalls).toBe(2)
+  expect(next.controls()).toContainEqual(expect.objectContaining({ type: 'ready' }))
+  expect(next.output()).toBe('')
+  await manager.shutdown()
+})
+
 test('shutdown returns at its deadline when a start is hung', async () => {
   const runtime = new FakeRuntime()
   let releaseStart!: () => void

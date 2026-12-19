@@ -1,3 +1,4 @@
+import { RECONNECT_WINDOW_MS } from '../shared/timeouts'
 import type { ServerMessage } from '../shared/types'
 import {
   auditLog,
@@ -24,7 +25,9 @@ import { SHUTDOWN_TIMEOUT_MS, SESSION_TTL_MS, START_TIMEOUT_MS } from './timeout
 
 export { DEFAULT_MAX_SESSIONS, MAX_SESSIONS, parseMaxSessions } from './session-config'
 export { SHUTDOWN_TIMEOUT_MS, SESSION_TTL_MS, START_TIMEOUT_MS } from './timeouts'
-const DISCONNECT_GRACE_MS = 60 * 1000
+const DISCONNECTED_CLOSED_MESSAGE = 'Session closed after the browser disconnected.'
+const RECONNECT_EXPIRED_MESSAGE =
+  'This session closed after the browser disconnected. Reload the page to start a new session.'
 const MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 const RECONNECT_OUTPUT_LIMIT_BYTES = 1024 * 1024
 const ENCODER = new TextEncoder()
@@ -99,6 +102,7 @@ export type SessionManagerOptions = {
 
 export class SessionManager {
   private sessions = new Map<string, Session>()
+  private reconnectTimeouts = new Map<string, number>()
   private starting = new Map<string, PendingStart>()
   private cleaning = new Set<string>()
   private pendingCleanup = new Set<Promise<void>>()
@@ -143,6 +147,11 @@ export class SessionManager {
 
   startingCount(): number {
     return this.starting.size
+  }
+
+  /** True when this session stopped because its browser stayed away too long. */
+  reconnectTimedOut(id: string): boolean {
+    return this.reconnectTimeouts.has(id)
   }
 
   /** Save workspace files and remove containers left by an earlier server run. */
@@ -192,6 +201,13 @@ export class SessionManager {
         ws.close(1013, 'Ending')
         return
       }
+      if (this.disconnectedTooLong(existing, this.now())) {
+        void this.startEnd(existing, 'closed', DISCONNECTED_CLOSED_MESSAGE)
+        this.rejectStart(id, workspaceId, userKey, ip, 'reconnect-timeout')
+        this.sendJson(ws, { type: 'error', message: RECONNECT_EXPIRED_MESSAGE })
+        ws.close(1013, 'Closed')
+        return
+      }
       if (existing.socket && existing.socket !== ws) {
         existing.socket.close(4001, 'Replaced by a newer connection')
       }
@@ -204,6 +220,13 @@ export class SessionManager {
         sandboxCpuQuota: existing.container.sandboxCpuQuota,
       })
       this.replayReconnectOutput(existing, ws)
+      return
+    }
+
+    if (this.reconnectTimedOut(id)) {
+      this.rejectStart(id, workspaceId, userKey, ip, 'reconnect-timeout')
+      this.sendJson(ws, { type: 'error', message: RECONNECT_EXPIRED_MESSAGE })
+      ws.close(1013, 'Closed')
       return
     }
 
@@ -784,6 +807,7 @@ export class SessionManager {
     limit?: LimitStopKind,
   ): Promise<void> {
     if (session.done) return session.done
+    if (reason === 'closed') this.rememberReconnectTimeout(session.id)
     session.finished = true
     const durationMs = Math.max(0, this.now() - session.startedAt)
     const socket = session.socket
@@ -893,9 +917,26 @@ export class SessionManager {
       : `${message} Your files in /root are saved.`
   }
 
-  private sweep(now = this.now()): void {
+  private disconnectedTooLong(session: Session, now: number): boolean {
+    return session.idleSince !== null && now - session.idleSince >= RECONNECT_WINDOW_MS
+  }
+
+  private rememberReconnectTimeout(id: string): void {
+    if (!this.reconnectTimeouts.has(id) && this.reconnectTimeouts.size >= 1024) {
+      const oldest = this.reconnectTimeouts.keys().next().value
+      if (oldest !== undefined) this.reconnectTimeouts.delete(oldest)
+    }
+    this.reconnectTimeouts.set(id, this.now())
+  }
+
+  /** Runs one expiry and limiter cleanup pass. */
+  sweep(now = this.now()): void {
     const pruned = this.limiter.prune(now)
     if (pruned instanceof Promise) void pruned.catch(() => {})
+    const tombstoneCutoff = now - SESSION_TTL_MS
+    for (const [id, at] of this.reconnectTimeouts) {
+      if (at <= tombstoneCutoff) this.reconnectTimeouts.delete(id)
+    }
     for (const session of [...this.sessions.values()]) {
       if (session.finished) continue
       if (now >= session.expiresAt) {
@@ -905,11 +946,8 @@ export class SessionManager {
           'This session reached its 15 minute limit. Start a new session to keep working.',
           'session-time',
         )
-      } else if (
-        session.idleSince !== null &&
-        now - session.idleSince > DISCONNECT_GRACE_MS
-      ) {
-        void this.startEnd(session, 'closed', 'Session closed after the browser disconnected.')
+      } else if (this.disconnectedTooLong(session, now)) {
+        void this.startEnd(session, 'closed', DISCONNECTED_CLOSED_MESSAGE)
       }
     }
   }

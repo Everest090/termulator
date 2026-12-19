@@ -27,6 +27,7 @@ export type SessionRejectedReason =
   | 'ending'
   | 'starting'
   | 'not-ready'
+  | 'reconnect-timeout'
   | 'shutdown'
 
 export type PendingCancelReason =

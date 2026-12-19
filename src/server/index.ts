@@ -618,7 +618,7 @@ const server = Bun.serve<SocketData>({
       if (limited) return limited
       const cookies: string[] = []
       let id = sessionIdFrom(req)
-      if (!id) {
+      if (!id || manager.reconnectTimedOut(id)) {
         id = crypto.randomUUID()
         cookies.push(sessionCookieHeader(req, id))
       }

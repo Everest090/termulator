@@ -178,6 +178,7 @@ test('CI container image and runtime paths match the Dockerfile', () => {
   expect(dockerfile).toContain('VOLUME ["/data/workspaces"]')
   expect(dockerfile).toContain('EXPOSE 3000')
   expect(dockerfile).toContain('COPY src/server ./src/server')
+  expect(dockerfile).toContain('COPY src/shared ./src/shared')
   expect(dockerfile).toContain('ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]')
   expect(dockerfile).toContain('CMD ["bun", "run", "src/server/index.ts"]')
   expect(dockerfile).toContain('"su-exec", "bun", "bun", "-e"')

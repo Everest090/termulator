@@ -21,6 +21,7 @@ COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --production
 COPY --from=build /app/dist ./dist
 COPY src/server ./src/server
+COPY src/shared ./src/shared
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN apk add --no-cache su-exec \
     && chmod 0755 /usr/local/bin/docker-entrypoint.sh \

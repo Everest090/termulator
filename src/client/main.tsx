@@ -10,6 +10,7 @@ import { createRoot } from 'react-dom/client'
 import { Terminal as XTerm } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
+import { RECONNECT_WINDOW_MS } from '../shared/timeouts'
 import type { ClientMessage, ServerMessage } from '../shared/types'
 import { resolveSessionResponse, type SessionResponseBody } from './session-response'
 import './style.css'
@@ -37,7 +38,6 @@ type WorkspaceLevel = 'ok' | 'near' | 'over'
 
 const WORKSPACE_WARN_RATIO = 0.8
 const USAGE_POLL_MS = 5_000
-const RECONNECT_WINDOW_MS = 60_000
 const RECONNECT_DELAYS_MS = [250, 500, 1_000, 2_000, 4_000, 8_000, 15_000]
 
 function formatSize(bytes: number): string {

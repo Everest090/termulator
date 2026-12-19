@@ -1,10 +1,11 @@
 # Coding Terminal
 
 A website with a real terminal that runs on the server. On a shared server,
-users sign in through an email allowlist. Each signed-in account gets its own
-container, and commands run in a real Alpine Linux shell. Files in `/root` are
-saved for the next session of that account. Local development on the local
-runtime stays open without sign-in and listens on loopback only by default.
+users sign in with GitHub through an email allowlist. Each signed-in account
+gets its own container, and commands run in a real Alpine Linux shell. Files in
+`/root` are saved for the next session of that account. Local development on
+the local runtime can use a shared sign-in code and stays open without sign-in
+when no sign-in is set up; it listens on loopback only by default.
 
 The page started from the Freebuff `web-app` template. The notes demo, Worker
 API, D1 database and Cloudflare build were replaced by a Bun server with a
@@ -41,8 +42,9 @@ fails cleanly when `E2B_API_KEY` is missing or rejected.
 The E2B tests are skipped unless `E2B_SMOKE=1`. Set `E2B_API_KEY` too so they
 can run.
 The tests start their own server on a free port with separate instance and
-workspace folders and their own test allowlist and sign-in code, so they can
-run while the dev server is running. They sign in, start a session, run a
+workspace folders and their own test allowlist and local sign-in code (or a
+fake GitHub OAuth provider for OAuth tests), so they can run while the dev
+server is running. They sign in, start a session, run a
 command, check that host files and the network are hidden, and check that the
 container is stopped and its folder is removed on exit. They also check that
 per-sandbox process, memory, CPU and disk limits leave another session live,
@@ -64,9 +66,11 @@ uploads, zip downloads, usage, saved workspaces and restore without network
 calls. The opt-in E2B tests create real E2B sandboxes and check no network
 access, file upload and download, workspace save and restore, crash cleanup,
 and a terminal session through the app server.
-The auth test checks the email allowlist, signed cookies, sign-out, sign-in
-failure rate limits, API rate limits, shared rate limit state, open local
-development and the closed managed runtime. The e2e test starts two servers on
+The auth test checks the email allowlist, GitHub OAuth sign-in and callback
+checks, OAuth state and cookie expiry, local shared-code sign-in, signed
+cookies, sign-out, sign-in failure rate limits, API rate limits, shared rate
+limit state, open local development and the closed managed and production
+modes. The e2e test starts two servers on
 one workspace store and checks that their shared limit store enforces live
 session slots, the global session limit, API request limits and sign-in
 failure limits. The race test
@@ -94,35 +98,47 @@ the root filesystem if an earlier setup did not finish. `bun run
 start` starts the server without the download step and expects that folder to
 exist. The build writes the page to `dist/`.
 
-Sign-in comes from `.env` in the project root. Copy `.env.example` and set
-`TERMINAL_ALLOWED_EMAILS`, `TERMINAL_SIGN_IN_CODE` and
+Local sign-in comes from `.env` in the project root. Copy `.env.example` and
+set `TERMINAL_ALLOWED_EMAILS`, `TERMINAL_SIGN_IN_CODE` and
 `TERMINAL_SESSION_SECRET`. The local `.env` in this workspace has one preview
 account, `dev@local.test` with code `local-preview-code`, and sets
 `TERMINAL_LOCAL_OPEN=1` so local preview opens without sign-in. It also sets
 `TERMINAL_HOST=0.0.0.0` as an explicit override so the cloud preview can reach
 the server. Remove those flags to use the loopback-only default or test the
 sign-in flow locally. Without an allowlist and sign-in code, the local runtime
-opens as `local@dev.local` on loopback, while the managed runtime stays
-locked and shows a setup message. Change the allowlist values before any
-shared use.
+opens as `local@dev.local` on loopback. The managed runtime and production
+(`NODE_ENV=production`) stay locked and show a setup message when sign-in is
+not configured. Change the allowlist values before any shared use. To test
+GitHub sign-in locally, create a GitHub OAuth App with the callback URL
+`http://127.0.0.1:3000/api/auth/github/callback`, then set
+`GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET` and
+`TERMINAL_PUBLIC_URL=http://127.0.0.1:3000`. When GitHub OAuth is configured,
+it takes priority over the local shared code.
 
 ## How it works
 
-- `src/client/main.tsx` — xterm.js terminal view and sign-in form. It sends
-  keystrokes and window size over a WebSocket, writes binary frames to the
-  screen, shows the signed-in email or "Local development", and has buttons to
-  upload files, download the workspace as a zip and sign out.
+- `src/client/main.tsx` — xterm.js terminal view and sign-in form. It shows a
+  "Sign in with GitHub" button when GitHub OAuth is configured, or the local
+  development email and code form. It sends keystrokes and window size over a
+  WebSocket, writes binary frames to the screen, shows the signed-in email or
+  "Local development", and has buttons to upload files, download the workspace
+  as a zip and sign out.
 - `src/server/index.ts` — Bun HTTP and WebSocket server. It serves the built
-  page, handles allowlist sign-in and sign-out, sets a signed HttpOnly
-  `SameSite=Lax` account cookie and an HttpOnly session cookie, checks the
-  allowlist cookie on protected routes (or uses the open local account on the
-  local runtime), issues a signed token for `/ws`,
-  applies HTTP rate limits, and routes `/ws` to the session manager. The preview proxy
-  rewrites the `Host` header, so the token, not the `Host` header, proves the
-  WebSocket is same-site. It also serves the upload, download and usage endpoints.
+  page, handles GitHub OAuth start and callback, local shared-code sign-in and
+  sign-out, sets a signed HttpOnly `SameSite=Lax` account cookie and an HttpOnly
+  session cookie, checks the allowlist cookie on protected routes (or uses the
+  open local account on the local runtime), issues a signed token for `/ws`,
+  applies HTTP rate limits, and routes `/ws` to the session manager. The preview
+  proxy rewrites the `Host` header, so the token, not the `Host` header, proves
+  the WebSocket is same-site. It also serves the upload, download and usage
+  endpoints.
 - `src/server/auth.ts` — allowlist sign-in. It normalizes email addresses,
-  checks the shared sign-in code in constant time, signs and verifies the
-  `ct_user` cookie, and turns each email into a stable workspace ID.
+  signs and verifies the `ct_user` cookie and short-lived OAuth state, checks
+  the local shared sign-in code in constant time, and turns each email into a
+  stable workspace ID.
+- `src/server/github-oauth.ts` — GitHub OAuth client. It builds the authorize
+  URL, exchanges the one-time code on the server, and reads the verified email
+  list from GitHub. Client secrets and access tokens never reach the browser.
 - `src/server/upload.ts` — checks upload requests: file count, names, sizes,
   workspace limits, and safe writes into the live `/root` folder.
 - `src/server/archive.ts` — builds the workspace zip with the same size limits
@@ -240,10 +256,10 @@ The server enforces these limits:
   another host expires after 16 minutes without a check-in from its server.
   Limit sharing does not make live terminal sessions or WebSocket tokens work
   across server processes; run one server instance per deployment.
-- The app requires sign-in with an email allowlist and a shared sign-in code
-  on the managed runtime and when sign-in is configured. There is no public
-  anonymous access. Local development on the local runtime can run open. See
-  "Sign-in allowlist" below.
+- The app requires sign-in with an email allowlist and GitHub OAuth on the
+  managed runtime and in production. There is no public anonymous access.
+  Local development outside production can use the shared sign-in code, or
+  run open. See "Sign-in allowlist" below.
 
 Each local sandbox also has its own resource limits. Kernel limits and tmpfs
 caps are hard caps. Memory and CPU use one cgroup v2 cap per sandbox when
@@ -452,9 +468,12 @@ when they exit. `E2B_SMOKE_CRASH_TIMEOUT_MS` sets the crash session timeout
 
 ### Sign-in allowlist
 
-Sign-in uses an email allowlist and one shared sign-in code. No external
-identity provider is needed. Set these environment variables in `.env` (or in
-the server environment):
+Production sign-in uses GitHub OAuth and an email allowlist. Create a GitHub
+OAuth App under **GitHub → Settings → Developer settings → OAuth Apps → New
+OAuth App**. Set the **Authorization callback URL** to
+`https://<your-host>/api/auth/github/callback` and the homepage URL to your
+terminal URL. Set these environment variables in `.env` (or in the server
+environment):
 
 - `TERMINAL_HOST` — bind address for the server. When local development is
   open on the local runtime, the default is `127.0.0.1` (loopback only). Set a
@@ -464,15 +483,27 @@ the server environment):
 - `PORT` — port for the HTTP server. The default is `3000`. Must be a whole
   number from `1` to `65535`.
 - `TERMINAL_ALLOWED_EMAILS` — comma-separated email addresses that may sign
-  in. Matching ignores case and surrounding spaces.
-- `TERMINAL_SIGN_IN_CODE` — shared sign-in code. Use a long random value.
-- `TERMINAL_SESSION_SECRET` — secret that signs the `ct_user` cookie. Keep it
-  stable across restarts and use a long random value on a shared server. If it
-  is not set, the server warns at startup when sign-in is required, makes a
-  random secret, and all users must sign in again after a restart.
+  in. Matching ignores case and surrounding spaces. The GitHub account must
+  have one of these addresses as a verified email.
+- `GITHUB_OAUTH_CLIENT_ID` and `GITHUB_OAUTH_CLIENT_SECRET` — client values
+  from the GitHub OAuth App. Keep the client secret private. These are
+  required when `NODE_ENV=production`; the shared code is not accepted there.
+- `TERMINAL_PUBLIC_URL` — public base URL used to build the OAuth callback URL,
+  for example `https://terminal.example.com`. On Render,
+  `RENDER_EXTERNAL_URL` is used when this is unset. When both are unset, the
+  request origin is used. It must match the GitHub OAuth App callback URL.
+- `TERMINAL_SIGN_IN_CODE` — shared sign-in code for local development only.
+  Use a long random value. It is disabled when `NODE_ENV=production` or when
+  GitHub OAuth is configured. Local development and tests use it when GitHub
+  OAuth is not configured.
+- `TERMINAL_SESSION_SECRET` — secret that signs the `ct_user` cookie and OAuth
+  state. Keep it stable across restarts and use a long random value on a shared
+  server. If it is not set, the server warns at startup when sign-in is
+  required, makes a random secret, and all users must sign in again after a
+  restart.
 - `TERMINAL_LOCAL_OPEN` — set to `1` to open local development on the local
   runtime without sign-in, even when allowlist values are set. It is ignored
-  on the managed runtime.
+  on the managed runtime and in production.
 - `TERMINAL_MAX_SESSIONS` — maximum live sessions on the whole server. The
   default is `10`. Must be a positive whole number.
 - `TERMINAL_WORKSPACES_DIR` — folder for the persistent workspace store. Use
@@ -487,23 +518,43 @@ See `.env.example` for the template. The local workspace `.env` sets
 `TERMINAL_HOST=0.0.0.0` for the preview only. Change or remove these local
 values before any shared use.
 
-Local development is open when the local runtime has no allowlist and sign-in
-code, or when `TERMINAL_LOCAL_OPEN=1`. The open terminal uses the fixed local
-account `local@dev.local`, so per-user limits and saved files still work. When
-it is open, the server listens on `127.0.0.1` by default so other machines
-cannot reach the terminal. It warns when open local development listens on a
-non-loopback address because `TERMINAL_HOST` is set. The managed runtime
-always requires a configured allowlist and sign-in code and refuses to open,
+Local development is open when the local runtime has no sign-in configured
+(and is not in production), or when `TERMINAL_LOCAL_OPEN=1`. The open terminal
+uses the fixed local account `local@dev.local`, so per-user limits and saved
+files still work. When it is open, the server listens on `127.0.0.1` by
+default so other machines cannot reach the terminal. It warns when open local
+development listens on a non-loopback address because `TERMINAL_HOST` is set.
+The managed runtime and production always require sign-in and refuse to open,
 even with `TERMINAL_LOCAL_OPEN=1`.
 
-The page loads a sign-in form at `/`. `POST /api/auth/sign-in` with JSON
-`{ "email": "...", "code": "..." }` creates a signed HttpOnly `SameSite=Lax`
-`ct_user` cookie for 7 days and a fresh HttpOnly `ct_session` cookie.
-`GET /api/auth/me` reports whether the caller is signed
-in. `POST /api/auth/sign-out` ends the live session for that browser and
-clears the cookies. Wrong email or code gets the same error message, after a
-constant-time code check. Removing an email from the allowlist invalidates
-existing cookies for that email.
+The page shows **Sign in with GitHub** when GitHub OAuth is configured.
+`GET /api/auth/github/start` sets a signed, HttpOnly `ct_oauth_state` cookie for
+10 minutes and redirects to GitHub. GitHub redirects back to
+`GET /api/auth/github/callback` with a one-time code. The server checks the
+state cookie, exchanges the code on the server, reads the verified email list
+from GitHub, and checks the allowlist. Every verified email on the account is
+checked against the allowlist; when several match, the verified primary email
+is preferred. Unverified or unlisted emails are refused. On success the
+callback clears the state cookie, creates a signed
+HttpOnly `SameSite=Lax` `ct_user` cookie for 7 days and a fresh HttpOnly
+`ct_session` cookie, and redirects to `/`. The callback accepts only state
+values that match the cookie, carry a valid signature, and have not expired.
+The state cookie is cleared on every callback, so a callback cannot be replayed.
+
+For local development, the page shows an email and code form when GitHub OAuth
+is not configured and `TERMINAL_SIGN_IN_CODE` is set. `POST /api/auth/sign-in`
+with JSON `{ "email": "...", "code": "..." }` sets the same cookies. Wrong
+email or code gets the same error message, after a constant-time check. In
+production or when GitHub OAuth is configured, this endpoint refuses the
+shared code. `GET /api/auth/me` reports whether the caller is signed in and
+which sign-in methods are enabled. `POST /api/auth/sign-out` ends the live
+session for that browser and clears the cookies. Removing an email from the
+allowlist invalidates existing cookies for that email.
+
+GitHub OAuth failures redirect to `/?auth_error=<code>`, and the page shows a
+short message. Sign-in failures count toward the same limits for OAuth start
+and callback and for the local shared code: 5 failures per email and 10 per IP
+address in 10 minutes. Repeated OAuth start requests are also blocked per IP.
 
 All terminal and API routes (`/ws`, `/api/session`, `/api/session/end`, upload
 and download) require the allowlist cookie, except in open local development
@@ -512,10 +563,10 @@ its old session and starts a fresh session cookie. Each email has a stable
 workspace ID derived from the email, so clearing cookies or using another
 browser does not give a different saved workspace.
 
-This is a simple shared-code allowlist, not a full account system. It has no
-passwords, email verification or password reset. Keep the code and secret out
-of commits, rotate them if they leak, and use a real identity provider if you
-need individual accounts or stronger proof of identity.
+GitHub sign-in proves control of a verified GitHub email; it is not a full
+account system. It has no separate passwords or password reset. Keep the OAuth
+client secret, local shared code and session secret out of commits, rotate
+them if they leak, and use one GitHub OAuth App for each deployed callback URL.
 
 ### Per-user and per-IP limits
 
@@ -529,7 +580,8 @@ runtime then fails to start.
 - New session starts per signed-in email: 10 in 10 minutes.
 - New session starts per IP address: 20 in 10 minutes.
 - Sign-in failures per email: 5 in 10 minutes.
-- Sign-in failures per IP address: 10 in 10 minutes.
+- Sign-in failures per IP address: 10 in 10 minutes. These apply to GitHub
+  OAuth start and callback attempts and to local shared-code attempts.
 - Signed-in API requests per account: 60 in 60 seconds.
 - Signed-in API requests per IP address: 120 in 60 seconds.
 - Global live sessions: 10 by default. Set `TERMINAL_MAX_SESSIONS` to change it.
@@ -578,8 +630,8 @@ Operators can diagnose abuse and capacity from audit events and counters:
   record `session.started`, `session.ended`, `session.start_rejected`,
   `session.start_failed`, `session.start_cancelled`, `limit.stopped`,
   `workspace.pruned` and `sign_in.failed`. Session and sign-in events include
-  the account email and client IP. They never include the sign-in code,
-  cookies, terminal tokens or file contents. Set `TERMINAL_AUDIT_LOG` to write
+  the account email and client IP. They never include the sign-in code, OAuth
+  tokens, client secret, cookies, terminal tokens or file contents. Set `TERMINAL_AUDIT_LOG` to write
   to a file, or leave it unset to write to stdout. The server creates the log
   folder when it is missing.
 - `/api/metrics` returns JSON counters for one server process. It reports
@@ -772,7 +824,8 @@ The build output in `dist/` is a static Vite page, but the terminal needs the
 Bun server to start sandboxes. Freebuff Sites serves static files or Workers,
 so a published copy shows the page but cannot run a terminal. Cloudflare
 Workers also cannot run this server. For public hosting, run this Bun server on a host for long-running processes,
-set `CONTAINER_RUNTIME=managed` with `E2B_API_KEY`, and set a strong
-`TERMINAL_SIGN_IN_CODE` and `TERMINAL_SESSION_SECRET` plus the allowed emails.
+set `CONTAINER_RUNTIME=managed` with `E2B_API_KEY`, and set GitHub OAuth
+credentials (`GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET`),
+`TERMINAL_PUBLIC_URL`, `TERMINAL_SESSION_SECRET` and the allowed emails.
 The `Dockerfile` and [DEPLOY.md](DEPLOY.md) cover the image, persistent disk,
 secrets, host requirements, and health checks. Nothing is deployed yet.

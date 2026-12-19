@@ -400,9 +400,14 @@ test('managed runtime health reports a missing E2B key without failing HTTP when
 
     const me = (await (await fetch(`${base}/api/auth/me`)).json()) as {
       configured: boolean
+      methods: { github: boolean; code: boolean }
       signedIn: boolean
     }
-    expect(me).toEqual({ configured: true, signedIn: false })
+    expect(me).toEqual({
+      configured: true,
+      methods: { github: false, code: true },
+      signedIn: false,
+    })
   } finally {
     await stop()
   }
@@ -601,6 +606,7 @@ test('managed startup skips E2B checks only in a test context and logs a warning
     expect(meResponse.status).toBe(200)
     expect(await meResponse.json()).toEqual({
       configured: true,
+      methods: { github: false, code: true },
       signedIn: false,
     })
   } finally {

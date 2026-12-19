@@ -8,10 +8,15 @@ import {
   AUTH_COOKIE_MAX_AGE_SECONDS,
   LOCAL_DEV_EMAIL,
   normalizeEmail,
+  OAUTH_STATE_COOKIE,
+  OAUTH_STATE_MAX_AGE_SECONDS,
+  SHARED_CODE_DISABLED,
+  sharedCodeAllowed,
   SIGN_IN_NOT_CONFIGURED,
   workspaceIdForEmail,
 } from './auth'
 import { projectRoot } from './container'
+import { GitHubOAuth } from './github-oauth'
 import {
   API_RATE_WINDOW_MS,
   MAX_LIVE_SESSIONS_PER_IP,
@@ -72,13 +77,20 @@ const runtime = createContainerRuntime()
 const workspacesDir = defaultWorkspacesDir()
 const limitStore = new SharedLimitStore(workspacesDir)
 const manager = new SessionManager(runtime, new SessionLimiter(() => Date.now(), limitStore))
-const auth = new AllowlistAuth()
-// Local development runs on the local runtime. It is open when sign-in is not
-// configured, or when TERMINAL_LOCAL_OPEN=1 is set. Open local development
-// listens on loopback unless TERMINAL_HOST is set. The managed runtime always
-// requires sign-in so a public server cannot start in an open state.
+const githubOAuth = new GitHubOAuth()
+const auth = new AllowlistAuth({
+  githubConfigured: githubOAuth.configured(),
+  allowSharedCode: sharedCodeAllowed(runtime.name),
+})
+// Local development runs on the local runtime and only outside production.
+// It is open when sign-in is not configured, or when TERMINAL_LOCAL_OPEN=1 is
+// set. Open local development listens on loopback unless TERMINAL_HOST is set.
+// Production and the managed runtime always require sign-in so a public server
+// cannot start in an open state.
 const localOpen =
-  runtime.name === 'local' && (!auth.configured() || process.env.TERMINAL_LOCAL_OPEN === '1')
+  runtime.name === 'local' &&
+  process.env.NODE_ENV !== 'production' &&
+  (!auth.configured() || process.env.TERMINAL_LOCAL_OPEN === '1')
 const listen = resolveListenHost(process.env, localOpen)
 // Managed startup cleanup kills every sandbox tagged for this E2B project.
 // Hold a renewable lease first so a second server on the same workspace store
@@ -275,12 +287,53 @@ function authCookieHeader(req: Request, token: string): string {
   return `${AUTH_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${AUTH_COOKIE_MAX_AGE_SECONDS}${secureSuffix(req)}`
 }
 
+function oauthStateCookieHeader(req: Request, state: string): string {
+  return `${OAUTH_STATE_COOKIE}=${state}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${OAUTH_STATE_MAX_AGE_SECONDS}${secureSuffix(req)}`
+}
+
 function sessionCookieHeader(req: Request, id: string): string {
   return `${COOKIE}=${id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400${secureSuffix(req)}`
 }
 
 function clearCookieHeader(req: Request, name: string): string {
   return `${name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureSuffix(req)}`
+}
+
+function redirectResponse(
+  location: string,
+  cookies: string[] = [],
+  extraHeaders: Record<string, string> = {},
+  status = 303,
+): Response {
+  const headers = new Headers({
+    Location: location,
+    'Cache-Control': 'private, no-store',
+    ...extraHeaders,
+  })
+  for (const cookie of cookies) headers.append('Set-Cookie', cookie)
+  return new Response(null, { status, headers })
+}
+
+/** Public base URL for the GitHub OAuth callback. */
+function publicBaseUrl(req: Request): string {
+  const configured = (process.env.TERMINAL_PUBLIC_URL ?? process.env.RENDER_EXTERNAL_URL ?? '').trim()
+  if (configured) {
+    try {
+      return new URL(configured).origin
+    } catch {}
+  }
+  const forwardedProto = req.headers
+    .get('x-forwarded-proto')
+    ?.split(',')[0]
+    ?.trim()
+    .toLowerCase()
+  const proto = forwardedProto === 'https' ? 'https' : 'http'
+  const host = req.headers.get('host')?.trim() || new URL(req.url).host
+  return `${proto}://${host}`
+}
+
+function oauthRedirectUri(req: Request): string {
+  return `${publicBaseUrl(req)}/api/auth/github/callback`
 }
 
 function json(
@@ -301,6 +354,28 @@ function json(
 function currentUser(req: Request): string | null {
   if (localOpen) return LOCAL_DEV_EMAIL
   return auth.verifyToken(cookieValue(req, AUTH_COOKIE))
+}
+
+async function completeSignIn(
+  req: Request,
+  email: string,
+  extraCookies: string[] = [],
+): Promise<string[]> {
+  const previousUser = currentUser(req)
+  const previousSession = sessionIdFrom(req)
+  if (previousSession) {
+    await manager.endSession(
+      previousSession,
+      'stopped',
+      'You signed in again. Start a new session to continue.',
+      workspaceIdForEmail(previousUser ?? email),
+    )
+  }
+  return [
+    authCookieHeader(req, auth.createToken(email)),
+    sessionCookieHeader(req, crypto.randomUUID()),
+    ...extraCookies,
+  ]
 }
 
 async function blockedRetrySeconds(
@@ -471,10 +546,181 @@ const server = Bun.serve<SocketData>({
       const email = currentUser(req)
       return json({
         configured: auth.configured(),
+        methods: auth.methods(),
         signedIn: email !== null,
         ...(email ? { email } : {}),
         ...(localOpen ? { local: true } : {}),
       })
+    }
+
+    if (url.pathname === '/api/auth/github/start') {
+      if (req.method !== 'GET') return json({ error: 'Method not allowed.' }, 405)
+      const ip = normalizeClientIp(req, srv.requestIP(req)?.address)
+      if (!auth.methods().github) {
+        recordSignInFailure('not-configured', ip, null)
+        return json({ error: SIGN_IN_NOT_CONFIGURED }, 503)
+      }
+      if (localOpen) return redirectResponse('/', [], {}, 303)
+      let ipRetry: number
+      try {
+        ipRetry = await signInFailuresByIp.retryAfterSeconds(ip)
+      } catch (error) {
+        logError('Could not check sign-in attempts', error)
+        return json({ error: 'Could not check sign-in attempts. Please try again.' }, 503)
+      }
+      if (ipRetry > 0) {
+        const seconds = Math.max(1, ipRetry)
+        if ((req.headers.get('accept') ?? '').toLowerCase().includes('text/html')) {
+          if (shouldRecordRateLimit(`ip:${ip}`)) {
+            recordSignInFailure('rate-limited', ip, null, seconds)
+          }
+          return redirectResponse(
+            '/?auth_error=rate-limited',
+            [],
+            { 'Retry-After': String(seconds) },
+            303,
+          )
+        }
+        return signInRateLimitResponse(ipRetry, ip, null, `ip:${ip}`)
+      }
+      const state = auth.createOAuthState()
+      return redirectResponse(
+        githubOAuth.authorizeUrl(oauthRedirectUri(req), state),
+        [oauthStateCookieHeader(req, state)],
+        {},
+        302,
+      )
+    }
+
+    if (url.pathname === '/api/auth/github/callback') {
+      if (req.method !== 'GET') return json({ error: 'Method not allowed.' }, 405)
+      const ip = normalizeClientIp(req, srv.requestIP(req)?.address)
+      const clearState = () => clearCookieHeader(req, OAUTH_STATE_COOKIE)
+      const errorRedirect = (code: string, retryAfterSeconds?: number): Response =>
+        redirectResponse(
+          `/?auth_error=${encodeURIComponent(code)}`,
+          [clearState()],
+          retryAfterSeconds !== undefined && retryAfterSeconds > 0
+            ? { 'Retry-After': String(Math.max(1, retryAfterSeconds)) }
+            : {},
+          303,
+        )
+      const recordIpFailure = async (): Promise<void> => {
+        await Promise.resolve(signInFailuresByIp.record(ip)).catch((error) =>
+          logError('Could not record sign-in failure', error),
+        )
+      }
+      const failOAuth = async (
+        reason: SignInFailureReason,
+        errorCode: string,
+        email: string | null = null,
+        emailKey: string | null = null,
+      ): Promise<Response> => {
+        if (emailKey) {
+          await Promise.all([
+            Promise.resolve(signInFailuresByIp.record(ip)),
+            Promise.resolve(signInFailuresByEmail.record(emailKey)),
+          ]).catch((error) => logError('Could not record sign-in failure', error))
+        } else {
+          await recordIpFailure()
+        }
+        recordSignInFailure(reason, ip, email)
+        return errorRedirect(errorCode)
+      }
+
+      if (!auth.methods().github) {
+        recordSignInFailure('not-configured', ip, null)
+        return errorRedirect('not-configured')
+      }
+      let ipRetry: number
+      try {
+        ipRetry = await signInFailuresByIp.retryAfterSeconds(ip)
+      } catch (error) {
+        logError('Could not check sign-in attempts', error)
+        return errorRedirect('unavailable')
+      }
+      if (ipRetry > 0) {
+        if (shouldRecordRateLimit(`ip:${ip}:oauth`)) {
+          recordSignInFailure('rate-limited', ip, null, ipRetry)
+        }
+        return errorRedirect('rate-limited', ipRetry)
+      }
+
+      const stateParam = url.searchParams.get('state')
+      const stateCookie = cookieValue(req, OAUTH_STATE_COOKIE)
+      const stateValid = Boolean(
+        stateParam &&
+          stateCookie &&
+          tokensMatch(stateParam, stateCookie) &&
+          auth.verifyOAuthState(stateParam),
+      )
+      if (!stateValid) {
+        return failOAuth('oauth-state', 'oauth-state')
+      }
+
+      const providerError = url.searchParams.get('error')
+      if (providerError) {
+        return providerError === 'access_denied'
+          ? failOAuth('oauth-denied', 'oauth-denied')
+          : failOAuth('oauth-failed', 'oauth-failed')
+      }
+      const code = url.searchParams.get('code')?.trim() ?? ''
+      if (!code) return failOAuth('oauth-failed', 'oauth-failed')
+
+      const exchanged = await githubOAuth.exchangeCode(code, oauthRedirectUri(req))
+      if (!exchanged.ok) {
+        return exchanged.reason === 'unavailable'
+          ? failOAuth('oauth-unavailable', 'github-unavailable')
+          : failOAuth('oauth-failed', 'oauth-failed')
+      }
+      const profile = await githubOAuth.fetchVerifiedEmails(exchanged.accessToken)
+      if (!profile.ok) {
+        if (profile.reason === 'unverified') {
+          return failOAuth('email-unverified', 'email-unverified')
+        }
+        return profile.reason === 'unavailable'
+          ? failOAuth('oauth-unavailable', 'github-unavailable')
+          : failOAuth('oauth-failed', 'oauth-failed')
+      }
+      const verifiedEmails = profile.emails
+        .map(normalizeEmail)
+        .filter((candidate): candidate is string => candidate !== null)
+      if (verifiedEmails.length === 0) {
+        return failOAuth('email-unverified', 'email-unverified')
+      }
+      // Use the primary verified email when allowed; otherwise use another
+      // verified allowlisted email on the same GitHub account.
+      const email = verifiedEmails.find((candidate) => auth.allowedEmail(candidate))
+      const candidate = email ?? verifiedEmails[0]!
+
+      let retry: number | null
+      try {
+        retry = await blockedRetrySeconds(
+          signInFailuresByEmail,
+          candidate,
+          signInFailuresByIp,
+          ip,
+        )
+      } catch (error) {
+        logError('Could not check sign-in attempts', error)
+        return errorRedirect('unavailable')
+      }
+      if (retry !== null) {
+        if (shouldRecordRateLimit(`account:${ip}:${candidate}:oauth`)) {
+          recordSignInFailure('rate-limited', ip, candidate, retry)
+        }
+        return errorRedirect('rate-limited', retry)
+      }
+      if (!email) {
+        return failOAuth('not-allowed', 'not-allowed', candidate, candidate)
+      }
+
+      await Promise.all([
+        signInFailuresByIp.reset(ip),
+        signInFailuresByEmail.reset(email),
+      ]).catch((error) => logError('Could not reset sign-in failures', error))
+      const cookies = await completeSignIn(req, email, [clearState()])
+      return redirectResponse('/', cookies, {}, 303)
     }
 
     if (url.pathname === '/api/auth/sign-in') {
@@ -484,6 +730,9 @@ const server = Bun.serve<SocketData>({
       if (!auth.configured()) {
         recordSignInFailure('not-configured', ip, null)
         return json({ error: SIGN_IN_NOT_CONFIGURED }, 503)
+      }
+      if (!auth.methods().code) {
+        return json({ error: SHARED_CODE_DISABLED }, 403)
       }
       let ipRetry: number
       try {
@@ -558,20 +807,7 @@ const server = Bun.serve<SocketData>({
         signInFailuresByEmail.reset(emailKey),
       ]).catch((error) => logError('Could not reset sign-in failures', error))
 
-      const previousUser = currentUser(req)
-      const previousSession = sessionIdFrom(req)
-      if (previousSession) {
-        await manager.endSession(
-          previousSession,
-          'stopped',
-          'You signed in again. Start a new session to continue.',
-          workspaceIdForEmail(previousUser ?? result.email),
-        )
-      }
-      const cookies = [
-        authCookieHeader(req, auth.createToken(result.email)),
-        sessionCookieHeader(req, crypto.randomUUID()),
-      ]
+      const cookies = await completeSignIn(req, result.email)
       return json({ ok: true, email: result.email }, 200, cookies)
     }
 
@@ -905,7 +1141,9 @@ if (localOpen) {
 } else {
   if (!auth.configured()) {
     console.warn(
-      'Sign-in is not configured. Set TERMINAL_ALLOWED_EMAILS and TERMINAL_SIGN_IN_CODE.',
+      process.env.NODE_ENV === 'production'
+        ? 'Sign-in is not configured. Set TERMINAL_ALLOWED_EMAILS, GITHUB_OAUTH_CLIENT_ID and GITHUB_OAUTH_CLIENT_SECRET.'
+        : 'Sign-in is not configured. Set TERMINAL_ALLOWED_EMAILS and GITHUB_OAUTH_CLIENT_ID plus GITHUB_OAUTH_CLIENT_SECRET. For local development, you can set TERMINAL_SIGN_IN_CODE instead.',
     )
   }
   if (!auth.hasStableSessionSecret()) {

@@ -2,6 +2,8 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypt
 
 export const AUTH_COOKIE = 'ct_user'
 export const AUTH_COOKIE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
+export const OAUTH_STATE_COOKIE = 'ct_oauth_state'
+export const OAUTH_STATE_MAX_AGE_SECONDS = 10 * 60
 export const LOCAL_DEV_EMAIL = 'local@dev.local'
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
@@ -50,24 +52,46 @@ export type AllowlistAuthOptions = {
   allowedEmails?: string
   signInCode?: string
   sessionSecret?: string
+  /** True when GitHub OAuth client credentials are set. */
+  githubConfigured?: boolean
+  /** Shared code is for local development only. Defaults to non-production. */
+  allowSharedCode?: boolean
+}
+
+export type SignInMethods = {
+  github: boolean
+  code: boolean
 }
 
 export type SignInResult =
   | { ok: true; email: string }
   | { ok: false; error: string }
 
+/** Shared code is allowed for local development and tests, never in production. */
+export function sharedCodeAllowed(
+  runtimeName: string,
+  nodeEnv = process.env.NODE_ENV,
+): boolean {
+  if (nodeEnv === 'production') return false
+  return runtimeName === 'local' || nodeEnv === 'test'
+}
+
 const WRONG_CREDENTIALS = 'Email or sign-in code is not correct.'
 export const SIGN_IN_NOT_CONFIGURED = 'Sign-in is not set up on this server.'
+export const SHARED_CODE_DISABLED = 'Shared sign-in code is disabled. Sign in with GitHub.'
 
 /**
- * Simple allowlist sign-in. An allowed email and the shared sign-in code
- * create a signed, HttpOnly cookie. No external auth service is needed.
+ * Allowlist sign-in. GitHub OAuth is the production sign-in method. In local
+ * development (and tests), the shared sign-in code stays available when GitHub
+ * OAuth is not configured. A signed, HttpOnly cookie keeps the session.
  */
 export class AllowlistAuth {
   private readonly allowedEmails: Set<string>
   private readonly signInCode: string
   private readonly sessionSecret: string
   private readonly stableSessionSecret: boolean
+  private readonly githubConfigured: boolean
+  private readonly allowSharedCode: boolean
 
   constructor(options: AllowlistAuthOptions = {}) {
     const rawEmails = options.allowedEmails ?? process.env.TERMINAL_ALLOWED_EMAILS ?? ''
@@ -78,6 +102,8 @@ export class AllowlistAuth {
         .filter((email): email is string => email !== null),
     )
     this.signInCode = (options.signInCode ?? process.env.TERMINAL_SIGN_IN_CODE ?? '').trim()
+    this.githubConfigured = Boolean(options.githubConfigured)
+    this.allowSharedCode = options.allowSharedCode ?? process.env.NODE_ENV !== 'production'
     const configuredSecret = (
       options.sessionSecret ??
       process.env.TERMINAL_SESSION_SECRET ??
@@ -87,8 +113,31 @@ export class AllowlistAuth {
     this.sessionSecret = configuredSecret || randomBytes(32).toString('hex')
   }
 
+  private githubReady(): boolean {
+    return this.githubConfigured && this.allowedEmails.size > 0
+  }
+
+  private sharedCodeReady(): boolean {
+    return (
+      this.allowedEmails.size > 0 &&
+      this.allowSharedCode &&
+      this.signInCode.length > 0 &&
+      !this.githubReady()
+    )
+  }
+
   configured(): boolean {
-    return this.allowedEmails.size > 0 && this.signInCode.length > 0
+    return this.githubReady() || this.sharedCodeReady()
+  }
+
+  methods(): SignInMethods {
+    return { github: this.githubReady(), code: this.sharedCodeReady() }
+  }
+
+  /** Checks the allowlist and returns the normalized email. */
+  allowedEmail(emailInput: unknown): string | null {
+    const email = normalizeEmail(emailInput)
+    return email && this.allowedEmails.has(email) ? email : null
   }
 
   /** False when the server made a random secret and sign-ins end at restart. */
@@ -96,13 +145,18 @@ export class AllowlistAuth {
     return this.stableSessionSecret
   }
 
+  /** Local development shared-code sign-in. Disabled in production. */
   signIn(emailInput: unknown, codeInput: unknown): SignInResult {
-    if (!this.configured()) return { ok: false, error: SIGN_IN_NOT_CONFIGURED }
-    const email = normalizeEmail(emailInput)
+    if (!this.sharedCodeReady()) {
+      return {
+        ok: false,
+        error: this.githubReady() ? SHARED_CODE_DISABLED : SIGN_IN_NOT_CONFIGURED,
+      }
+    }
+    const email = this.allowedEmail(emailInput)
     const code = typeof codeInput === 'string' ? codeInput.trim() : ''
     const codeMatches = safeEqual(code, this.signInCode)
-    const allowed = email !== null && this.allowedEmails.has(email)
-    if (!allowed || !codeMatches) return { ok: false, error: WRONG_CREDENTIALS }
+    if (!email || !codeMatches) return { ok: false, error: WRONG_CREDENTIALS }
     return { ok: true, email }
   }
 
@@ -145,5 +199,33 @@ export class AllowlistAuth {
       return null
     }
     return normalized
+  }
+
+  /**
+   * Signed OAuth state with a short expiry. The same value goes in the
+   * authorize URL and an HttpOnly cookie, so a callback must match both and
+   * must not be expired or tampered with.
+   */
+  createOAuthState(now = Date.now()): string {
+    const expiresAt = now + OAUTH_STATE_MAX_AGE_SECONDS * 1000
+    const payload = `${randomBytes(24).toString('base64url')}.${expiresAt}`
+    const signature = createHmac('sha256', this.sessionSecret)
+      .update(`oauth-state:${payload}`)
+      .digest('base64url')
+    return `${payload}.${signature}`
+  }
+
+  verifyOAuthState(state: string | null | undefined, now = Date.now()): boolean {
+    if (!state) return false
+    const parts = state.split('.')
+    if (parts.length !== 3) return false
+    const [nonce, expiresText, signature] = parts
+    if (!nonce || !expiresText || !signature) return false
+    const expiresAt = Number(expiresText)
+    if (!Number.isSafeInteger(expiresAt) || expiresAt <= now) return false
+    const expected = createHmac('sha256', this.sessionSecret)
+      .update(`oauth-state:${nonce}.${expiresText}`)
+      .digest('base64url')
+    return tokensMatch(signature, expected)
   }
 }

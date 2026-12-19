@@ -308,10 +308,19 @@ test('Render Blueprint matches the staging setup and docs', () => {
   expect(env.get("TERMINAL_WORKSPACES_DIR")?.value).toBe("/data/workspaces")
   expect(env.get("TRUST_PROXY")?.value).toBe("1")
   expect(env.get("E2B_TEMPLATE")?.value).toBe(E2B_TEMPLATE_REFERENCE)
-  for (const key of ["E2B_API_KEY", "TERMINAL_ALLOWED_EMAILS", "TERMINAL_SIGN_IN_CODE"]) {
+  for (const key of [
+    "E2B_API_KEY",
+    "TERMINAL_ALLOWED_EMAILS",
+    "GITHUB_OAUTH_CLIENT_ID",
+    "GITHUB_OAUTH_CLIENT_SECRET",
+  ]) {
     expect(env.get(key)?.sync).toBe(false)
     expect(env.get(key)?.value).toBeUndefined()
   }
+  expect(env.get("TERMINAL_PUBLIC_URL")?.value).toBe(
+    "https://coding-terminal-staging.onrender.com",
+  )
+  expect(env.has("TERMINAL_SIGN_IN_CODE")).toBe(false)
   for (const key of ["TERMINAL_SESSION_SECRET", "TERMINAL_METRICS_TOKEN"]) {
     expect(env.get(key)?.generateValue).toBe(true)
     expect(env.get(key)?.value).toBeUndefined()
@@ -327,6 +336,12 @@ test('Render Blueprint matches the staging setup and docs', () => {
   expect(deploy).toContain("30 second")
   expect(deploy).toContain("entrypoint")
   expect(readme).toContain("render.yaml")
+  for (const text of [deploy, readme]) {
+    expect(text).toContain("GITHUB_OAUTH_CLIENT_ID")
+    expect(text).toContain("GITHUB_OAUTH_CLIENT_SECRET")
+    expect(text).toContain("TERMINAL_PUBLIC_URL")
+    expect(text).toContain("/api/auth/github/callback")
+  }
 })
 
 test('CI health, log, user, lock, and page checks match the Dockerfile and server', () => {
@@ -461,7 +476,7 @@ test('CI health, log, user, lock, and page checks match the Dockerfile and serve
   const warnings = [
     [
       'Sign-in is not configured.',
-      'Sign-in is not configured. Set TERMINAL_ALLOWED_EMAILS and TERMINAL_SIGN_IN_CODE.',
+      'Sign-in is not configured. Set TERMINAL_ALLOWED_EMAILS, GITHUB_OAUTH_CLIENT_ID and GITHUB_OAUTH_CLIENT_SECRET.',
     ],
     [
       'Managed sandboxes need sign-in.',

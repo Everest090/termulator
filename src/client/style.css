@@ -403,8 +403,13 @@ body {
   outline: none;
 }
 
-.auth-form .new-session {
+.auth-form .new-session,
+.auth-shell > .new-session {
   margin-top: 4px;
+}
+
+.auth-shell > .new-session {
+  align-self: flex-start;
 }
 
 .auth-error {

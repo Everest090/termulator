@@ -59,6 +59,23 @@ The image uses `/data/workspaces` by default.
    inside the sandbox to check blocked network access; the repo template also
    checks for `curl` at build time.
 
+## GitHub OAuth sign-in
+
+Create a GitHub OAuth App at **GitHub → Settings → Developer settings →
+OAuth Apps → New OAuth App**. Set the **Homepage URL** to your terminal URL
+and the **Authorization callback URL** to
+`https://<your-host>/api/auth/github/callback`. Use the same host as
+`TERMINAL_PUBLIC_URL`. Copy the Client ID and generate a Client Secret, then
+set `GITHUB_OAUTH_CLIENT_ID` and `GITHUB_OAUTH_CLIENT_SECRET`. Put each
+allowlisted address on the GitHub account as a verified email.
+
+The production image runs with `NODE_ENV=production`, so it accepts only
+GitHub OAuth for sign-in. The local shared code (`TERMINAL_SIGN_IN_CODE`) is
+disabled in production and is not needed for deployment. If both GitHub OAuth
+and the shared code are set outside production, GitHub OAuth takes priority.
+The OAuth callback requires `TERMINAL_PUBLIC_URL` to match the callback URL
+registered in the GitHub OAuth App.
+
 ## Secrets and settings
 
 Set secrets in the host secret manager. Do not commit them or pass them on the
@@ -69,8 +86,10 @@ command line in production.
 | `CONTAINER_RUNTIME` | Yes | No | `managed` |
 | `E2B_API_KEY` | Yes | **Yes** | E2B project API key; starts with `e2b_` |
 | `E2B_TEMPLATE` | No | No | Template reference; use `coding-terminal:v1` from this repo, or omit for the default template |
-| `TERMINAL_ALLOWED_EMAILS` | Yes | No | Comma-separated approved emails |
-| `TERMINAL_SIGN_IN_CODE` | Yes | **Yes** | Long random shared code |
+| `TERMINAL_ALLOWED_EMAILS` | Yes | No | Comma-separated approved emails; each must be a verified email on the GitHub account |
+| `GITHUB_OAUTH_CLIENT_ID` | Yes | No | Client ID from the GitHub OAuth App |
+| `GITHUB_OAUTH_CLIENT_SECRET` | Yes | **Yes** | Client Secret from the GitHub OAuth App |
+| `TERMINAL_PUBLIC_URL` | Yes | No | Public base URL, for example `https://terminal.example.com`; the OAuth callback is `<url>/api/auth/github/callback` |
 | `TERMINAL_SESSION_SECRET` | Yes | **Yes** | Long random value; keep it stable across restarts |
 | `TERMINAL_WORKSPACES_DIR` | Recommended | No | Absolute path on the persistent disk |
 | `TERMINAL_HOST` | Optional | No | Keep `0.0.0.0` in the documented container setup; bind the published host port to `127.0.0.1` behind a proxy |
@@ -80,9 +99,10 @@ command line in production.
 | `TERMINAL_METRICS_TOKEN` | Optional; set it to protect metrics | **Yes** | Bearer token required by `GET /api/metrics` when set |
 | `TRUST_PROXY` | Optional | No | Set to `1` only behind a trusted proxy that sets `X-Forwarded-For` |
 
-Do not set `TERMINAL_LOCAL_OPEN=1`. The managed runtime always requires
-sign-in. If `TERMINAL_SESSION_SECRET` is missing, the server makes a random
-secret at startup, so every user must sign in again after a restart.
+Do not set `TERMINAL_LOCAL_OPEN=1` or `TERMINAL_SIGN_IN_CODE` in a deployment.
+The managed runtime and production always require GitHub OAuth sign-in. If
+`TERMINAL_SESSION_SECRET` is missing, the server makes a random secret at
+startup, so every user must sign in again after a restart.
 
 Do not set `TERMINAL_TEST_SKIP_E2B_RESET=1` in a deployment. It skips managed
 startup E2B reclamation and the template check only when `NODE_ENV=test`, and
@@ -103,6 +123,10 @@ for each secret. `E2B_SMOKE` is only for the opt-in E2B tests.
 - Terminate TLS at a reverse proxy and forward traffic to the app port.
 - Set `X-Forwarded-Proto: https` at the proxy so sign-in cookies get the
   `Secure` flag.
+- Allow outbound HTTPS to `github.com` for the OAuth redirect and token exchange
+  and to `api.github.com` for the verified email lookup. Set
+  `TERMINAL_PUBLIC_URL` to the public HTTPS origin so the callback URL matches
+  the GitHub OAuth App.
 - The reverse proxy must pass WebSocket upgrades for `/ws`, accept request
   bodies of at least 33 MB, and allow idle connections longer than 15 minutes.
   See [HTTPS reverse proxy example (nginx)](#https-reverse-proxy-example-nginx)
@@ -186,7 +210,9 @@ The container job checks that the production image fails cleanly before
 listening when `E2B_API_KEY` is missing or rejected. CI runs `bun audit` for
 dependency advisories and scans the built image with Trivy for fixable HIGH and
 CRITICAL vulnerabilities. The container job also checks the backup restore
-flow.
+flow. The image smoke script starts a local fake GitHub OAuth provider so the
+production image signs in through its normal OAuth callback without a real
+GitHub account.
 
 Build the image:
 
@@ -267,10 +293,13 @@ To use the example on a host with a public DNS name:
    sudo systemctl reload nginx
    ```
 
-4. Start the app on `127.0.0.1:3000` and set `TRUST_PROXY=1`. Keep the app
-   port private. With Docker, publish it to the host loopback with
-   `-p 127.0.0.1:3000:3000` instead of `-p 3000:3000`. On a bare host, set
-   `TERMINAL_HOST=127.0.0.1`. Do not open port 3000 to the public network.
+4. Start the app on `127.0.0.1:3000` and set `TRUST_PROXY=1`. Set
+   `TERMINAL_PUBLIC_URL=https://terminal.example.com` and register
+   `https://terminal.example.com/api/auth/github/callback` as the GitHub OAuth
+   App callback URL. Keep the app port private. With Docker, publish it to the
+   host loopback with `-p 127.0.0.1:3000:3000` instead of `-p 3000:3000`. On a
+   bare host, set `TERMINAL_HOST=127.0.0.1`. Do not open port 3000 to the
+   public network.
 5. Check the proxy from another machine:
 
    ```sh
@@ -319,16 +348,25 @@ To create the staging service:
 
 1. Sign in at [Render](https://dashboard.render.com/) and connect the private
    GitHub repo `Everest090/coding-terminal`.
-2. Click **New → Blueprint** and select the repo. Render reads `render.yaml`
+2. Create a GitHub OAuth App for the staging URL. Set the homepage to
+   `https://coding-terminal-staging.onrender.com` and the authorization
+   callback URL to
+   `https://coding-terminal-staging.onrender.com/api/auth/github/callback`.
+   Copy its Client ID and create a Client Secret.
+3. Click **New → Blueprint** and select the repo. Render reads `render.yaml`
    from `main`.
-3. Enter values for the variables with `sync: false`: `E2B_API_KEY` from the
-   same E2B project as the template, `TERMINAL_ALLOWED_EMAILS`, and
-   `TERMINAL_SIGN_IN_CODE`. Render generates `TERMINAL_SESSION_SECRET` and
-   `TERMINAL_METRICS_TOKEN`. Confirm the paid plan and the 1 GB disk.
-4. Apply the Blueprint and wait for the build, deploy and health check to pass.
+4. Enter values for the variables with `sync: false`: `E2B_API_KEY` from the
+   same E2B project as the template, `TERMINAL_ALLOWED_EMAILS`,
+   `GITHUB_OAUTH_CLIENT_ID`, and `GITHUB_OAUTH_CLIENT_SECRET`. The Blueprint
+   sets `TERMINAL_PUBLIC_URL` to `https://coding-terminal-staging.onrender.com`.
+   Change it if you use another service URL or a custom domain, and update the
+   GitHub OAuth App callback URL to match. Render generates
+   `TERMINAL_SESSION_SECRET` and `TERMINAL_METRICS_TOKEN`. Confirm the paid plan
+   and the 1 GB disk.
+5. Apply the Blueprint and wait for the build, deploy and health check to pass.
    Open `https://coding-terminal-staging.onrender.com`.
-5. Sign in, run a command, upload a file, download `workspace.zip`, stop the
-   session, and check `/api/ready` and `/api/health`.
+6. Sign in with GitHub, run a command, upload a file, download `workspace.zip`,
+   stop the session, and check `/api/ready` and `/api/health`.
 
 Render limits for this setup:
 
@@ -423,7 +461,11 @@ updates.
 **Sign-in configuration:** `GET /api/auth/me` without a cookie should return:
 
 ```json
-{ "configured": true, "signedIn": false }
+{
+  "configured": true,
+  "methods": { "github": true, "code": false },
+  "signedIn": false
+}
 ```
 
 **Metrics:** `GET /api/metrics` returns `"runtime": "managed"` and session

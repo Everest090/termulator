@@ -27,8 +27,12 @@ services:
         sync: false
       - key: TERMINAL_ALLOWED_EMAILS
         sync: false
-      - key: TERMINAL_SIGN_IN_CODE
+      - key: GITHUB_OAUTH_CLIENT_ID
         sync: false
+      - key: GITHUB_OAUTH_CLIENT_SECRET
+        sync: false
+      - key: TERMINAL_PUBLIC_URL
+        value: https://coding-terminal-staging.onrender.com
       - key: TERMINAL_SESSION_SECRET
         generateValue: true
       - key: TERMINAL_METRICS_TOKEN

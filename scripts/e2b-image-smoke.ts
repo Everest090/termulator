@@ -1,17 +1,22 @@
 import { workspaceIdForEmail } from '../src/server/auth'
 import type { ServerMessage } from '../src/shared/types'
+import { startFakeGitHubOAuthServer } from './fake-github-oauth'
 
 /** Image tag built by the scheduled E2B smoke workflow. */
 export const E2B_SMOKE_IMAGE = 'coding-terminal:e2b-smoke'
 /** Fixed test account used only by the image E2B smoke workflow. */
 export const E2B_SMOKE_EMAIL = 'e2b-image-smoke@example.test'
-export const E2B_SMOKE_SIGN_IN_CODE = 'e2b-image-smoke-code-0123456789'
+export const E2B_SMOKE_OAUTH_CLIENT_ID = 'e2b-image-smoke-client-id'
+export const E2B_SMOKE_OAUTH_CLIENT_SECRET =
+  'e2b-image-smoke-oauth-secret-0123456789'
 export const E2B_SMOKE_SESSION_SECRET =
   'e2b-image-smoke-session-secret-0123456789abcdef'
 
 const CONTAINER_NAME = 'coding-terminal-e2b-smoke'
 const VOLUME_NAME = 'coding-terminal-e2b-smoke-data'
 const BASE_URL = 'http://127.0.0.1:3000'
+const FAKE_OAUTH_PORT = 18081
+const CONTAINER_OAUTH_URL = `http://host.docker.internal:${FAKE_OAUTH_PORT}`
 const READY_TIMEOUT_MS = 180_000
 const SESSION_READY_TIMEOUT_MS = 150_000
 const COMMAND_TIMEOUT_MS = 60_000
@@ -41,10 +46,20 @@ export function dockerRunArgs({ image, hasTemplate }: DockerRunArgsOptions): str
   ]
   if (hasTemplate) args.push('--env', 'E2B_TEMPLATE')
   args.push(
+    '--add-host',
+    'host.docker.internal:host-gateway',
     '-e',
     `TERMINAL_ALLOWED_EMAILS=${E2B_SMOKE_EMAIL}`,
     '-e',
-    `TERMINAL_SIGN_IN_CODE=${E2B_SMOKE_SIGN_IN_CODE}`,
+    `GITHUB_OAUTH_CLIENT_ID=${E2B_SMOKE_OAUTH_CLIENT_ID}`,
+    '-e',
+    `GITHUB_OAUTH_CLIENT_SECRET=${E2B_SMOKE_OAUTH_CLIENT_SECRET}`,
+    '-e',
+    `TERMINAL_GITHUB_OAUTH_BASE_URL=${CONTAINER_OAUTH_URL}`,
+    '-e',
+    `TERMINAL_GITHUB_API_BASE_URL=${CONTAINER_OAUTH_URL}`,
+    '-e',
+    `TERMINAL_PUBLIC_URL=${BASE_URL}`,
     '-e',
     `TERMINAL_SESSION_SECRET=${E2B_SMOKE_SESSION_SECRET}`,
     image,
@@ -242,7 +257,8 @@ async function openSessionSocket(base: string, jar: CookieJar): Promise<LiveSock
 
 export type RunTerminalSessionOptions = {
   email?: string
-  code?: string
+  /** Host URL for the fake OAuth provider when its container URL differs. */
+  oauthAuthorizeBaseUrl?: string
   readyTimeoutMs?: number
   expectManagedQuotas?: boolean
   commandTimeoutMs?: number
@@ -261,25 +277,61 @@ export type TerminalSessionResult = {
  * checks that the server reports cleanup. This uses the same browser API as
  * the web page and the real server tests.
  */
+async function signInWithGitHub(
+  base: string,
+  jar: CookieJar,
+  options: RunTerminalSessionOptions,
+): Promise<void> {
+  const start = await fetch(`${base}/api/auth/github/start`, { redirect: 'manual' })
+  absorbCookies(start.headers, jar)
+  const authorizeLocation = start.headers.get('location')
+  if (start.status !== 302 || !authorizeLocation) {
+    const body = await start.text()
+    throw new Error(
+      `GitHub sign-in start failed with HTTP ${start.status}: ${body.slice(0, 200)}`,
+    )
+  }
+  let authorizeUrl = new URL(authorizeLocation)
+  if (options.oauthAuthorizeBaseUrl) {
+    const replacement = new URL(options.oauthAuthorizeBaseUrl)
+    authorizeUrl = new URL(
+      `${authorizeUrl.pathname}${authorizeUrl.search}`,
+      replacement.origin,
+    )
+  }
+  const authorize = await fetch(authorizeUrl, {
+    redirect: 'manual',
+    headers: { Cookie: cookieHeader(jar) },
+  })
+  absorbCookies(authorize.headers, jar)
+  const callbackLocation = authorize.headers.get('location')
+  if (authorize.status !== 302 || !callbackLocation) {
+    const body = await authorize.text()
+    throw new Error(
+      `Fake GitHub authorize failed with HTTP ${authorize.status}: ${body.slice(0, 200)}`,
+    )
+  }
+  const callback = await fetch(callbackLocation, {
+    redirect: 'manual',
+    headers: { Cookie: cookieHeader(jar) },
+  })
+  absorbCookies(callback.headers, jar)
+  const finishLocation = callback.headers.get('location')
+  if (callback.status !== 303 || finishLocation !== '/' || !jar.has('ct_user')) {
+    const body = await callback.text()
+    throw new Error(
+      `GitHub sign-in callback failed with HTTP ${callback.status} (${finishLocation ?? 'no redirect'}): ${body.slice(0, 200)}`,
+    )
+  }
+}
+
 export async function runTerminalSession(
   base: string,
   options: RunTerminalSessionOptions = {},
 ): Promise<TerminalSessionResult> {
   const email = options.email ?? E2B_SMOKE_EMAIL
-  const code = options.code ?? E2B_SMOKE_SIGN_IN_CODE
   const jar: CookieJar = new Map()
-  const signInResponse = await fetch(`${base}/api/auth/sign-in`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email, code }),
-  })
-  if (!signInResponse.ok) {
-    const body = await signInResponse.text()
-    throw new Error(
-      `Sign-in failed with HTTP ${signInResponse.status}: ${body.slice(0, 200)}`,
-    )
-  }
-  absorbCookies(signInResponse.headers, jar)
+  await signInWithGitHub(base, jar, options)
 
   const socket = await openSessionSocket(base, jar)
   let sessionEnded = false
@@ -445,6 +497,13 @@ async function runDockerSmoke(): Promise<void> {
 
   docker(['rm', '-f', CONTAINER_NAME], { allowFailure: true })
   docker(['volume', 'rm', VOLUME_NAME], { allowFailure: true })
+  const fakeOAuth = await startFakeGitHubOAuthServer({
+    hostname: '0.0.0.0',
+    port: FAKE_OAUTH_PORT,
+    clientId: E2B_SMOKE_OAUTH_CLIENT_ID,
+    clientSecret: E2B_SMOKE_OAUTH_CLIENT_SECRET,
+    email: E2B_SMOKE_EMAIL,
+  })
   let started = false
   try {
     docker(['volume', 'create', VOLUME_NAME])
@@ -471,7 +530,9 @@ async function runDockerSmoke(): Promise<void> {
       throw new Error(`Unexpected production image health response: ${JSON.stringify(health)}`)
     }
 
-    const session = await runTerminalSession(BASE_URL)
+    const session = await runTerminalSession(BASE_URL, {
+      oauthAuthorizeBaseUrl: fakeOAuth.localUrl,
+    })
     const savedPath = `/data/workspaces/${workspaceIdForEmail(session.email)}/root/e2b-image-smoke.txt`
     const saved = docker(['exec', '-u', 'bun', CONTAINER_NAME, 'cat', savedPath])
     if (saved.stdout !== session.savedContent) {
@@ -492,6 +553,7 @@ async function runDockerSmoke(): Promise<void> {
     }
     throw error
   } finally {
+    await fakeOAuth.stop()
     // Prefer a graceful stop so server shutdown can stop any live sandbox
     // before the container is removed.
     if (started) {

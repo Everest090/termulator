@@ -45,6 +45,12 @@ export type SignInFailureReason =
   | 'bad-request'
   | 'body-too-large'
   | 'not-configured'
+  | 'oauth-state'
+  | 'oauth-denied'
+  | 'oauth-failed'
+  | 'oauth-unavailable'
+  | 'email-unverified'
+  | 'not-allowed'
 
 export type AuditEvent =
   | {

@@ -17,10 +17,30 @@ import './style.css'
 
 type Status = 'connecting' | 'reconnecting' | 'ready' | 'ended' | 'error'
 
+type SignInMethods = { github: boolean; code: boolean }
+
 type AuthState =
   | { status: 'checking' }
-  | { status: 'signed-out'; configured: boolean }
+  | { status: 'signed-out'; configured: boolean; methods: SignInMethods }
   | { status: 'signed-in'; email: string; local?: boolean }
+
+const AUTH_ERROR_MESSAGES: Record<string, string> = {
+  'not-allowed': 'That GitHub email is not on the allowlist for this server.',
+  'email-unverified': 'GitHub did not return a verified email address for your account.',
+  'oauth-denied': 'GitHub sign-in was canceled.',
+  'oauth-state': 'Your sign-in request expired or was not valid. Please try again.',
+  'oauth-failed': 'GitHub sign-in could not be completed. Please try again.',
+  'github-unavailable': 'GitHub sign-in is not available now. Please try again.',
+  'rate-limited': 'Too many sign-in attempts. Wait a few minutes and try again.',
+  'not-configured': 'Sign-in is not set up on this server.',
+  unavailable: 'Could not reach the terminal server. Please try again.',
+}
+
+function initialAuthError(): string {
+  const code = new URLSearchParams(window.location.search).get('auth_error')
+  if (!code) return ''
+  return AUTH_ERROR_MESSAGES[code] ?? 'Could not sign in. Please try again.'
+}
 
 type WorkspaceUsage = {
   bytes: number
@@ -116,15 +136,24 @@ function Brand() {
 
 function SignIn({
   configured,
+  methods,
   onSignedIn,
 }: {
   configured: boolean
+  methods: SignInMethods
   onSignedIn: (email: string) => void
 }) {
   const [email, setEmail] = useState('')
   const [code, setCode] = useState('')
-  const [error, setError] = useState('')
+  const [error, setError] = useState(initialAuthError)
   const [submitting, setSubmitting] = useState(false)
+
+  useEffect(() => {
+    const url = new URL(window.location.href)
+    if (!url.searchParams.has('auth_error')) return
+    url.searchParams.delete('auth_error')
+    window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`)
+  }, [])
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -162,49 +191,77 @@ function SignIn({
         <h1 className="auth-title" id="signin-title">
           Sign in
         </h1>
-        <p className="auth-copy">
-          This terminal is limited to approved email addresses. Enter your email and the
-          sign-in code for this server.
-        </p>
         {!configured ? (
-          <p className="auth-error" role="alert">
-            Sign-in is not set up on this server. Set <code>TERMINAL_ALLOWED_EMAILS</code>{' '}
-            and <code>TERMINAL_SIGN_IN_CODE</code>.
-          </p>
-        ) : (
-          <form className="auth-form" onSubmit={(event) => void submit(event)}>
-            <label>
-              <span>Email address</span>
-              <input
-                type="email"
-                name="email"
-                autoComplete="username"
-                autoFocus
-                required
-                value={email}
-                onChange={(event) => setEmail(event.target.value)}
-              />
-            </label>
-            <label>
-              <span>Sign-in code</span>
-              <input
-                type="password"
-                name="code"
-                autoComplete="current-password"
-                required
-                value={code}
-                onChange={(event) => setCode(event.target.value)}
-              />
-            </label>
+          <>
+            <p className="auth-copy">
+              This terminal is limited to approved email addresses.
+            </p>
+            <p className="auth-error" role="alert">
+              Sign-in is not set up on this server. Set <code>TERMINAL_ALLOWED_EMAILS</code>,{' '}
+              <code>GITHUB_OAUTH_CLIENT_ID</code>, and{' '}
+              <code>GITHUB_OAUTH_CLIENT_SECRET</code>. For local development, you can set{' '}
+              <code>TERMINAL_SIGN_IN_CODE</code> instead.
+            </p>
+          </>
+        ) : methods.github ? (
+          <>
+            <p className="auth-copy">
+              This terminal is limited to approved email addresses. Sign in with GitHub. Your
+              verified GitHub email must be on the allowlist.
+            </p>
             {error && (
               <p className="auth-error" role="alert">
                 {error}
               </p>
             )}
-            <button type="submit" className="new-session" disabled={submitting}>
-              {submitting ? 'Signing in…' : 'Sign in'}
+            <button
+              type="button"
+              className="new-session"
+              onClick={() => window.location.assign('/api/auth/github/start')}
+            >
+              Sign in with GitHub
             </button>
-          </form>
+          </>
+        ) : (
+          <>
+            <p className="auth-copy">
+              Local development sign-in. Enter an approved email and the sign-in code for this
+              server.
+            </p>
+            <form className="auth-form" onSubmit={(event) => void submit(event)}>
+              <label>
+                <span>Email address</span>
+                <input
+                  type="email"
+                  name="email"
+                  autoComplete="username"
+                  autoFocus
+                  required
+                  value={email}
+                  onChange={(event) => setEmail(event.target.value)}
+                />
+              </label>
+              <label>
+                <span>Sign-in code</span>
+                <input
+                  type="password"
+                  name="code"
+                  autoComplete="current-password"
+                  required
+                  value={code}
+                  onChange={(event) => setCode(event.target.value)}
+                />
+              </label>
+              {error && (
+                <p className="auth-error" role="alert">
+                  {error}
+                </p>
+              )}
+              <button type="submit" className="new-session" disabled={submitting}>
+                {submitting ? 'Signing in…' : 'Sign in'}
+              </button>
+            </form>
+          </>
         )}
       </section>
     </main>
@@ -270,6 +327,7 @@ function App() {
         const response = await fetch('/api/auth/me', { cache: 'no-store' })
         const body = (await response.json().catch(() => null)) as {
           configured?: boolean
+          methods?: { github?: boolean; code?: boolean }
           signedIn?: boolean
           email?: string
           local?: boolean
@@ -278,10 +336,23 @@ function App() {
         if (body?.signedIn && body.email) {
           setAuth({ status: 'signed-in', email: body.email, local: Boolean(body.local) })
         } else {
-          setAuth({ status: 'signed-out', configured: body?.configured !== false })
+          setAuth({
+            status: 'signed-out',
+            configured: body?.configured !== false,
+            methods: {
+              github: Boolean(body?.methods?.github),
+              code: body?.methods?.code !== false,
+            },
+          })
         }
       } catch {
-        if (!cancelled) setAuth({ status: 'signed-out', configured: true })
+        if (!cancelled) {
+          setAuth({
+            status: 'signed-out',
+            configured: true,
+            methods: { github: false, code: true },
+          })
+        }
       }
     }
     void check()
@@ -691,6 +762,7 @@ function App() {
     return (
       <SignIn
         configured={auth.configured}
+        methods={auth.methods}
         onSignedIn={(email) => {
           setStatus('connecting')
           setNotice('Starting your sandbox…')

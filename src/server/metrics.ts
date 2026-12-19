@@ -56,6 +56,12 @@ const SIGN_IN_FAILURE_REASONS: SignInFailureReason[] = [
   'bad-request',
   'body-too-large',
   'not-configured',
+  'oauth-state',
+  'oauth-denied',
+  'oauth-failed',
+  'oauth-unavailable',
+  'email-unverified',
+  'not-allowed',
 ]
 
 function zeroCounts<K extends string>(keys: readonly K[]): Record<K, number> {

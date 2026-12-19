@@ -7,8 +7,14 @@ import {
   AUTH_COOKIE_MAX_AGE_SECONDS,
   LOCAL_DEV_EMAIL,
   normalizeEmail,
+  OAUTH_STATE_COOKIE,
+  OAUTH_STATE_MAX_AGE_SECONDS,
+  SHARED_CODE_DISABLED,
+  sharedCodeAllowed,
+  SIGN_IN_NOT_CONFIGURED,
   workspaceIdForEmail,
 } from '../src/server/auth'
+import { GitHubOAuth } from '../src/server/github-oauth'
 import { projectRoot } from '../src/server/container'
 import {
   MAX_REQUESTS_PER_USER,
@@ -18,12 +24,14 @@ import {
   SharedLimitStore,
 } from '../src/server/limits'
 import { isLoopbackHost, parsePort, resolveListenHost } from '../src/server/listen'
+import { startFakeGitHubOAuthServer } from '../scripts/fake-github-oauth'
 import {
   absorbCookies,
   authTestEnv,
   cookieHeader,
   signIn,
   TEST_SIGN_IN_CODE,
+  TEST_SESSION_SECRET,
   type CookieJar,
 } from './test-helpers'
 
@@ -57,7 +65,9 @@ async function freePort(): Promise<number> {
   return port
 }
 
-async function startTestServer(envOverrides: Record<string, string> = {}): Promise<{
+type EnvOverrides = Record<string, string> | ((base: string) => Record<string, string>)
+
+async function startTestServer(envOverrides: EnvOverrides = {}): Promise<{
   base: string
   tempRoot: string
   proc: ReturnType<typeof Bun.spawn>
@@ -65,12 +75,14 @@ async function startTestServer(envOverrides: Record<string, string> = {}): Promi
   const port = await freePort()
   const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-auth-'))
   const base = `http://127.0.0.1:${port}`
+  const overrides =
+    typeof envOverrides === 'function' ? envOverrides(base) : envOverrides
   const proc = Bun.spawn([process.execPath, 'src/server/index.ts'], {
     cwd: projectRoot,
     env: {
       ...process.env,
       ...authTestEnv(),
-      ...envOverrides,
+      ...overrides,
       PORT: String(port),
       TERMINAL_INSTANCES_DIR: join(tempRoot, 'instances'),
       TERMINAL_WORKSPACES_DIR: join(tempRoot, 'workspaces'),
@@ -154,6 +166,66 @@ test('AllowlistAuth checks allowlist emails, code and signed tokens', () => {
   })
   expect(unconfigured.configured()).toBe(false)
   expect(unconfigured.signIn('alice@example.test', 'x').ok).toBe(false)
+
+  // Production disables the shared code. GitHub OAuth is then the only method.
+  const productionCodeOnly = new AllowlistAuth({
+    allowedEmails: 'alice@example.test',
+    signInCode: 'secret-code',
+    sessionSecret: 'unit-secret',
+    allowSharedCode: false,
+  })
+  expect(productionCodeOnly.configured()).toBe(false)
+  expect(productionCodeOnly.methods()).toEqual({ github: false, code: false })
+  expect(productionCodeOnly.signIn('alice@example.test', 'secret-code').ok).toBe(false)
+
+  const githubAuth = new AllowlistAuth({
+    allowedEmails: 'alice@example.test',
+    signInCode: 'secret-code',
+    sessionSecret: 'unit-secret',
+    githubConfigured: true,
+  })
+  expect(githubAuth.configured()).toBe(true)
+  expect(githubAuth.methods()).toEqual({ github: true, code: false })
+  expect(githubAuth.signIn('alice@example.test', 'secret-code')).toEqual({
+    ok: false,
+    error: SHARED_CODE_DISABLED,
+  })
+  expect(githubAuth.allowedEmail(' ALICE@example.test ')).toBe('alice@example.test')
+  expect(githubAuth.allowedEmail('eve@example.test')).toBeNull()
+
+  // OAuth state is signed and expires after 10 minutes.
+  const state = auth.createOAuthState(1_000)
+  expect(auth.verifyOAuthState(state, 1_000)).toBe(true)
+  expect(
+    auth.verifyOAuthState(state, 1_000 + OAUTH_STATE_MAX_AGE_SECONDS * 1000 - 1),
+  ).toBe(true)
+  expect(
+    auth.verifyOAuthState(state, 1_000 + OAUTH_STATE_MAX_AGE_SECONDS * 1000),
+  ).toBe(false)
+  expect(auth.verifyOAuthState(`${state}x`, 1_000)).toBe(false)
+  expect(auth.verifyOAuthState('not-a-state', 1_000)).toBe(false)
+  expect(auth.verifyOAuthState(null, 1_000)).toBe(false)
+  const otherSecret = new AllowlistAuth({
+    allowedEmails: 'alice@example.test',
+    sessionSecret: 'other-secret',
+  })
+  expect(otherSecret.verifyOAuthState(state, 1_000)).toBe(false)
+
+  // The shared code is for local development and tests only.
+  expect(sharedCodeAllowed('local', undefined)).toBe(true)
+  expect(sharedCodeAllowed('local', 'development')).toBe(true)
+  expect(sharedCodeAllowed('local', 'production')).toBe(false)
+  expect(sharedCodeAllowed('managed', 'test')).toBe(true)
+  expect(sharedCodeAllowed('managed', 'development')).toBe(false)
+  expect(sharedCodeAllowed('managed', '')).toBe(false)
+  expect(sharedCodeAllowed('local', '')).toBe(true)
+  expect(sharedCodeAllowed('managed', 'production')).toBe(false)
+  expect(
+    auth.verifyToken(
+      auth.createToken('alice@example.test', 1_000),
+      1_000 + AUTH_COOKIE_MAX_AGE_SECONDS * 1000,
+    ),
+  ).toBeNull()
 
   expect(normalizeEmail('bad')).toBeNull()
   expect(normalizeEmail(' A@B.test ')).toBe('a@b.test')
@@ -378,9 +450,14 @@ test('allowlist sign-in gates the app and rate-limits failed attempts', async ()
   try {
     const signedOut = (await (await fetch(`${base}/api/auth/me`)).json()) as {
       configured: boolean
+      methods: { github: boolean; code: boolean }
       signedIn: boolean
     }
-    expect(signedOut).toEqual({ configured: true, signedIn: false })
+    expect(signedOut).toEqual({
+      configured: true,
+      methods: { github: false, code: true },
+      signedIn: false,
+    })
     expect((await fetch(`${base}/api/session`)).status).toBe(401)
     expect((await fetch(`${base}/api/workspace/download`)).status).toBe(401)
     expect((await fetch(`${base}/ws`)).status).toBe(401)
@@ -405,9 +482,15 @@ test('allowlist sign-in gates the app and rate-limits failed attempts', async ()
 
     const me = (await (
       await fetch(`${base}/api/auth/me`, { headers: { Cookie: cookieHeader(jar) } })
-    ).json()) as { configured: boolean; signedIn: boolean; email: string }
+    ).json()) as {
+      configured: boolean
+      methods: { github: boolean; code: boolean }
+      signedIn: boolean
+      email: string
+    }
     expect(me).toEqual({
       configured: true,
+      methods: { github: false, code: true },
       signedIn: true,
       email: 'alice@example.test',
     })
@@ -485,12 +568,14 @@ test('local development is open without sign-in and uses one local account', asy
   try {
     const me = (await (await fetch(`${base}/api/auth/me`)).json()) as {
       configured: boolean
+      methods: { github: boolean; code: boolean }
       signedIn: boolean
       email: string
       local: boolean
     }
     expect(me).toEqual({
       configured: false,
+      methods: { github: false, code: false },
       signedIn: true,
       email: LOCAL_DEV_EMAIL,
       local: true,
@@ -538,12 +623,14 @@ test('TERMINAL_LOCAL_OPEN opens local development even when sign-in is configure
   try {
     const me = (await (await fetch(`${base}/api/auth/me`)).json()) as {
       configured: boolean
+      methods: { github: boolean; code: boolean }
       signedIn: boolean
       email: string
       local: boolean
     }
     expect(me).toEqual({
       configured: true,
+      methods: { github: false, code: true },
       signedIn: true,
       email: LOCAL_DEV_EMAIL,
       local: true,
@@ -590,9 +677,14 @@ test('managed runtime requires sign-in even without auth settings or local open'
   try {
     const me = (await (await fetch(`${base}/api/auth/me`)).json()) as {
       configured: boolean
+      methods: { github: boolean; code: boolean }
       signedIn: boolean
     }
-    expect(me).toEqual({ configured: false, signedIn: false })
+    expect(me).toEqual({
+      configured: false,
+      methods: { github: false, code: false },
+      signedIn: false,
+    })
     const health = (await (await fetch(`${base}/api/health`)).json()) as {
       signInRequired: boolean
       listenHost: string
@@ -609,6 +701,437 @@ test('managed runtime requires sign-in even without auth settings or local open'
     expect(signInResponse.status).toBe(503)
   } finally {
     await stopTestServer(proc, tempRoot)
+  }
+})
+
+test('GitHubOAuth builds authorize URLs and handles provider responses', async () => {
+  type Handler = (url: URL, init: RequestInit) => Response | Promise<Response>
+  const make = (handler: Handler) =>
+    new GitHubOAuth({
+      clientId: 'client-id',
+      clientSecret: 'client-secret',
+      oauthBaseUrl: 'https://github.example',
+      apiBaseUrl: 'https://api.github.example',
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        const raw =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        return handler(new URL(raw), init ?? {})
+      }) as typeof fetch,
+    })
+
+  expect(new GitHubOAuth({ clientId: '', clientSecret: '' }).configured()).toBe(false)
+  const oauth = make(() => new Response('', { status: 500 }))
+  expect(oauth.configured()).toBe(true)
+  const authorizeUrl = new URL(oauth.authorizeUrl('https://terminal.example/cb', 'state-1'))
+  expect(`${authorizeUrl.origin}${authorizeUrl.pathname}`).toBe(
+    'https://github.example/login/oauth/authorize',
+  )
+  expect(authorizeUrl.searchParams.get('client_id')).toBe('client-id')
+  expect(authorizeUrl.searchParams.get('redirect_uri')).toBe('https://terminal.example/cb')
+  expect(authorizeUrl.searchParams.get('scope')).toBe('user:email')
+  expect(authorizeUrl.searchParams.get('state')).toBe('state-1')
+
+  expect(
+    await make(() => new Response('', { status: 500 })).exchangeCode('code', 'cb'),
+  ).toEqual({ ok: false, reason: 'unavailable' })
+  expect(
+    await make(() => new Response('', { status: 400 })).exchangeCode('code', 'cb'),
+  ).toEqual({ ok: false, reason: 'rejected' })
+  expect(
+    await make(() => Response.json({ error: 'bad_verification_code' })).exchangeCode('code', 'cb'),
+  ).toEqual({ ok: false, reason: 'rejected' })
+  expect(
+    await make(() => {
+      throw new Error('offline')
+    }).exchangeCode('code', 'cb'),
+  ).toEqual({ ok: false, reason: 'unavailable' })
+  expect(
+    await make(() => Response.json({ access_token: 'token-1' })).exchangeCode('code', 'cb'),
+  ).toEqual({ ok: true, accessToken: 'token-1' })
+
+  let emailUrl = ''
+  const listing = make((url) => {
+    emailUrl = url.toString()
+    return Response.json([
+      { email: 'SECONDARY@Example.test', primary: false, verified: true },
+      { email: 'primary@example.test', primary: true, verified: true },
+      { email: 'unverified@example.test', primary: false, verified: false },
+    ])
+  })
+  expect(await listing.fetchVerifiedEmails('token')).toEqual({
+    ok: true,
+    emails: ['primary@example.test', 'secondary@example.test'],
+  })
+  expect(new URL(emailUrl).searchParams.get('per_page')).toBe('100')
+  expect(await make(() => Response.json([])).fetchVerifiedEmails('token')).toEqual({
+    ok: false,
+    reason: 'unverified',
+  })
+  expect(
+    await make(() => Response.json({ message: 'Bad credentials' }, { status: 401 })).fetchVerifiedEmails(
+      'token',
+    ),
+  ).toEqual({ ok: false, reason: 'failed' })
+  expect(
+    await make(() => new Response('', { status: 503 })).fetchVerifiedEmails('token'),
+  ).toEqual({ ok: false, reason: 'unavailable' })
+  expect(
+    await make(() => Response.json({ not: 'an array' })).fetchVerifiedEmails('token'),
+  ).toEqual({ ok: false, reason: 'unavailable' })
+  expect(
+    await make(() => {
+      throw new Error('offline')
+    }).fetchVerifiedEmails('token'),
+  ).toEqual({ ok: false, reason: 'unavailable' })
+})
+
+async function startOAuthFlow(
+  base: string,
+  jar: CookieJar,
+  providerUrl: string,
+): Promise<{ authorizeUrl: URL; authorize: Response; callbackUrl: string }> {
+  const start = await fetch(`${base}/api/auth/github/start`, { redirect: 'manual' })
+  absorbCookies(start, jar)
+  expect(start.status).toBe(302)
+  const authorizeLocation = start.headers.get('location')
+  if (!authorizeLocation) throw new Error('GitHub start response had no redirect location.')
+  const authorizeUrl = new URL(authorizeLocation)
+  expect(`${authorizeUrl.origin}${authorizeUrl.pathname}`).toBe(
+    `${providerUrl}/login/oauth/authorize`,
+  )
+  const authorize = await fetch(authorizeLocation, { redirect: 'manual' })
+  expect(authorize.status).toBe(302)
+  const callbackUrl = authorize.headers.get('location')
+  if (!callbackUrl) throw new Error('Fake GitHub authorize response had no redirect location.')
+  return { authorizeUrl, authorize, callbackUrl }
+}
+
+async function finishOAuthFlow(
+  base: string,
+  callbackUrl: string,
+  jar: CookieJar,
+): Promise<Response> {
+  // The callback URL uses the public URL; send it to the local test server.
+  const target = new URL(callbackUrl, base)
+  const callback = await fetch(`${base}${target.pathname}${target.search}`, {
+    redirect: 'manual',
+    headers: { Cookie: cookieHeader(jar) },
+  })
+  absorbCookies(callback, jar)
+  return callback
+}
+
+test('GitHub OAuth signs in only verified allowlisted emails in production', async () => {
+  const fake = await startFakeGitHubOAuthServer({
+    clientId: 'test-github-client-id',
+    clientSecret: 'test-github-client-secret',
+    emails: [
+      { email: 'primary@example.test', primary: true, verified: true },
+      { email: 'alice@example.test', primary: false, verified: true },
+    ],
+  })
+  try {
+    const { base, proc, tempRoot } = await startTestServer((baseUrl) => ({
+      NODE_ENV: 'production',
+      TERMINAL_LOCAL_OPEN: '1',
+      TERMINAL_ALLOWED_EMAILS: 'alice@example.test,bob@example.test',
+      TERMINAL_SIGN_IN_CODE: TEST_SIGN_IN_CODE,
+      GITHUB_OAUTH_CLIENT_ID: fake.clientId,
+      GITHUB_OAUTH_CLIENT_SECRET: fake.clientSecret,
+      TERMINAL_GITHUB_OAUTH_BASE_URL: fake.url,
+      TERMINAL_GITHUB_API_BASE_URL: fake.url,
+      TERMINAL_PUBLIC_URL: 'https://terminal.example.test',
+    }))
+    try {
+      const signedOut = (await (await fetch(`${base}/api/auth/me`)).json()) as {
+        configured: boolean
+        methods: { github: boolean; code: boolean }
+        signedIn: boolean
+      }
+      // Production ignores TERMINAL_LOCAL_OPEN and uses GitHub OAuth only.
+      expect(signedOut).toEqual({
+        configured: true,
+        methods: { github: true, code: false },
+        signedIn: false,
+      })
+
+      const sharedCode = await signIn(base, new Map(), 'alice@example.test', TEST_SIGN_IN_CODE)
+      expect(sharedCode.status).toBe(403)
+      expect(await sharedCode.json()).toEqual({ error: SHARED_CODE_DISABLED })
+      expect(sharedCode.headers.getSetCookie()).toEqual([])
+
+      const jar: CookieJar = new Map()
+      const start = await fetch(`${base}/api/auth/github/start`, { redirect: 'manual' })
+      const startCookies = absorbCookies(start, jar)
+      expect(start.status).toBe(302)
+      const stateCookie = startCookies.find((cookie) =>
+        cookie.startsWith(`${OAUTH_STATE_COOKIE}=`),
+      )
+      expect(stateCookie).toBeTruthy()
+      expect(stateCookie).toContain('HttpOnly')
+      expect(stateCookie).toContain('SameSite=Lax')
+      expect(stateCookie).toContain(`Max-Age=${OAUTH_STATE_MAX_AGE_SECONDS}`)
+      const authorizeLocation = start.headers.get('location')
+      expect(authorizeLocation).toBeTruthy()
+      const authorizeUrl = new URL(authorizeLocation!)
+      expect(`${authorizeUrl.origin}${authorizeUrl.pathname}`).toBe(
+        `${fake.url}/login/oauth/authorize`,
+      )
+      expect(authorizeUrl.searchParams.get('client_id')).toBe(fake.clientId)
+      expect(authorizeUrl.searchParams.get('redirect_uri')).toBe(
+        'https://terminal.example.test/api/auth/github/callback',
+      )
+      expect(authorizeUrl.searchParams.get('scope')).toContain('user:email')
+      const state = authorizeUrl.searchParams.get('state')
+      expect(state).toBe(jar.get(OAUTH_STATE_COOKIE) ?? null)
+
+      const authorize = await fetch(authorizeLocation!, { redirect: 'manual' })
+      expect(authorize.status).toBe(302)
+      const callbackLocation = authorize.headers.get('location')
+      expect(callbackLocation).toStartWith(
+        'https://terminal.example.test/api/auth/github/callback?',
+      )
+      const callback = await finishOAuthFlow(base, callbackLocation!, jar)
+      expect(callback.status).toBe(303)
+      expect(callback.headers.get('location')).toBe('/')
+      expect(jar.has('ct_user')).toBe(true)
+      expect(jar.has('ct_session')).toBe(true)
+      expect(jar.has(OAUTH_STATE_COOKIE)).toBe(false)
+      expect(callback.headers.getSetCookie().some((c) => c.startsWith(`${OAUTH_STATE_COOKIE}=;`))).toBe(
+        true,
+      )
+
+      const me = (await (
+        await fetch(`${base}/api/auth/me`, { headers: { Cookie: cookieHeader(jar) } })
+      ).json()) as {
+        configured: boolean
+        methods: { github: boolean; code: boolean }
+        signedIn: boolean
+        email: string
+      }
+      expect(me).toEqual({
+        configured: true,
+        methods: { github: true, code: false },
+        signedIn: true,
+        email: 'alice@example.test',
+      })
+      expect(
+        (await fetch(`${base}/api/session`, { headers: { Cookie: cookieHeader(jar) } })).status,
+      ).toBe(200)
+
+      // The callback state cannot be replayed, and the one-time code stays used.
+      const replayJar: CookieJar = new Map()
+      const replay = await finishOAuthFlow(base, callbackLocation!, replayJar)
+      expect(replay.status).toBe(303)
+      expect(replay.headers.get('location')).toBe('/?auth_error=oauth-state')
+      expect(replayJar.has('ct_user')).toBe(false)
+      expect(
+        fake.requests.filter((request) => request === 'POST /login/oauth/access_token'),
+      ).toHaveLength(1)
+
+      // A canceled GitHub authorization does not sign in.
+      fake.denyAuthorization(true)
+      const deniedJar: CookieJar = new Map()
+      const deniedFlow = await startOAuthFlow(base, deniedJar, fake.url)
+      expect(deniedFlow.authorize.headers.get('location')).toContain('error=access_denied')
+      const denied = await finishOAuthFlow(base, deniedFlow.callbackUrl, deniedJar)
+      expect(denied.status).toBe(303)
+      expect(denied.headers.get('location')).toBe('/?auth_error=oauth-denied')
+      expect(deniedJar.has('ct_user')).toBe(false)
+      expect(deniedJar.has(OAUTH_STATE_COOKIE)).toBe(false)
+      fake.denyAuthorization(false)
+
+      // An unverified GitHub email is rejected.
+      fake.setEmails([{ email: 'alice@example.test', primary: true, verified: false }])
+      const unverifiedJar: CookieJar = new Map()
+      const unverifiedFlow = await startOAuthFlow(base, unverifiedJar, fake.url)
+      const unverified = await finishOAuthFlow(base, unverifiedFlow.callbackUrl, unverifiedJar)
+      expect(unverified.status).toBe(303)
+      expect(unverified.headers.get('location')).toBe('/?auth_error=email-unverified')
+      expect(unverifiedJar.has('ct_user')).toBe(false)
+      expect(unverifiedJar.has(OAUTH_STATE_COOKIE)).toBe(false)
+
+      // A verified email that is not on the allowlist is rejected.
+      fake.setEmails([{ email: 'eve@example.test', primary: true, verified: true }])
+      const unlistedJar: CookieJar = new Map()
+      const unlistedFlow = await startOAuthFlow(base, unlistedJar, fake.url)
+      const unlisted = await finishOAuthFlow(base, unlistedFlow.callbackUrl, unlistedJar)
+      expect(unlisted.status).toBe(303)
+      expect(unlisted.headers.get('location')).toBe('/?auth_error=not-allowed')
+      expect(unlistedJar.has('ct_user')).toBe(false)
+      expect(unlistedJar.has(OAUTH_STATE_COOKIE)).toBe(false)
+
+      // An expired OAuth state is refused even when the cookie matches.
+      const stateAuth = new AllowlistAuth({
+        allowedEmails: 'alice@example.test',
+        sessionSecret: TEST_SESSION_SECRET,
+        allowSharedCode: false,
+      })
+      const expiredState = stateAuth.createOAuthState(
+        Date.now() - OAUTH_STATE_MAX_AGE_SECONDS * 1000 - 1_000,
+      )
+      const expiredJar: CookieJar = new Map([[OAUTH_STATE_COOKIE, expiredState]])
+      const expiredCallback = await finishOAuthFlow(
+        base,
+        `${base}/api/auth/github/callback?code=expired&state=${encodeURIComponent(expiredState)}`,
+        expiredJar,
+      )
+      expect(expiredCallback.status).toBe(303)
+      expect(expiredCallback.headers.get('location')).toBe('/?auth_error=oauth-state')
+      expect(expiredJar.has('ct_user')).toBe(false)
+
+      // An expired account cookie is not signed in and cannot use the API.
+      const cookieAuth = new AllowlistAuth({
+        allowedEmails: 'alice@example.test',
+        sessionSecret: TEST_SESSION_SECRET,
+      })
+      const expiredToken = cookieAuth.createToken(
+        'alice@example.test',
+        Date.now() - (AUTH_COOKIE_MAX_AGE_SECONDS + 1) * 1000,
+      )
+      const expiredMe = (await (
+        await fetch(`${base}/api/auth/me`, {
+          headers: { Cookie: `ct_user=${expiredToken}` },
+        })
+      ).json()) as { signedIn: boolean }
+      expect(expiredMe.signedIn).toBe(false)
+      expect(
+        (
+          await fetch(`${base}/api/session`, {
+            headers: { Cookie: `ct_user=${expiredToken}` },
+          })
+        ).status,
+      ).toBe(401)
+    } finally {
+      await stopTestServer(proc, tempRoot)
+    }
+  } finally {
+    await fake.stop()
+  }
+})
+
+test('production without GitHub OAuth disables shared code and local open', async () => {
+  const { base, proc, tempRoot } = await startTestServer({
+    NODE_ENV: 'production',
+    TERMINAL_ALLOWED_EMAILS: 'alice@example.test',
+    TERMINAL_SIGN_IN_CODE: TEST_SIGN_IN_CODE,
+    TERMINAL_LOCAL_OPEN: '1',
+    GITHUB_OAUTH_CLIENT_ID: '',
+    GITHUB_OAUTH_CLIENT_SECRET: '',
+  })
+  try {
+    const me = (await (await fetch(`${base}/api/auth/me`)).json()) as {
+      configured: boolean
+      methods: { github: boolean; code: boolean }
+      signedIn: boolean
+    }
+    expect(me).toEqual({
+      configured: false,
+      methods: { github: false, code: false },
+      signedIn: false,
+    })
+    const ready = await fetch(`${base}/api/ready`)
+    expect(ready.status).toBe(503)
+    expect(await ready.json()).toMatchObject({
+      ready: false,
+      authConfigured: false,
+      signInRequired: true,
+    })
+    const shared = await signIn(base, new Map(), 'alice@example.test', TEST_SIGN_IN_CODE)
+    expect(shared.status).toBe(503)
+    expect(await shared.json()).toEqual({ error: SIGN_IN_NOT_CONFIGURED })
+    expect(shared.headers.getSetCookie()).toEqual([])
+    const start = await fetch(`${base}/api/auth/github/start`, { redirect: 'manual' })
+    expect(start.status).toBe(503)
+  } finally {
+    await stopTestServer(proc, tempRoot)
+  }
+})
+
+test('GitHub OAuth start and callback enforce existing sign-in rate limits', async () => {
+  const fake = await startFakeGitHubOAuthServer({
+    clientId: 'rate-limit-github-client-id',
+    clientSecret: 'rate-limit-github-client-secret',
+    email: 'eve@example.test',
+  })
+  try {
+    const { base, proc, tempRoot } = await startTestServer((baseUrl) => ({
+      NODE_ENV: 'test',
+      TERMINAL_ALLOWED_EMAILS: 'alice@example.test,bob@example.test',
+      GITHUB_OAUTH_CLIENT_ID: fake.clientId,
+      GITHUB_OAUTH_CLIENT_SECRET: fake.clientSecret,
+      TERMINAL_GITHUB_OAUTH_BASE_URL: fake.url,
+      TERMINAL_GITHUB_API_BASE_URL: fake.url,
+      TERMINAL_PUBLIC_URL: baseUrl,
+    }))
+    try {
+      // Failures for one email reach the per-email limit first.
+      for (let i = 0; i < MAX_SIGN_IN_FAILURES_PER_EMAIL; i++) {
+        const jar: CookieJar = new Map()
+        const flow = await startOAuthFlow(base, jar, fake.url)
+        const callback = await finishOAuthFlow(base, flow.callbackUrl, jar)
+        expect(callback.status).toBe(303)
+        expect(callback.headers.get('location')).toBe('/?auth_error=not-allowed')
+        expect(jar.has('ct_user')).toBe(false)
+      }
+      const emailBlockedJar: CookieJar = new Map()
+      const emailBlockedFlow = await startOAuthFlow(base, emailBlockedJar, fake.url)
+      const emailBlocked = await finishOAuthFlow(
+        base,
+        emailBlockedFlow.callbackUrl,
+        emailBlockedJar,
+      )
+      expect(emailBlocked.status).toBe(303)
+      expect(emailBlocked.headers.get('location')).toBe('/?auth_error=rate-limited')
+      expect(Number(emailBlocked.headers.get('retry-after'))).toBeGreaterThan(0)
+      expect(emailBlockedJar.has('ct_user')).toBe(false)
+      expect(
+        (await fetch(`${base}/api/auth/github/start`, { redirect: 'manual' })).status,
+      ).toBe(302)
+
+      // Other unlisted emails then reach the per-IP limit.
+      for (let i = 0; i < MAX_SIGN_IN_FAILURES_PER_IP - MAX_SIGN_IN_FAILURES_PER_EMAIL; i++) {
+        fake.setEmails([
+          { email: `other-${i}@example.test`, primary: true, verified: true },
+        ])
+        const jar: CookieJar = new Map()
+        const flow = await startOAuthFlow(base, jar, fake.url)
+        const callback = await finishOAuthFlow(base, flow.callbackUrl, jar)
+        expect(callback.status).toBe(303)
+        expect(callback.headers.get('location')).toBe('/?auth_error=not-allowed')
+      }
+
+      const limitedStart = await fetch(`${base}/api/auth/github/start`, { redirect: 'manual' })
+      expect(limitedStart.status).toBe(429)
+      expect(limitedStart.headers.get('retry-after')).toBeTruthy()
+      expect(((await limitedStart.json()) as { error: string }).error).toContain(
+        'Too many sign-in attempts',
+      )
+      const browserLimitedStart = await fetch(`${base}/api/auth/github/start`, {
+        redirect: 'manual',
+        headers: { Accept: 'text/html' },
+      })
+      expect(browserLimitedStart.status).toBe(303)
+      expect(browserLimitedStart.headers.get('location')).toBe('/?auth_error=rate-limited')
+      expect(browserLimitedStart.headers.get('retry-after')).toBeTruthy()
+
+      const providerCalls = fake.requests.length
+      const limitedCallback = await fetch(
+        `${base}/api/auth/github/callback?code=blocked&state=blocked`,
+        {
+          redirect: 'manual',
+          headers: { Cookie: `${OAUTH_STATE_COOKIE}=blocked` },
+        },
+      )
+      expect(limitedCallback.status).toBe(303)
+      expect(limitedCallback.headers.get('location')).toBe('/?auth_error=rate-limited')
+      expect(Number(limitedCallback.headers.get('retry-after'))).toBeGreaterThan(0)
+      expect(fake.requests.length).toBe(providerCalls)
+    } finally {
+      await stopTestServer(proc, tempRoot)
+    }
+  } finally {
+    await fake.stop()
   }
 })
 

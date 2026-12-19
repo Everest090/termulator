@@ -5,10 +5,12 @@ import {
   dockerRunArgs,
   E2B_SMOKE_EMAIL,
   E2B_SMOKE_IMAGE,
+  E2B_SMOKE_OAUTH_CLIENT_ID,
+  E2B_SMOKE_OAUTH_CLIENT_SECRET,
   E2B_SMOKE_SESSION_SECRET,
-  E2B_SMOKE_SIGN_IN_CODE,
   runTerminalSession,
 } from '../scripts/e2b-image-smoke'
+import { startFakeGitHubOAuthServer } from '../scripts/fake-github-oauth'
 import { workspaceIdForEmail } from '../src/server/auth'
 import { projectRoot } from '../src/server/container'
 import { freePort, waitFor } from './e2e-helpers'
@@ -16,15 +18,24 @@ import { authTestEnv } from './test-helpers'
 
 setDefaultTimeout(60_000)
 
-test('image E2B smoke container args use production settings without secrets in arguments', () => {
+test('image E2B smoke container args use production GitHub OAuth without real secrets in arguments', () => {
   const withTemplate = dockerRunArgs({ image: E2B_SMOKE_IMAGE, hasTemplate: true })
   expect(withTemplate).toContain('--name')
   expect(withTemplate).toContain('coding-terminal-e2b-smoke')
   expect(withTemplate).toContain('127.0.0.1:3000:3000')
   expect(withTemplate).toContain('coding-terminal-e2b-smoke-data:/data/workspaces')
+  expect(withTemplate).toContain('--add-host')
+  expect(withTemplate).toContain('host.docker.internal:host-gateway')
   expect(withTemplate).toContain(`TERMINAL_ALLOWED_EMAILS=${E2B_SMOKE_EMAIL}`)
-  expect(withTemplate).toContain(`TERMINAL_SIGN_IN_CODE=${E2B_SMOKE_SIGN_IN_CODE}`)
+  expect(withTemplate).toContain(`GITHUB_OAUTH_CLIENT_ID=${E2B_SMOKE_OAUTH_CLIENT_ID}`)
+  expect(withTemplate).toContain(
+    `GITHUB_OAUTH_CLIENT_SECRET=${E2B_SMOKE_OAUTH_CLIENT_SECRET}`,
+  )
+  expect(withTemplate).toContain('TERMINAL_GITHUB_OAUTH_BASE_URL=http://host.docker.internal:18081')
+  expect(withTemplate).toContain('TERMINAL_GITHUB_API_BASE_URL=http://host.docker.internal:18081')
+  expect(withTemplate).toContain('TERMINAL_PUBLIC_URL=http://127.0.0.1:3000')
   expect(withTemplate).toContain(`TERMINAL_SESSION_SECRET=${E2B_SMOKE_SESSION_SECRET}`)
+  expect(withTemplate).not.toContain('TERMINAL_SIGN_IN_CODE')
   expect(withTemplate.slice(-1)).toEqual([E2B_SMOKE_IMAGE])
   expect(withTemplate).toContain('--env')
   expect(withTemplate).toContain('E2B_API_KEY')
@@ -41,21 +52,32 @@ test('image E2B smoke container args use production settings without secrets in 
   expect(noTemplate).toContain('E2B_API_KEY')
 })
 
-test('image E2B smoke client signs in, runs a terminal command, stops, and checks the saved file', async () => {
+test('image E2B smoke client signs in through GitHub OAuth, runs a command, stops, and checks the saved file', async () => {
   const runtimeDir = join(projectRoot, '.runtime')
   mkdirSync(runtimeDir, { recursive: true })
   const tempRoot = mkdtempSync(join(runtimeDir, 'e2b-image-smoke-'))
   const workspacesDir = join(tempRoot, 'workspaces')
   const port = await freePort()
   const base = `http://127.0.0.1:${port}`
+  const fakeOAuth = await startFakeGitHubOAuthServer({
+    clientId: E2B_SMOKE_OAUTH_CLIENT_ID,
+    clientSecret: E2B_SMOKE_OAUTH_CLIENT_SECRET,
+    email: E2B_SMOKE_EMAIL,
+  })
   const proc = Bun.spawn([process.execPath, 'src/server/index.ts'], {
     cwd: projectRoot,
     env: {
       ...process.env,
       ...authTestEnv(),
       CONTAINER_RUNTIME: 'local',
+      NODE_ENV: 'production',
       TERMINAL_ALLOWED_EMAILS: E2B_SMOKE_EMAIL,
-      TERMINAL_SIGN_IN_CODE: E2B_SMOKE_SIGN_IN_CODE,
+      TERMINAL_SIGN_IN_CODE: '',
+      GITHUB_OAUTH_CLIENT_ID: fakeOAuth.clientId,
+      GITHUB_OAUTH_CLIENT_SECRET: fakeOAuth.clientSecret,
+      TERMINAL_GITHUB_OAUTH_BASE_URL: fakeOAuth.url,
+      TERMINAL_GITHUB_API_BASE_URL: fakeOAuth.url,
+      TERMINAL_PUBLIC_URL: base,
       TERMINAL_SESSION_SECRET: E2B_SMOKE_SESSION_SECRET,
       TERMINAL_LOCAL_OPEN: '',
       PORT: String(port),
@@ -99,11 +121,15 @@ test('image E2B smoke client signs in, runs a terminal command, stops, and check
       'e2b-image-smoke.txt',
     )
     expect(readFileSync(savedPath, 'utf8')).toBe(result.savedContent)
+    expect(
+      fakeOAuth.requests.filter((item) => item === 'POST /login/oauth/access_token').length,
+    ).toBe(1)
   } finally {
     try {
       proc.kill('SIGKILL')
     } catch {}
     await proc.exited
+    await fakeOAuth.stop()
     rmSync(tempRoot, { recursive: true, force: true })
   }
 })

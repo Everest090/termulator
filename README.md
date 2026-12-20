@@ -11,6 +11,60 @@ The page started from the Freebuff `web-app` template. The notes demo, Worker
 API, D1 database and Cloudflare build were replaced by a Bun server with a
 WebSocket terminal. React and the template's build setup are kept.
 
+## Run it yourself
+
+Follow these steps to run the app on your own machine for private use. You
+need Linux with user namespaces and Bun. No paid host, Docker or E2B account
+is needed.
+
+1. Install dependencies, build the page and install Chromium for the browser
+   tests:
+
+   ```sh
+   bun install
+   bun run build
+   bunx playwright install --with-deps chromium
+   ```
+
+2. Create a private `.env` in the project root. Only `dev@local.test` may sign
+   in, and the server listens on `127.0.0.1` only. Replace each placeholder
+   with your own random value:
+
+   ```sh
+   TERMINAL_ALLOWED_EMAILS=dev@local.test
+   TERMINAL_SIGN_IN_CODE=replace-with-a-long-random-sign-in-code
+   TERMINAL_SESSION_SECRET=replace-with-a-long-random-session-secret
+   TERMINAL_METRICS_TOKEN=replace-with-a-long-random-metrics-token
+   TERMINAL_HOST=127.0.0.1
+   PORT=3000
+   ```
+
+   Generate the sign-in code with `openssl rand -hex 16`. Generate the session
+   secret and the metrics token with `openssl rand -hex 32`. Leave
+   `TERMINAL_LOCAL_OPEN` unset so sign-in is required. Do not commit `.env`,
+   and do not commit or share real secret values. `.env.example` lists the same
+   settings with comments.
+
+3. Start the app on port 3000:
+
+   ```sh
+   bun run dev
+   ```
+
+4. Open `http://127.0.0.1:3000` in your browser. Sign in with
+   `dev@local.test` and the `TERMINAL_SIGN_IN_CODE` value from `.env`.
+
+5. Run the checks:
+
+   ```sh
+   bun test
+   bun run test:browser
+   ```
+
+   `bun test` runs the full suite. `bun run test:browser` builds the page and
+   runs the browser tests in Chromium. On a fresh checkout, `bun run test` also
+   prepares the sandbox image and builds the page before `bun test`.
+
 ## Start and check
 
 ```sh

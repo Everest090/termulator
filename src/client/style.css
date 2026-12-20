@@ -180,6 +180,14 @@ body {
   border-radius: 12px;
 }
 
+.workspace-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+}
+
 .workspace-summary {
   display: flex;
   align-items: baseline;
@@ -187,6 +195,47 @@ body {
   gap: 4px 14px;
   font-size: 12px;
   color: var(--muted);
+}
+
+.workspace-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.workspace-action {
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  color: var(--muted);
+  background: #151a22;
+  cursor: pointer;
+}
+
+.workspace-action:hover:not(:disabled) {
+  color: var(--text);
+  border-color: #2f3a4a;
+  background: #1b222d;
+}
+
+.workspace-action:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.workspace-action-danger {
+  color: var(--warn);
+  border-color: rgba(229, 138, 111, 0.35);
+}
+
+.workspace-action-danger:hover:not(:disabled) {
+  color: #ffd0c2;
+  background: rgba(229, 138, 111, 0.1);
+  border-color: rgba(229, 138, 111, 0.55);
 }
 
 .workspace-title {

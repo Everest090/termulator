@@ -1,13 +1,13 @@
 import { expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { projectRoot } from '../src/server/container'
 import {
   readCgroupCpuUsageMs,
   readProcessTreeCpu,
   startSandboxCpuWatch,
 } from '../src/server/sandbox-cpu'
 import { processBelongsToSandbox } from '../src/server/sandbox-process'
+import { runtimeTempDir } from './test-helpers'
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
@@ -44,7 +44,7 @@ function procStat(
 }
 
 test('process tree CPU total includes descendants and waited child time', () => {
-  const temp = mkdtempSync(join(projectRoot, '.runtime', 'sandbox-cpu-test-'))
+  const temp = runtimeTempDir('sandbox-cpu-test-')
   try {
     const proc = join(temp, 'proc')
     const add = (pid: number, ppid: number, ticks: number, cutime = 0) => {
@@ -68,7 +68,7 @@ test('process tree CPU total includes descendants and waited child time', () => 
 })
 
 test('process membership rejects a reused root process start time', () => {
-  const temp = mkdtempSync(join(projectRoot, '.runtime', 'sandbox-cpu-test-'))
+  const temp = runtimeTempDir('sandbox-cpu-test-')
   try {
     const proc = join(temp, 'proc')
     const add = (pid: number, ppid: number, startTime: string) => {
@@ -87,7 +87,7 @@ test('process membership rejects a reused root process start time', () => {
 })
 
 test('cgroup CPU usage reads usage_usec from cpu.stat', () => {
-  const temp = mkdtempSync(join(projectRoot, '.runtime', 'sandbox-cpu-test-'))
+  const temp = runtimeTempDir('sandbox-cpu-test-')
   try {
     writeFileSync(
       join(temp, 'cpu.stat'),
@@ -161,7 +161,7 @@ test('fallback CPU watchdog ignores CPU used before the first sample', async () 
 })
 
 test('fallback CPU watchdog kills the busiest process when combined CPU use passes one core', async () => {
-  const temp = mkdtempSync(join(projectRoot, '.runtime', 'sandbox-cpu-test-'))
+  const temp = runtimeTempDir('sandbox-cpu-test-')
   try {
     const proc = join(temp, 'proc')
     const add = (pid: number, ppid: number, ticks: number) => {
@@ -207,7 +207,7 @@ test('fallback CPU watchdog kills the busiest process when combined CPU use pass
 })
 
 test('fallback CPU watchdog skips a PID reused by an unrelated process before kill', async () => {
-  const temp = mkdtempSync(join(projectRoot, '.runtime', 'sandbox-cpu-test-'))
+  const temp = runtimeTempDir('sandbox-cpu-test-')
   try {
     const proc = join(temp, 'proc')
     const add = (pid: number, ppid: number, ticks: number) => {
@@ -258,7 +258,7 @@ test('fallback CPU watchdog skips a PID reused by an unrelated process before ki
 })
 
 test('cgroup CPU watchdog uses cpu.stat and skips process scanning', async () => {
-  const temp = mkdtempSync(join(projectRoot, '.runtime', 'sandbox-cpu-test-'))
+  const temp = runtimeTempDir('sandbox-cpu-test-')
   try {
     writeFileSync(join(temp, 'cpu.stat'), 'usage_usec 20000\n')
     let exceededResolve!: () => void

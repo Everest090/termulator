@@ -4,6 +4,7 @@ import type {
   SessionEndReason,
   SessionRejectedReason,
   SignInFailureReason,
+  WorkspaceDeleteReason,
 } from './audit'
 
 const SESSION_END_REASONS: SessionEndReason[] = [
@@ -50,6 +51,8 @@ const PRUNE_REMOVAL_REASONS: PruneRemovalReason[] = [
   'backup',
 ]
 
+const WORKSPACE_DELETE_REASONS: WorkspaceDeleteReason[] = ['user', 'operator']
+
 const SIGN_IN_FAILURE_REASONS: SignInFailureReason[] = [
   'wrong-credentials',
   'rate-limited',
@@ -88,6 +91,11 @@ export class Metrics {
   private pruneRemovals = 0
   private pruneBytesRemoved = 0
   private readonly pruneRemovalsByReason = zeroCounts(PRUNE_REMOVAL_REASONS)
+  private workspaceResets = 0
+  private workspaceResetBytes = 0
+  private workspaceDeletes = 0
+  private workspaceDeleteBytes = 0
+  private readonly workspaceDeletesByReason = zeroCounts(WORKSPACE_DELETE_REASONS)
   private signInFailures = 0
   private readonly signInFailuresByReason = zeroCounts(SIGN_IN_FAILURE_REASONS)
   private cgroupRemovalFailures = 0
@@ -125,6 +133,17 @@ export class Metrics {
     if (Number.isFinite(bytes) && bytes > 0) this.pruneBytesRemoved += bytes
   }
 
+  recordWorkspaceReset(bytes = 0): void {
+    this.workspaceResets += 1
+    if (Number.isFinite(bytes) && bytes > 0) this.workspaceResetBytes += bytes
+  }
+
+  recordWorkspaceDeleted(reason: WorkspaceDeleteReason, bytes = 0): void {
+    this.workspaceDeletes += 1
+    this.workspaceDeletesByReason[reason] += 1
+    if (Number.isFinite(bytes) && bytes > 0) this.workspaceDeleteBytes += bytes
+  }
+
   recordSignInFailure(reason: SignInFailureReason): void {
     this.signInFailures += 1
     this.signInFailuresByReason[reason] += 1
@@ -157,6 +176,13 @@ export class Metrics {
         total: this.pruneRemovals,
         bytesRemoved: this.pruneBytesRemoved,
         byReason: { ...this.pruneRemovalsByReason },
+      },
+      workspaceChanges: {
+        resets: this.workspaceResets,
+        bytesReset: this.workspaceResetBytes,
+        deletes: this.workspaceDeletes,
+        bytesDeleted: this.workspaceDeleteBytes,
+        deletesByReason: { ...this.workspaceDeletesByReason },
       },
       signInFailures: {
         total: this.signInFailures,

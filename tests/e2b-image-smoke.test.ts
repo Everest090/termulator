@@ -1,5 +1,5 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   dockerRunArgs,
@@ -14,7 +14,7 @@ import { startFakeGitHubOAuthServer } from '../scripts/fake-github-oauth'
 import { workspaceIdForEmail } from '../src/server/auth'
 import { projectRoot } from '../src/server/container'
 import { freePort, waitFor } from './e2e-helpers'
-import { authTestEnv } from './test-helpers'
+import { authTestEnv, runtimeTempDir } from './test-helpers'
 
 setDefaultTimeout(60_000)
 
@@ -53,9 +53,7 @@ test('image E2B smoke container args use production GitHub OAuth without real se
 })
 
 test('image E2B smoke client signs in through GitHub OAuth, runs a command, stops, and checks the saved file', async () => {
-  const runtimeDir = join(projectRoot, '.runtime')
-  mkdirSync(runtimeDir, { recursive: true })
-  const tempRoot = mkdtempSync(join(runtimeDir, 'e2b-image-smoke-'))
+  const tempRoot = runtimeTempDir('e2b-image-smoke-')
   const workspacesDir = join(tempRoot, 'workspaces')
   const port = await freePort()
   const base = `http://127.0.0.1:${port}`

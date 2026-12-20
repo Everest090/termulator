@@ -1,9 +1,9 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { projectRoot, rootfsReady } from '../src/server/container'
+import { rootfsReady } from '../src/server/container'
 import type { ServerMessage } from '../src/shared/types'
-import { cookieHeader, signIn, type CookieJar } from './test-helpers'
+import { cookieHeader, runtimeTempDir, signIn, type CookieJar } from './test-helpers'
 import {
   connectSocket,
   makeFakeCgroupDir,
@@ -25,7 +25,7 @@ test('quota fallback matches ready and health, then a later sandbox restores cgr
     )
   }
 
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-quota-fallback-'))
+  const tempRoot = runtimeTempDir('e2e-quota-fallback-')
   const workspacesDir = join(tempRoot, 'workspaces')
   const cgroupDir = makeFakeCgroupDir(tempRoot)
   const servers: SharedServer[] = []
@@ -90,7 +90,7 @@ test('CPU quota fallback matches ready status and health', async () => {
     )
   }
 
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-cpu-quota-fallback-'))
+  const tempRoot = runtimeTempDir('e2e-cpu-quota-fallback-')
   const workspacesDir = join(tempRoot, 'workspaces')
   const cgroupDir = makeFakeCgroupDir(tempRoot)
   const servers: SharedServer[] = []
@@ -164,7 +164,7 @@ async function expectStartClearsQuota(
     )
   }
 
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', `e2e-${name}-`))
+  const tempRoot = runtimeTempDir(`e2e-${name}-`)
   const workspacesDir = join(tempRoot, 'workspaces')
   const cgroupDir = makeFakeCgroupDir(tempRoot)
   const servers: SharedServer[] = []
@@ -233,7 +233,7 @@ async function expectCancelClearsQuota(
     )
   }
 
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', `e2e-${name}-`))
+  const tempRoot = runtimeTempDir(`e2e-${name}-`)
   const workspacesDir = join(tempRoot, 'workspaces')
   const cgroupDir = makeFakeCgroupDir(tempRoot)
   const servers: SharedServer[] = []

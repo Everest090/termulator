@@ -469,3 +469,17 @@ export class RateLimiter {
     })
   }
 }
+
+/** Returns the longest retry wait when either limiter blocks the keys. */
+export async function blockedRetrySeconds(
+  userLimiter: RateLimiter,
+  userKey: string,
+  ipLimiter: RateLimiter,
+  ipKey: string,
+): Promise<number | null> {
+  const [userRetry, ipRetry] = await Promise.all([
+    userLimiter.retryAfterSeconds(userKey),
+    ipLimiter.retryAfterSeconds(ipKey),
+  ])
+  return userRetry === 0 && ipRetry === 0 ? null : Math.max(userRetry, ipRetry)
+}

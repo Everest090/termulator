@@ -6,7 +6,6 @@ import {
   ftruncateSync,
   lstatSync,
   mkdirSync,
-  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -19,19 +18,27 @@ import {
 import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { buildWorkspaceZip, buildWorkspaceZipFromReader } from '../src/server/archive'
+import { AuditLog, type AuditEvent } from '../src/server/audit'
 import { projectRoot, resetInstances } from '../src/server/container'
+import { Metrics } from '../src/server/metrics'
 import { PinnedDir, readFdLimited, writeAllFd } from '../src/server/pinned-dir'
 import { removeTree } from '../src/server/remove-tree'
 import { saveUploads } from '../src/server/upload'
 import {
+  clearHomeDir,
+  deleteWorkspace,
+  isWorkspaceId,
   measureUsage,
   pruneWorkspaces,
+  resetSavedWorkspace,
   restoreWorkspace,
   savedWorkspaceRoot,
   saveWorkspace,
   workspaceStoreReady,
 } from '../src/server/workspace'
 import { withWorkspaceLock } from '../src/server/workspace-lock'
+import { removeWorkspaceArtifacts, replaceSavedWorkspace } from '../src/server/workspace-swap'
+import { runtimeTempDir } from './test-helpers'
 
 setDefaultTimeout(20_000)
 
@@ -39,8 +46,7 @@ const WID = '11111111-1111-4111-a111-111111111111'
 const WID2 = '22222222-2222-4222-a222-222222222222'
 
 function makeTempRoot(prefix: string): string {
-  mkdirSync(join(projectRoot, '.runtime'), { recursive: true })
-  return mkdtempSync(join(projectRoot, '.runtime', prefix))
+  return runtimeTempDir(prefix)
 }
 
 function writeRoot(instanceRoot: string, files: Record<string, string>): void {
@@ -402,6 +408,239 @@ test('zip download rejects paths that do not fit a zip entry name', async () => 
   }
 })
 
+function collectWorkspaceObservers(): {
+  audit: AuditLog
+  events: AuditEvent[]
+  metrics: Metrics
+} {
+  const events: AuditEvent[] = []
+  const audit = new AuditLog((line) => events.push(JSON.parse(line) as AuditEvent))
+  return { audit, events, metrics: new Metrics() }
+}
+
+test('clearHomeDir clears every entry without following symlinks', () => {
+  const temp = makeTempRoot('ws-clear-')
+  const home = join(temp, 'home')
+  const outside = join(temp, 'outside')
+  try {
+    mkdirSync(join(home, 'notes'), { recursive: true })
+    mkdirSync(join(home, '.hidden'), { recursive: true })
+    mkdirSync(outside, { recursive: true })
+    writeFileSync(join(home, 'file.txt'), 'file\n')
+    writeFileSync(join(home, '.env'), 'secret\n')
+    writeFileSync(join(home, 'notes', 'a.txt'), 'a\n')
+    writeFileSync(join(home, '.hidden', 'b.txt'), 'b\n')
+    writeFileSync(join(outside, 'keep.txt'), 'keep\n')
+    symlinkSync(outside, join(home, 'link'))
+    chmodSync(join(home, 'notes'), 0o500)
+
+    expect(clearHomeDir(home)).toBe(true)
+    expect(readdirSync(home)).toEqual([])
+    expect(readFileSync(join(outside, 'keep.txt'), 'utf8')).toBe('keep\n')
+
+    expect(clearHomeDir(join(temp, 'missing'))).toBe(false)
+  } finally {
+    removeTree(temp)
+  }
+})
+
+test('removeWorkspaceArtifacts ignores missing folders and reports read errors', () => {
+  const temp = makeTempRoot('ws-artifacts-')
+  const store = join(temp, 'store')
+  try {
+    mkdirSync(store)
+    expect(() => removeWorkspaceArtifacts(join(temp, 'missing'), WID)).not.toThrow()
+    chmodSync(store, 0o300)
+    expect(() => removeWorkspaceArtifacts(store, WID)).toThrow()
+  } finally {
+    try {
+      chmodSync(store, 0o700)
+    } catch {}
+    removeTree(temp)
+  }
+})
+
+test('resetSavedWorkspace writes an empty workspace, cleans artifacts and audits it', async () => {
+  const temp = makeTempRoot('ws-reset-saved-')
+  const store = join(temp, 'workspaces')
+  try {
+    makeSaved(store, WID, Date.now(), 4321)
+    writeFileSync(join(store, WID, 'root', 'old.txt'), 'old\n')
+    chmodSync(join(store, WID, 'root'), 0o500)
+    const tempArtifact = join(store, `.tmp-${WID}-leftover`)
+    const oldArtifact = join(store, `.old-${WID}-leftover`)
+    mkdirSync(join(tempArtifact, 'root'), { recursive: true })
+    mkdirSync(join(oldArtifact, 'root'), { recursive: true })
+    writeFileSync(join(oldArtifact, 'size'), '99')
+    makeSaved(store, WID2, Date.now(), 10)
+    writeFileSync(join(store, WID2, 'root', 'keep.txt'), 'keep\n')
+    const keepArtifact = join(store, `.tmp-${WID2}-keep`)
+    mkdirSync(join(keepArtifact, 'root'), { recursive: true })
+
+    const { audit, events, metrics } = collectWorkspaceObservers()
+    expect(await resetSavedWorkspace(WID, store, { audit, metrics })).toEqual({
+      ok: true,
+      hadSaved: true,
+      bytesRemoved: 4321,
+    })
+    const savedRoot = savedWorkspaceRoot(WID, store)
+    expect(savedRoot).not.toBeNull()
+    expect(readdirSync(savedRoot!)).toEqual([])
+    expect(readFileSync(join(store, WID, 'size'), 'utf8')).toBe('0')
+    expect(existsSync(tempArtifact)).toBe(false)
+    expect(existsSync(oldArtifact)).toBe(false)
+    expect(existsSync(keepArtifact)).toBe(true)
+    expect(readFileSync(join(store, WID2, 'root', 'keep.txt'), 'utf8')).toBe('keep\n')
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        event: 'workspace.reset',
+        workspaceId: WID,
+        bytes: 4321,
+      }),
+    )
+    expect(metrics.snapshot().workspaceChanges).toMatchObject({
+      resets: 1,
+      bytesReset: 4321,
+    })
+
+    // Resetting an already empty saved workspace is idempotent.
+    expect(await resetSavedWorkspace(WID, store, { audit, metrics })).toEqual({
+      ok: true,
+      hadSaved: true,
+      bytesRemoved: 0,
+    })
+    expect(metrics.snapshot().workspaceChanges.resets).toBe(2)
+
+    const outside = join(temp, 'outside')
+    mkdirSync(outside)
+    writeFileSync(join(outside, 'keep.txt'), 'safe\n')
+    expect(await resetSavedWorkspace('../outside', store)).toMatchObject({ ok: false })
+    expect(readFileSync(join(outside, 'keep.txt'), 'utf8')).toBe('safe\n')
+  } finally {
+    removeTree(temp)
+  }
+})
+
+test('deleteWorkspace removes one saved workspace, its artifacts and records the reason', async () => {
+  const temp = makeTempRoot('ws-delete-')
+  const store = join(temp, 'workspaces')
+  try {
+    makeSaved(store, WID, Date.now(), 5432)
+    writeFileSync(join(store, WID, 'root', 'old.txt'), 'old\n')
+    chmodSync(join(store, WID, 'root'), 0o500)
+    const tempArtifact = join(store, `.tmp-${WID}-leftover`)
+    const oldArtifact = join(store, `.old-${WID}-leftover`)
+    mkdirSync(join(tempArtifact, 'root'), { recursive: true })
+    mkdirSync(join(oldArtifact, 'root'), { recursive: true })
+    makeSaved(store, WID2, Date.now(), 10)
+    const keepArtifact = join(store, `.tmp-${WID2}-keep`)
+    mkdirSync(join(keepArtifact, 'root'), { recursive: true })
+    const { audit, events, metrics } = collectWorkspaceObservers()
+
+    expect(await deleteWorkspace(WID, store, { audit, metrics, reason: 'operator' })).toEqual({
+      ok: true,
+      deleted: true,
+      bytesRemoved: 5432,
+    })
+    expect(existsSync(join(store, WID))).toBe(false)
+    expect(existsSync(tempArtifact)).toBe(false)
+    expect(existsSync(oldArtifact)).toBe(false)
+    expect(existsSync(keepArtifact)).toBe(true)
+    expect(savedWorkspaceRoot(WID2, store)).not.toBeNull()
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        event: 'workspace.deleted',
+        workspaceId: WID,
+        reason: 'operator',
+        bytes: 5432,
+      }),
+    )
+    expect(metrics.snapshot().workspaceChanges).toMatchObject({
+      deletes: 1,
+      bytesDeleted: 5432,
+      deletesByReason: { user: 0, operator: 1 },
+    })
+
+    // Deleting a missing workspace is safe and adds no event or counter.
+    const changesBeforeNoop = metrics.snapshot().workspaceChanges
+    expect(await deleteWorkspace(WID, store, { audit, metrics })).toEqual({
+      ok: true,
+      deleted: false,
+      bytesRemoved: 0,
+    })
+    expect(events.filter((event) => event.event === 'workspace.deleted')).toHaveLength(1)
+    expect(metrics.snapshot().workspaceChanges).toEqual(changesBeforeNoop)
+    expect(changesBeforeNoop).toMatchObject({
+      deletes: 1,
+      bytesDeleted: 5432,
+      deletesByReason: { user: 0, operator: 1 },
+    })
+
+    // Leftover artifacts are removed, but the no-op result still adds no event.
+    const leftoverOnly = join(store, `.tmp-${WID}-leftover`)
+    mkdirSync(join(leftoverOnly, 'root'), { recursive: true })
+    expect(await deleteWorkspace(WID, store, { audit, metrics })).toEqual({
+      ok: true,
+      deleted: false,
+      bytesRemoved: 0,
+    })
+    expect(existsSync(leftoverOnly)).toBe(false)
+    expect(events.filter((event) => event.event === 'workspace.deleted')).toHaveLength(1)
+    expect(metrics.snapshot().workspaceChanges).toEqual(changesBeforeNoop)
+
+    expect(await deleteWorkspace('not-a-workspace-id', store)).toMatchObject({ ok: false })
+    expect(isWorkspaceId(WID)).toBe(true)
+    expect(isWorkspaceId('../outside')).toBe(false)
+
+    expect(await deleteWorkspace(WID2, store, { audit, metrics, reason: 'user' })).toMatchObject({
+      ok: true,
+      deleted: true,
+    })
+    expect(metrics.snapshot().workspaceChanges.deletesByReason).toEqual({ user: 1, operator: 1 })
+  } finally {
+    removeTree(temp)
+  }
+})
+
+test('reset and delete free workspace store count and byte limits', async () => {
+  const temp = makeTempRoot('ws-limits-change-')
+  const store = join(temp, 'workspaces')
+  const MB = 1024 * 1024
+  try {
+    // Reset frees bytes: two 200 MB workspaces fit under 256 MB once one is reset.
+    const now = Date.now()
+    makeSaved(store, WID, now - 2_000, 200 * MB)
+    makeSaved(store, WID2, now - 1_000, 200 * MB)
+    const { audit, metrics } = collectWorkspaceObservers()
+    expect(await resetSavedWorkspace(WID, store, { audit, metrics })).toMatchObject({ ok: true })
+    await pruneWorkspaces(store, { audit, metrics })
+    expect(existsSync(join(store, WID))).toBe(true)
+    expect(existsSync(join(store, WID2))).toBe(true)
+
+    // Delete frees count: 64 workspaces stay when the 65th is added.
+    const countStore = join(temp, 'count-workspaces')
+    const countNow = Date.now()
+    for (let i = 0; i < 64; i++) {
+      const id = `10000000-0000-4000-8000-${String(i).padStart(12, '0')}`
+      makeSaved(countStore, id, countNow - 64_000 + i, 1)
+    }
+    expect(await deleteWorkspace(
+      '10000000-0000-4000-8000-000000000000',
+      countStore,
+      { audit, metrics },
+    )).toMatchObject({ ok: true, deleted: true })
+    const fresh = '20000000-0000-4000-8000-000000000001'
+    makeSaved(countStore, fresh, countNow, 1)
+    await pruneWorkspaces(countStore, { audit, metrics })
+    expect(existsSync(join(countStore, fresh))).toBe(true)
+    const kept = readdirSync(countStore).filter((name) => !name.startsWith('.'))
+    expect(kept).toHaveLength(64)
+    expect(kept).not.toContain('10000000-0000-4000-8000-000000000000')
+  } finally {
+    removeTree(temp)
+  }
+})
+
 test('workspaceStoreReady checks workspace, lock and limit folder writes', () => {
   const temp = makeTempRoot('ws-ready-')
   const store = join(temp, 'workspaces')
@@ -421,6 +660,187 @@ test('workspaceStoreReady checks workspace, lock and limit folder writes', () =>
   }
 })
 
+test('save and reset share swap cleanup and report leftover cleanup failures', async () => {
+  const temp = makeTempRoot('ws-swap-cleanup-')
+  const store = join(temp, 'workspaces')
+  const instanceRoot = join(temp, 'instance')
+  try {
+    makeSaved(store, WID, Date.now(), 100)
+    writeFileSync(join(store, WID, 'root', 'old.txt'), 'old\n')
+    writeRoot(instanceRoot, { 'new.txt': 'new save\n' })
+
+    // A cleanup failure after the save swap fails the save and keeps the
+    // artifact, but the new copy is in place and no staging folder remains.
+    const artifact = join(store, `.old-${WID}-stuck`)
+    mkdirSync(join(artifact, 'root'), { recursive: true })
+    const failOnArtifact = (path: string) => {
+      if (path === artifact) throw new Error('artifact cleanup failed')
+      removeTree(path)
+    }
+    expect(
+      saveWorkspace(WID, instanceRoot, store, { removeTree: failOnArtifact }),
+    ).toMatchObject({ ok: false })
+    const savedRoot = savedWorkspaceRoot(WID, store)
+    expect(savedRoot).not.toBeNull()
+    expect(readFileSync(join(savedRoot!, 'new.txt'), 'utf8')).toBe('new save\n')
+    expect(existsSync(join(savedRoot!, 'old.txt'))).toBe(false)
+    expect(existsSync(artifact)).toBe(true)
+    expect(readdirSync(store).filter((name) => name.startsWith(`.tmp-${WID}-`))).toEqual([])
+    removeTree(artifact)
+
+    // A successful save also removes stale backup folders for this workspace.
+    const stale = join(store, `.old-${WID}-stale`)
+    mkdirSync(join(stale, 'root'), { recursive: true })
+    writeRoot(instanceRoot, { 'fresh.txt': 'fresh save\n' })
+    expect(saveWorkspace(WID, instanceRoot, store)).toEqual({ ok: true })
+    expect(existsSync(stale)).toBe(false)
+    expect(readFileSync(join(savedWorkspaceRoot(WID, store)!, 'fresh.txt'), 'utf8')).toBe(
+      'fresh save\n',
+    )
+
+    // Reset reports a cleanup failure the same way and records no audit event.
+    const resetArtifact = join(store, `.tmp-${WID}-reset-stuck`)
+    mkdirSync(join(resetArtifact, 'root'), { recursive: true })
+    const failOnResetArtifact = (path: string) => {
+      if (path === resetArtifact) throw new Error('artifact cleanup failed')
+      removeTree(path)
+    }
+    const { audit, events, metrics } = collectWorkspaceObservers()
+    expect(
+      await resetSavedWorkspace(
+        WID,
+        store,
+        { audit, metrics },
+        { removeTree: failOnResetArtifact },
+      ),
+    ).toMatchObject({ ok: false })
+    expect(existsSync(join(store, WID, 'root'))).toBe(true)
+    expect(readdirSync(join(store, WID, 'root'))).toEqual([])
+    expect(readFileSync(join(store, WID, 'size'), 'utf8')).toBe('0')
+    expect(existsSync(resetArtifact)).toBe(true)
+    expect(events.filter((event) => event.event === 'workspace.reset')).toHaveLength(0)
+    expect(metrics.snapshot().workspaceChanges.resets).toBe(0)
+    removeTree(resetArtifact)
+
+    expect(await resetSavedWorkspace(WID, store, { audit, metrics })).toEqual({
+      ok: true,
+      hadSaved: true,
+      bytesRemoved: 0,
+    })
+    expect(events.filter((event) => event.event === 'workspace.reset')).toHaveLength(1)
+    expect(metrics.snapshot().workspaceChanges.resets).toBe(1)
+  } finally {
+    removeTree(temp)
+  }
+})
+
+test('save and reset report backup removal failures from the shared swap', async () => {
+  const temp = makeTempRoot('ws-backup-cleanup-')
+  const store = join(temp, 'workspaces')
+  const instanceRoot = join(temp, 'instance')
+  try {
+    makeSaved(store, WID, Date.now(), 100)
+    writeFileSync(join(store, WID, 'root', 'old.txt'), 'old\n')
+    writeRoot(instanceRoot, { 'new.txt': 'new save\n' })
+    const failOnBackup = (path: string) => {
+      if (path.startsWith(join(store, `.old-${WID}-`))) {
+        throw new Error('backup cleanup failed')
+      }
+      removeTree(path)
+    }
+
+    // The old saved tree becomes the backup. Removing it fails, so save fails
+    // too, but the new copy is in place and the backup stays for cleanup.
+    expect(
+      saveWorkspace(WID, instanceRoot, store, { removeTree: failOnBackup }),
+    ).toMatchObject({ ok: false })
+    expect(readFileSync(join(savedWorkspaceRoot(WID, store)!, 'new.txt'), 'utf8')).toBe(
+      'new save\n',
+    )
+    const backupsAfterSave = readdirSync(store).filter((name) =>
+      name.startsWith(`.old-${WID}-`),
+    )
+    expect(backupsAfterSave).toHaveLength(1)
+    expect(readdirSync(store).filter((name) => name.startsWith(`.tmp-${WID}-`))).toEqual([])
+    removeTree(join(store, backupsAfterSave[0]!))
+
+    // Reset shares the same backup cleanup rule and records no audit event.
+    const { audit, events, metrics } = collectWorkspaceObservers()
+    expect(
+      await resetSavedWorkspace(
+        WID,
+        store,
+        { audit, metrics },
+        { removeTree: failOnBackup },
+      ),
+    ).toMatchObject({ ok: false })
+    expect(readdirSync(join(store, WID, 'root'))).toEqual([])
+    expect(readFileSync(join(store, WID, 'size'), 'utf8')).toBe('0')
+    const backupsAfterReset = readdirSync(store).filter((name) =>
+      name.startsWith(`.old-${WID}-`),
+    )
+    expect(backupsAfterReset).toHaveLength(1)
+    expect(events).toHaveLength(0)
+    expect(metrics.snapshot().workspaceChanges.resets).toBe(0)
+    removeTree(join(store, backupsAfterReset[0]!))
+
+    expect(await resetSavedWorkspace(WID, store, { audit, metrics })).toEqual({
+      ok: true,
+      hadSaved: true,
+      bytesRemoved: 0,
+    })
+    expect(events.filter((event) => event.event === 'workspace.reset')).toHaveLength(1)
+  } finally {
+    removeTree(temp)
+  }
+})
+
+test('rollback failure leaves the backup for prune to restore', async () => {
+  const temp = makeTempRoot('ws-rollback-')
+  const store = join(temp, 'workspaces')
+  try {
+    makeSaved(store, WID, Date.now(), 9)
+    writeFileSync(join(store, WID, 'root', 'old.txt'), 'old data\n')
+    let renames = 0
+    const failRollback = {
+      renameSync: (from: string, to: string) => {
+        renames += 1
+        if (renames === 1) {
+          renameSync(from, to)
+          return
+        }
+        throw new Error('rename failed')
+      },
+    }
+    expect(() =>
+      replaceSavedWorkspace(
+        WID,
+        store,
+        (staging) => {
+          mkdirSync(join(staging, 'root'), { recursive: true })
+          writeFileSync(join(staging, 'root', 'new.txt'), 'new data\n')
+          writeFileSync(join(staging, 'size'), '9')
+        },
+        failRollback,
+      ),
+    ).toThrow('rename failed')
+    expect(savedWorkspaceRoot(WID, store)).toBeNull()
+    const backups = readdirSync(store).filter((name) => name.startsWith(`.old-${WID}-`))
+    expect(backups).toHaveLength(1)
+    expect(readFileSync(join(store, backups[0]!, 'root', 'old.txt'), 'utf8')).toBe('old data\n')
+    expect(readdirSync(store).filter((name) => name.startsWith(`.tmp-${WID}-`))).toEqual([])
+
+    await pruneWorkspaces(store)
+    expect(readdirSync(store).filter((name) => name.startsWith(`.old-${WID}-`))).toEqual([])
+    expect(savedWorkspaceRoot(WID, store)).not.toBeNull()
+    expect(readFileSync(join(savedWorkspaceRoot(WID, store)!, 'old.txt'), 'utf8')).toBe(
+      'old data\n',
+    )
+  } finally {
+    removeTree(temp)
+  }
+})
+
 test('save swaps a complete copy, recovers an interrupted backup, and restores files', async () => {
   const temp = makeTempRoot('ws-store-')
   const instances = join(temp, 'instances')
@@ -433,8 +853,8 @@ test('save swaps a complete copy, recovers an interrupted backup, and restores f
     expect(savedRoot).not.toBeNull()
     expect(readFileSync(join(savedRoot!, 'notes/todo.txt'), 'utf8')).toBe('one\n')
 
-    // Simulate a crash after the old copy was moved to a backup and before
-    // the new copy took its place.
+    // Simulate a crash or a failed rollback after the old copy was moved to a
+    // backup and before the new copy took its place. Prune must restore it.
     const backup = join(store, `.old-${WID}-${crypto.randomUUID()}`)
     renameSync(join(store, WID), backup)
     expect(savedWorkspaceRoot(WID, store)).toBeNull()

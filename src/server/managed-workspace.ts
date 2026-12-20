@@ -579,5 +579,15 @@ export function createManagedWorkspace(
     upload: (req) => run(() => uploadSandboxWorkspace(sandbox, req)),
     zip: () => run(() => zipSandboxWorkspace(sandbox)),
     usage: () => run(() => measureSandboxUsage(sandbox)),
+    clear: () =>
+      run(async () => {
+        try {
+          if (!(await rootIsDirectory(sandbox))) return false
+          await clearRemoteDir(sandbox, ROOT)
+          return true
+        } catch {
+          return false
+        }
+      }),
   }
 }

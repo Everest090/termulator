@@ -16,6 +16,18 @@ export type FakeGitHubOAuthOptions = {
   emails?: FakeGitHubEmail[]
 }
 
+export type FakeTokenExchangeResponse = {
+  status: number
+  body?: unknown
+}
+
+export type FakeEmailsResponse = {
+  status?: number
+  body?: unknown
+  /** Send a response with no body, such as a truncated or empty 200. */
+  emptyBody?: boolean
+}
+
 export type FakeGitHubOAuthServer = {
   /** URL for the host itself (127.0.0.1 when bound to 0.0.0.0). */
   localUrl: string
@@ -25,6 +37,10 @@ export type FakeGitHubOAuthServer = {
   clientSecret: string
   readonly requests: string[]
   setEmails(emails: FakeGitHubEmail[]): void
+  /** Override the token exchange HTTP response for failure-path tests. */
+  setTokenExchangeResponse(response: FakeTokenExchangeResponse | null): void
+  /** Override the emails API HTTP response for failure-path tests. */
+  setEmailsResponse(response: FakeEmailsResponse | null): void
   denyAuthorization(deny?: boolean): void
   stop(): Promise<void>
 }
@@ -52,6 +68,8 @@ export async function startFakeGitHubOAuthServer(
     },
   ]
   let deny = false
+  let tokenExchangeResponse: FakeTokenExchangeResponse | null = null
+  let emailsResponse: FakeEmailsResponse | null = null
 
   const server = Bun.serve({
     hostname,
@@ -88,6 +106,12 @@ export async function startFakeGitHubOAuthServer(
       }
 
       if (req.method === 'POST' && url.pathname === '/login/oauth/access_token') {
+        if (tokenExchangeResponse) {
+          return Response.json(
+            tokenExchangeResponse.body ?? { error: 'server_error' },
+            { status: tokenExchangeResponse.status },
+          )
+        }
         const body = new URLSearchParams(await req.text())
         if (
           body.get('client_id') !== clientId ||
@@ -116,6 +140,11 @@ export async function startFakeGitHubOAuthServer(
         if (!token || !tokens.has(token)) {
           return Response.json({ message: 'Bad credentials' }, { status: 401 })
         }
+        if (emailsResponse) {
+          const status = emailsResponse.status ?? 200
+          if (emailsResponse.emptyBody) return new Response(null, { status })
+          return Response.json(emailsResponse.body ?? null, { status })
+        }
         return Response.json(emails)
       }
 
@@ -134,6 +163,13 @@ export async function startFakeGitHubOAuthServer(
     requests,
     setEmails(next) {
       emails = next
+      emailsResponse = null
+    },
+    setTokenExchangeResponse(next) {
+      tokenExchangeResponse = next
+    },
+    setEmailsResponse(next) {
+      emailsResponse = next
     },
     denyAuthorization(next = true) {
       deny = next

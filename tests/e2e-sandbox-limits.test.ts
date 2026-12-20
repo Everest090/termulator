@@ -1,5 +1,5 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { projectRoot, rootfsReady } from '../src/server/container'
 import {
@@ -9,7 +9,7 @@ import {
   SANDBOX_MAX_MEMORY_BYTES,
   SANDBOX_MAX_PROCESSES,
 } from '../src/server/sandbox-limits'
-import { authTestEnv, signIn, type CookieJar } from './test-helpers'
+import { authTestEnv, runtimeTempDir, signIn, type CookieJar } from './test-helpers'
 import {
   connectSocket,
   FILL_DISK,
@@ -36,7 +36,7 @@ async function runSandboxLimits(disableCgroups: boolean): Promise<void> {
   }
 
   const port = await freePort()
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-sandbox-limits-'))
+  const tempRoot = runtimeTempDir('e2e-sandbox-limits-')
   const instancesDir = join(tempRoot, 'instances')
   const workspacesDir = join(tempRoot, 'workspaces')
   const base = `http://127.0.0.1:${port}`
@@ -268,7 +268,7 @@ test('a sandbox session stops with a clear message at the CPU time cap', async (
     )
   }
 
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-cpu-cap-'))
+  const tempRoot = runtimeTempDir('e2e-cpu-cap-')
   const workspacesDir = join(tempRoot, 'workspaces')
   const servers: SharedServer[] = []
   const sockets: TerminalSocket[] = []
@@ -345,7 +345,7 @@ test('sessions stopped by process, memory and disk limits show clear messages', 
     )
   }
 
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-limit-messages-'))
+  const tempRoot = runtimeTempDir('e2e-limit-messages-')
   const workspacesDir = join(tempRoot, 'workspaces')
   const servers: SharedServer[] = []
   const sockets: TerminalSocket[] = []

@@ -1,9 +1,9 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { projectRoot } from '../src/server/container'
 import { freePort, sleep, waitFor } from './e2e-helpers'
-import { authTestEnv } from './test-helpers'
+import { authTestEnv, runtimeTempDir } from './test-helpers'
 
 setDefaultTimeout(20_000)
 
@@ -80,7 +80,7 @@ async function stopProcess(proc: ReturnType<typeof Bun.spawn> | null): Promise<v
 }
 
 test('managed startup locks the workspace store against a second server', async () => {
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'server-instance-'))
+  const tempRoot = runtimeTempDir('server-instance-')
   const lockDir = join(tempRoot, 'workspaces', '.locks', 'server-instance.lock')
   const e2bRequests: string[] = []
   const fakeE2b = Bun.serve({

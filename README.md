@@ -20,14 +20,38 @@ bun run dev        # downloads the container image, then serves on port 3000
 bun run typecheck
 bun run check      # fast local check to run before a push
 bun run test       # end-to-end check of a real terminal session
+bun run test:browser  # build and run the page tests in Chromium
 ```
 
 `bun run check` validates the GitHub Actions workflow YAML, runs the typecheck,
-builds the client and runs the focused server tests. It does not download the
-container image or run the container end-to-end tests.
+builds the client and runs the focused server tests. It does not prepare the
+sandbox container image, install nginx or run the container end-to-end tests.
+CI runs `bun run check` in a separate `fast-check` job on a clean checkout. The
+job installs dependencies with `bun install --frozen-lockfile`, runs
+`bun run check` without preparing the sandbox image or installing nginx, and
+then runs `test ! -e .runtime/rootfs` to confirm that no sandbox image was
+created. This keeps the fast-check path tested.
+
+The browser page tests need Chromium and the built page. Install Chromium once
+with `bunx playwright install --with-deps chromium`. `bun run test:browser`
+prepares the sandbox image, builds the page and runs the browser tests; it fails
+when Chromium is missing or cannot start. `bun run test` also builds the page
+and runs every test, including the browser tests when Chromium can start.
+Outside CI, a direct `bun test` reports the browser tests as skipped when
+Chromium or the built page is missing; a Chromium install that cannot start
+fails the run. CI installs Chromium and runs the browser tests with the full
+suite; they fail there when Chromium is missing or cannot start.
 
 With `bun run dev` running, `curl http://127.0.0.1:3000/api/health` must return
 HTTP 200 with `"ok": true`.
+
+For private use alone, you do not need a paid host, E2B, Render, nginx or
+Docker. `bun run dev` runs the local runtime and saves files in
+`.runtime/workspaces`. The workspace `.env` allows only `dev@local.test` and
+requires the random sign-in code from `.env`; read the code there to sign in.
+The `Dockerfile`, `render.yaml`, `.github/workflows/e2b-smoke.yml` and
+[DEPLOY.md](DEPLOY.md) are optional for later. Nothing is deployed or published
+yet.
 
 To deploy with the managed E2B runtime, see [DEPLOY.md](DEPLOY.md). The repo
 includes a production `Dockerfile`, `.dockerignore`, a `render.yaml`
@@ -38,7 +62,7 @@ by digest and upgrades Alpine packages in the runtime stage. CI runs
 fixable HIGH and CRITICAL vulnerabilities, and checks that production startup
 fails cleanly when `E2B_API_KEY` is missing or rejected.
 
-`bun run test` sets up the image if needed and runs every test in `tests/`.
+`bun run test` sets up the image if needed, builds the page and runs every test in `tests/`.
 The E2B tests are skipped unless `E2B_SMOKE=1`. Set `E2B_API_KEY` too so they
 can run.
 The tests start their own server on a free port with separate instance and
@@ -66,7 +90,9 @@ uploads, zip downloads, usage, saved workspaces and restore without network
 calls. The opt-in E2B tests create real E2B sandboxes and check no network
 access, file upload and download, workspace save and restore, crash cleanup,
 and a terminal session through the app server.
-The auth test checks the email allowlist, GitHub OAuth sign-in and callback
+The browser test opens the built page in Chromium and checks sign-in failure
+and retry, terminal reconnect, upload and download, and reset and delete
+workspace. The auth test checks the email allowlist, GitHub OAuth sign-in and callback
 checks, OAuth state and cookie expiry, local shared-code sign-in, signed
 cookies, sign-out, sign-in failure rate limits, API rate limits, shared rate
 limit state, open local development and the closed managed and production
@@ -81,14 +107,17 @@ setup for memory and CPU, the fallback modes and the pre-attach process gate.
 The sandbox-cpu test checks process-tree CPU accounting, cgroup CPU usage and
 the fallback CPU watchdog. The sandbox-memory test checks process-tree memory
 accounting, sandbox tmpfs accounting and the fallback memory watchdog. The
-observability
-test checks session and limit-stop audit events and counters, prune-removal
-events and counters, HTTP sign-in failure logs and metrics, and readiness
-during graceful shutdown. The reverse proxy test runs the nginx HTTPS example
-with a local sandbox and checks TLS, WebSocket upgrade and frames, a real
-33 MiB upload through the workspace upload endpoint, and nginx's 413 limit.
-It needs nginx and the local container image, and is skipped outside CI when
-nginx is missing.
+observability test checks session and limit-stop audit events and counters,
+prune-removal events and counters, HTTP sign-in failure logs and metrics, and
+managed readiness failures. The runtime readiness test checks readiness in
+open local development, graceful shutdown readiness and liveness with a live
+upload, and cleanup after a rejected upload. The workflow tests also check the
+static nginx example settings and docs. The reverse proxy test runs the nginx
+HTTPS example with a local sandbox and checks TLS, WebSocket upgrade and
+frames, a real 33 MiB upload through the workspace upload endpoint, and
+nginx's 413 limit. It needs nginx and the local container image. Outside CI,
+the integration test is skipped when nginx is missing and fails with a setup
+message when the image is missing.
 
 `bun run dev` runs `scripts/setup-rootfs.sh` first. It downloads a small Alpine
 Linux root filesystem (about 3 MB), installs Python 3, Node.js and npm with
@@ -100,13 +129,18 @@ exist. The build writes the page to `dist/`.
 
 Local sign-in comes from `.env` in the project root. Copy `.env.example` and
 set `TERMINAL_ALLOWED_EMAILS`, `TERMINAL_SIGN_IN_CODE` and
-`TERMINAL_SESSION_SECRET`. The local `.env` in this workspace has one preview
-account, `dev@local.test` with code `local-preview-code`, and sets
-`TERMINAL_LOCAL_OPEN=1` so local preview opens without sign-in. It also sets
-`TERMINAL_HOST=0.0.0.0` as an explicit override so the cloud preview can reach
-the server. Remove those flags to use the loopback-only default or test the
-sign-in flow locally. Without an allowlist and sign-in code, the local runtime
-opens as `local@dev.local` on loopback. The managed runtime and production
+`TERMINAL_SESSION_SECRET`. The local `.env` in this workspace is set for
+private use by one account, `dev@local.test`: sign-in is required with the
+random code in `TERMINAL_SIGN_IN_CODE`, and `TERMINAL_LOCAL_OPEN` is not set.
+`TERMINAL_HOST=0.0.0.0` keeps the cloud preview reachable through the sign-in
+page. Set `TERMINAL_HOST=127.0.0.1` for loopback-only access on a local
+machine; removing it keeps the all-interfaces `0.0.0.0` default when sign-in is
+required. `TERMINAL_METRICS_TOKEN` is also set, so `/api/metrics` and operator
+delete need the bearer token from `.env`. Read the code and token from `.env`;
+do not commit `.env`. Generate values with `openssl rand -hex 16` for the
+sign-in code and `openssl rand -hex 32` for secrets and tokens. Without an
+allowlist and sign-in code, the local runtime opens as `local@dev.local` on
+loopback. The managed runtime and production
 (`NODE_ENV=production`) stay locked and show a setup message when sign-in is
 not configured. Change the allowlist values before any shared use. To test
 GitHub sign-in locally, create a GitHub OAuth App with the callback URL
@@ -124,21 +158,35 @@ it takes priority over the local shared code.
   "Local development", and has buttons to upload files, download the workspace
   as a zip and sign out.
 - `src/server/index.ts` — Bun HTTP and WebSocket server. It serves the built
-  page, handles GitHub OAuth start and callback, local shared-code sign-in and
-  sign-out, sets a signed HttpOnly `SameSite=Lax` account cookie and an HttpOnly
-  session cookie, checks the allowlist cookie on protected routes (or uses the
-  open local account on the local runtime), issues a signed token for `/ws`,
-  applies HTTP rate limits, and routes `/ws` to the session manager. The preview
-  proxy rewrites the `Host` header, so the token, not the `Host` header, proves
-  the WebSocket is same-site. It also serves the upload, download and usage
-  endpoints.
-- `src/server/auth.ts` — allowlist sign-in. It normalizes email addresses,
-  signs and verifies the `ct_user` cookie and short-lived OAuth state, checks
-  the local shared sign-in code in constant time, and turns each email into a
-  stable workspace ID.
-- `src/server/github-oauth.ts` — GitHub OAuth client. It builds the authorize
-  URL, exchanges the one-time code on the server, and reads the verified email
-  list from GitHub. Client secrets and access tokens never reach the browser.
+  page, wires the auth routes, checks the allowlist cookie on protected routes
+  (or uses the open local account on the local runtime), issues a signed token
+  for `/ws`, applies HTTP rate limits, and routes `/ws` to the session manager.
+  The preview proxy rewrites the `Host` header, so the token, not the `Host`
+  header, proves the WebSocket is same-site. It also serves the upload,
+  download and usage endpoints.
+- `src/server/auth-routes.ts` — `/api/auth/*` route dispatch, local
+  shared-code sign-in, sign-out, and `/api/auth/me`. It delegates GitHub OAuth
+  start and callback handling to `github-sign-in.ts`.
+- `src/server/github-sign-in.ts` — GitHub OAuth start and callback flow. It
+  sets and clears the OAuth state cookie, redirects to GitHub and to friendly
+  `/?auth_error=...` pages, checks the allowlist, records failures, resets
+  sign-in limits, tears down an old session on re-sign-in, and issues cookies.
+- `src/server/auth-flow.ts` — shared sign-in helpers used by both GitHub OAuth
+  and shared-code sign-in: completion cookie issue, session teardown, failure
+  auditing, rate-limit record/reset helpers, and the current-user check.
+- `src/server/auth.ts` — allowlist sign-in. It checks allowlist emails,
+  signs and verifies the `ct_user` cookie, checks the local shared sign-in code
+  in constant time, and turns each email into a stable workspace ID. It uses
+  the single `GitHubOAuth` instance for GitHub readiness and state signing.
+- `src/server/github-oauth.ts` — GitHub OAuth client and state owner. It decides
+  whether GitHub OAuth is configured, signs and verifies the short-lived OAuth
+  state, builds the authorize URL, exchanges the one-time code on the server,
+  and reads the verified email list from GitHub. Client secrets and access
+  tokens never reach the browser.
+- `src/server/http.ts`, `src/server/crypto.ts`, `src/server/log.ts`,
+  `src/server/email.ts` — small shared helpers for JSON/redirect/cookie
+  responses, constant-time token comparison, error logging, and email
+  normalization.
 - `src/server/upload.ts` — checks upload requests: file count, names, sizes,
   workspace limits, and safe writes into the live `/root` folder.
 - `src/server/archive.ts` — builds the workspace zip with the same size limits
@@ -513,10 +561,13 @@ environment):
 - `TERMINAL_AUDIT_LOG` — optional file for audit events, one JSON object per
   line. When it is not set, or set to `-`, audit events go to stdout.
 
-See `.env.example` for the template. The local workspace `.env` sets
-`dev@local.test` with code `local-preview-code`, `TERMINAL_LOCAL_OPEN=1` and
-`TERMINAL_HOST=0.0.0.0` for the preview only. Change or remove these local
-values before any shared use.
+See `.env.example` for the template. The local workspace `.env` is set for
+private use by the single account `dev@local.test`: it has a random
+`TERMINAL_SIGN_IN_CODE` and `TERMINAL_METRICS_TOKEN` (read them from `.env`),
+does not set `TERMINAL_LOCAL_OPEN`, and sets `TERMINAL_HOST=0.0.0.0` so the
+cloud preview can reach the sign-in page. Set `TERMINAL_HOST=127.0.0.1` for
+loopback-only use; removing it keeps the `0.0.0.0` default when sign-in is
+required. Change these local values before any shared use.
 
 Local development is open when the local runtime has no sign-in configured
 (and is not in production), or when `TERMINAL_LOCAL_OPEN=1`. The open terminal
@@ -556,9 +607,9 @@ short message. Sign-in failures count toward the same limits for OAuth start
 and callback and for the local shared code: 5 failures per email and 10 per IP
 address in 10 minutes. Repeated OAuth start requests are also blocked per IP.
 
-All terminal and API routes (`/ws`, `/api/session`, `/api/session/end`, upload
-and download) require the allowlist cookie, except in open local development
-where they use `local@dev.local`. Signing in again in the same browser ends
+All terminal and API routes (`/ws`, `/api/session`, `/api/session/end`, upload,
+download, usage, reset and delete) require the allowlist cookie, except in open
+local development where they use `local@dev.local`. Signing in again in the same browser ends
 its old session and starts a fresh session cookie. Each email has a stable
 workspace ID derived from the email, so clearing cookies or using another
 browser does not give a different saved workspace.
@@ -629,7 +680,8 @@ Operators can diagnose abuse and capacity from audit events and counters:
 - Audit events are JSON lines with a `time`, `pid` and `event` field. They
   record `session.started`, `session.ended`, `session.start_rejected`,
   `session.start_failed`, `session.start_cancelled`, `limit.stopped`,
-  `workspace.pruned` and `sign_in.failed`. Session and sign-in events include
+  `workspace.pruned`, `workspace.reset`, `workspace.deleted` and
+  `sign_in.failed`. Session and sign-in events include
   the account email and client IP. They never include the sign-in code, OAuth
   tokens, client secret, cookies, terminal tokens or file contents. Set `TERMINAL_AUDIT_LOG` to write
   to a file, or leave it unset to write to stdout. The server creates the log
@@ -638,7 +690,8 @@ Operators can diagnose abuse and capacity from audit events and counters:
   active and starting sessions, the session limit, starts and ends by reason,
   rejected starts by reason, limit stops by kind (`process`, `memory`, `cpu`,
   `disk`, `output`, `pending-output`, `start-timeout` and `session-time`),
-  workspace prune removals by reason with bytes removed, and sign-in failures
+  workspace prune removals by reason with bytes removed, workspace resets and
+  deletes (with bytes and delete reason), and sign-in failures
   by reason.
   Counters have fixed labels and do not include emails or IPs. Like
   `/api/health`, this route needs no cookie. When `TERMINAL_METRICS_TOKEN` is
@@ -652,15 +705,16 @@ The audit events are built in `src/server/audit.ts` and the counters live in
 
 ## Tools inside the container
 
-The image includes Python 3 (`python3`), Node.js (`node`) and `npm`, plus
-BusyBox tools: a POSIX shell (`sh`), `vi`, `awk`, `sed`, `grep`, `sort`,
-`find`, `tar`, `wget`, and common file tools. It does not include compilers.
-`pip` is not installed, and `npm install` cannot download packages because the
-container has no network. The welcome text lists the main tools, shows two
-small sample programs saved in `/root`: `hello.py` (run it with
-`python3 hello.py`) and `hello.js` (run it with `node hello.js`), and notes
-which files are saved for the next session. To add more tools, extend
-`scripts/setup-rootfs.sh`.
+The local runtime image includes Python 3 (`python3`), Node.js (`node`) and
+`npm`, plus BusyBox tools: a POSIX shell (`sh`), `vi`, `awk`, `sed`, `grep`,
+`sort`, `find`, `tar`, `wget`, and common file tools. It does not include
+compilers. `pip` is not installed, and `npm install` cannot download packages
+because the container has no network. The local runtime welcome text lists
+the main tools, shows two small sample programs saved in `/root`: `hello.py`
+(run it with `python3 hello.py`) and `hello.js` (run it with `node hello.js`),
+and notes which files are saved for the next session. The managed runtime uses
+the E2B template instead; see [DEPLOY.md](DEPLOY.md) for its tools. To add more
+local tools, extend `scripts/setup-rootfs.sh`.
 
 ## Saved workspaces
 
@@ -673,7 +727,9 @@ same way. Files in other folders, such as `/tmp` and `/etc`, are not saved.
 
 Each email maps to a stable workspace ID. The server recomputes it from the
 signed-in email on each request; no workspace cookie is needed. A different
-email gets a separate workspace with the sample programs. Clearing cookies
+email gets a separate workspace. In the local runtime, a new workspace starts
+with the sample programs; in the managed runtime, it starts with the
+template's `/root` files. Clearing cookies
 does not change the workspace as long as you sign in with the same email.
 Hidden files in `/root` are saved too. A file you delete in one session stays
 deleted in the next session. A save replaces the old copy in one step and
@@ -711,6 +767,59 @@ that have not been saved for 30 days and leftover temporary save folders.
 Cleanup runs at startup, after each save, and once an hour. To change these
 limits, edit the constants in `src/server/workspace.ts` and the welcome text
 in `scripts/setup-rootfs.sh`.
+
+### Reset and delete saved workspaces
+
+The workspace panel on the page has two actions:
+
+- **Reset workspace** removes all files and folders in `/root` of a live
+  session and replaces the saved copy with an empty one. The session stays
+  open. A later session starts with an empty `/root`, not the local runtime
+  base sample files. Reset is refused with 409 while a session is starting or
+  ending, or
+  while an upload is in progress.
+- **Delete workspace** removes the saved workspace folder, its files and
+  leftover temporary or backup folders for that workspace. The button is
+  enabled after the session ends. The endpoint is refused with 409 while a
+  session is live, starting or ending, or while an upload is in progress. When
+  there is no saved workspace, it succeeds and reports `deleted: false`. The
+  next session starts with the base sample files again in the local runtime,
+  or with the template's `/root` files in the managed runtime. This action
+  cannot be undone.
+
+Both actions call `POST /api/workspace/reset` or `POST /api/workspace/delete`
+with the signed-in cookies and the `X-Terminal-Token` header. They count toward
+the same per-user and per-IP request limits as upload and download. A reset
+records `workspace.reset` and adds a reset counter. A delete records
+`workspace.deleted` with reason `user` and adds a delete counter only when a
+saved workspace is removed. A no-op delete returns `deleted: false` with
+`bytesRemoved: 0` and adds no audit event or counter.
+
+Operators can delete one saved workspace and its files without a browser
+cookie. Send `POST /api/operator/workspaces/delete` with
+`Authorization: Bearer <TERMINAL_METRICS_TOKEN>` and JSON containing exactly
+one of `workspaceId` or `email`:
+
+```sh
+curl -X POST https://your-host/api/operator/workspaces/delete \
+  -H "Authorization: Bearer $TERMINAL_METRICS_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"email":"user@example.com","force":false}'
+```
+
+`force` is optional and defaults to `false`. Without `force`, the route returns
+409 when the workspace has a live, starting or ending session. With
+`"force": true`, the server ends those sessions with a normal save, then
+deletes the saved workspace. The response is
+`{ "ok": true, "workspaceId": "...", "deleted": true, "bytesRemoved": 1234, "sessionsEnded": 0 }`.
+A delete records `workspace.deleted` with reason `operator` and adds an
+operator delete counter only when a saved workspace is removed. If no saved
+workspace exists, the response has `deleted: false` and `bytesRemoved: 0`, and
+the server adds no audit event or counter.
+
+A missing or wrong bearer token gets 401 with `WWW-Authenticate: Bearer`. When
+`TERMINAL_METRICS_TOKEN` is unset, the route returns 503. A malformed body or
+fields get 400, a non-JSON body gets 415, and a body over 4 KB gets 413.
 
 On a host where the server can write cgroup v2, it creates a `coding-terminal`
 folder in the cgroup mount and a child cgroup for each sandbox. Set
@@ -801,10 +910,11 @@ when the session ends. Uploads need a connected session. Limits:
 
 **Download zip** makes `workspace.zip` from the files and folders in `/root`,
 including hidden files. It uses the live session files while a session is
-running and the saved workspace copy after the session ends. Before a
-workspace has saved files, it contains the base sample programs. Symbolic
-links, names with a backslash or control character, and names that are not
-valid UTF-8 are left out of the zip. If `/root` is over the 32 MB, 1,000 entry
+running and the saved workspace copy after the session ends. In the local
+runtime, before a workspace has saved files, the zip contains the base sample
+programs. In the managed runtime, the zip is refused until a session has saved
+files. Symbolic links, names with a backslash or control character, and names
+that are not valid UTF-8 are left out of the zip. If `/root` is over the 32 MB, 1,000 entry
 or 10 MB file limit, or a path is too long to store in a zip entry, the
 download is refused with a message.
 
@@ -828,4 +938,5 @@ set `CONTAINER_RUNTIME=managed` with `E2B_API_KEY`, and set GitHub OAuth
 credentials (`GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET`),
 `TERMINAL_PUBLIC_URL`, `TERMINAL_SESSION_SECRET` and the allowed emails.
 The `Dockerfile` and [DEPLOY.md](DEPLOY.md) cover the image, persistent disk,
-secrets, host requirements, and health checks. Nothing is deployed yet.
+secrets, host requirements, and health checks. Nothing is deployed or published
+yet. Right now the app is set up for private local use only.

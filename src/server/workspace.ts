@@ -14,10 +14,21 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import { auditLog, type AuditLog, type PruneRemovalReason } from './audit'
+import {
+  auditLog,
+  type AuditLog,
+  type PruneRemovalReason,
+  type WorkspaceDeleteReason,
+} from './audit'
 import { operatorMetrics, type Metrics } from './metrics'
 import { PinnedDir, readFdLimited } from './pinned-dir'
 import { removeTree } from './remove-tree'
+import {
+  removeWorkspaceArtifacts,
+  replaceSavedWorkspace,
+  savedBytes,
+  type WorkspaceSwapOps,
+} from './workspace-swap'
 import { withWorkspaceLock } from './workspace-lock'
 import { defaultWorkspacesDir } from './workspace-store'
 
@@ -35,6 +46,18 @@ const TMP_TTL_MS = 60 * 60 * 1000
 const ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 export type SaveResult = { ok: true } | { ok: false; message: string }
+
+export type WorkspaceResetResult =
+  | { ok: true; hadSaved: boolean; bytesRemoved: number }
+  | { ok: false; message: string }
+
+export type WorkspaceDeleteResult =
+  | { ok: true; deleted: boolean; bytesRemoved: number }
+  | { ok: false; error: string }
+
+export function isWorkspaceId(id: string): boolean {
+  return ID_PATTERN.test(id)
+}
 
 export type LimitReason = 'size' | 'entries' | 'file-size'
 
@@ -282,56 +305,25 @@ export function saveWorkspace(
   id: string,
   instanceRoot: string,
   dir = defaultWorkspacesDir(),
+  ops: WorkspaceSwapOps = {},
 ): SaveResult {
   if (!ID_PATTERN.test(id)) return { ok: false, message: WORKSPACE_SAVE_FAILED }
-  const source = join(instanceRoot, 'root')
-  const target = join(dir, id)
-  let staging: string | null = null
-  let sourceDir: PinnedDir | null = null
+  const sourceDir = PinnedDir.open(join(instanceRoot, 'root'))
+  if (!sourceDir) return { ok: false, message: WORKSPACE_SAVE_FAILED }
   try {
-    sourceDir = PinnedDir.open(source)
-    if (!sourceDir) return { ok: false, message: WORKSPACE_SAVE_FAILED }
-    mkdirSync(dir, { recursive: true })
-    staging = join(dir, `.tmp-${id}-${crypto.randomUUID()}`)
-    mkdirSync(staging, { recursive: true })
-    const totals = { bytes: 0, entries: 0 }
-    snapshotDir(sourceDir, join(staging, 'root'), totals)
-    writeFileSync(join(staging, 'size'), String(totals.bytes))
-
-    let backup: string | null = null
-    if (existsSync(target)) {
-      backup = join(dir, `.old-${id}-${crypto.randomUUID()}`)
-      renameSync(target, backup)
-    }
-    try {
-      renameSync(staging, target)
-    } catch (error) {
-      if (backup) {
-        try {
-          renameSync(backup, target)
-        } catch {}
-      }
-      throw error
-    }
-    staging = null
-    if (backup) {
-      try {
-        removeTree(backup)
-      } catch {}
-    }
+    replaceSavedWorkspace(id, dir, (staging) => {
+      const totals = { bytes: 0, entries: 0 }
+      snapshotDir(sourceDir, join(staging, 'root'), totals)
+      writeFileSync(join(staging, 'size'), String(totals.bytes))
+    }, ops)
     return { ok: true }
   } catch (error) {
-    if (staging) {
-      try {
-        removeTree(staging)
-      } catch {}
-    }
     if (error instanceof LimitError) {
       return { ok: false, message: workspaceLimitMessage(error.reason) }
     }
     return { ok: false, message: WORKSPACE_SAVE_FAILED }
   } finally {
-    sourceDir?.close()
+    sourceDir.close()
   }
 }
 
@@ -380,16 +372,122 @@ export type WorkspaceObservers = {
   metrics?: Metrics
 }
 
-function savedBytes(path: string): number | undefined {
+/** Removes all files and folders in one live or saved home folder safely. */
+export function clearHomeDir(homeDir: string): boolean {
+  const dir = PinnedDir.open(homeDir)
+  if (!dir) return false
   try {
-    const value = Number(readFileSync(join(path, 'size'), 'utf8'))
-    return Number.isFinite(value) && value >= 0 ? value : undefined
+    for (const entry of dir.listEntries()) {
+      removeTree(dir.entryPath(entry.raw))
+    }
+    return true
   } catch {
-    return undefined
+    return false
+  } finally {
+    dir.close()
   }
 }
 
-/** Removes old, temporary and over-limit saved workspaces. */
+/**
+ * Replaces the saved workspace with an empty one. Old saved files, staging
+ * folders and backups for this workspace are removed under the workspace lock.
+ */
+export async function resetSavedWorkspace(
+  id: string,
+  dir = defaultWorkspacesDir(),
+  observers: WorkspaceObservers = {},
+  ops: WorkspaceSwapOps = {},
+): Promise<WorkspaceResetResult> {
+  if (!ID_PATTERN.test(id)) return { ok: false, message: 'Invalid workspace ID.' }
+  const audit = observers.audit ?? auditLog
+  const metrics = observers.metrics ?? operatorMetrics
+  let result: WorkspaceResetResult
+  try {
+    result = await withWorkspaceLock(
+      id,
+      (): WorkspaceResetResult => {
+        try {
+          const swap = replaceSavedWorkspace(id, dir, (staging) => {
+            mkdirSync(join(staging, 'root'), { recursive: true })
+            writeFileSync(join(staging, 'size'), '0')
+          }, ops)
+          return { ok: true, ...swap }
+        } catch {
+          return {
+            ok: false,
+            message: 'Could not reset the saved workspace. Please try again.',
+          }
+        }
+      },
+      dir,
+    )
+  } catch {
+    result = { ok: false, message: 'Could not reset the saved workspace. Please try again.' }
+  }
+  if (result.ok) {
+    audit.record({
+      event: 'workspace.reset',
+      workspaceId: id,
+      ...(result.bytesRemoved > 0 ? { bytes: result.bytesRemoved } : {}),
+    })
+    metrics.recordWorkspaceReset(result.bytesRemoved)
+  }
+  return result
+}
+
+/**
+ * Deletes one saved workspace and all of its files, staging folders and
+ * backups. Other workspaces in the store are not changed.
+ */
+export async function deleteWorkspace(
+  id: string,
+  dir = defaultWorkspacesDir(),
+  options: WorkspaceObservers & { reason?: WorkspaceDeleteReason } = {},
+): Promise<WorkspaceDeleteResult> {
+  if (!ID_PATTERN.test(id)) return { ok: false, error: 'Invalid workspace ID.' }
+  const audit = options.audit ?? auditLog
+  const metrics = options.metrics ?? operatorMetrics
+  const reason = options.reason ?? 'user'
+  let result: WorkspaceDeleteResult
+  try {
+    result = await withWorkspaceLock(
+      id,
+      (): WorkspaceDeleteResult => {
+        try {
+          const target = join(dir, id)
+          let deleted = false
+          let bytes = 0
+          if (existsSync(target)) {
+            bytes = savedBytes(target) ?? 0
+            removeTree(target)
+            deleted = true
+          }
+          removeWorkspaceArtifacts(dir, id)
+          return { ok: true, deleted, bytesRemoved: bytes }
+        } catch {
+          return {
+            ok: false,
+            error: 'Could not delete the saved workspace. Please try again.',
+          }
+        }
+      },
+      dir,
+    )
+  } catch {
+    result = { ok: false, error: 'Could not delete the saved workspace. Please try again.' }
+  }
+  if (result.ok && result.deleted) {
+    audit.record({
+      event: 'workspace.deleted',
+      workspaceId: id,
+      reason,
+      ...(result.bytesRemoved > 0 ? { bytes: result.bytesRemoved } : {}),
+    })
+    metrics.recordWorkspaceDeleted(reason, result.bytesRemoved)
+  }
+  return result
+}
+
 export async function pruneWorkspaces(
   dir = defaultWorkspacesDir(),
   observers: WorkspaceObservers = {},

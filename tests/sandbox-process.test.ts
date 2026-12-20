@@ -1,7 +1,6 @@
 import { expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { projectRoot } from '../src/server/container'
 import {
   createNativePidfdOps,
   killSandboxProcess,
@@ -9,6 +8,7 @@ import {
   type PidfdHost,
   type SandboxPidfdOps,
 } from '../src/server/sandbox-process'
+import { runtimeTempDir } from './test-helpers'
 
 function addProc(procRoot: string, pid: number, ppid: number): void {
   mkdirSync(join(procRoot, String(pid)), { recursive: true })
@@ -41,7 +41,7 @@ function addProc(procRoot: string, pid: number, ppid: number): void {
 }
 
 function withTempProc(run: (procRoot: string) => void): void {
-  const temp = mkdtempSync(join(projectRoot, '.runtime', 'sandbox-process-test-'))
+  const temp = runtimeTempDir('sandbox-process-test-')
   try {
     run(join(temp, 'proc'))
   } finally {

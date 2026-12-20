@@ -1,12 +1,12 @@
 import { expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { projectRoot } from '../src/server/container'
 import {
   classifySandboxExit,
   readCgroupOomKilled,
   type SandboxExitFlags,
 } from '../src/server/sandbox-exit'
+import { runtimeTempDir } from './test-helpers'
 
 const noFlags: SandboxExitFlags = {
   signal: 0,
@@ -114,7 +114,7 @@ test('a user kill after a memory watchdog kill of a worker is not a memory stop'
 })
 
 test('cgroup OOM group kill marks exit 137 as a memory stop', () => {
-  const temp = mkdtempSync(join(projectRoot, '.runtime', 'sandbox-exit-test-'))
+  const temp = runtimeTempDir('sandbox-exit-test-')
   try {
     const cgroup = join(temp, 'sandbox-id')
     mkdirSync(cgroup)

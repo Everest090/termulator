@@ -146,6 +146,80 @@ test('GitHub Actions run scripts are valid bash', () => {
   }
 })
 
+test('CI installs Chromium and runs the browser page tests', () => {
+  const workflow = Bun.YAML.parse(readProjectFile('.github/workflows/ci.yml')) as {
+    jobs?: Record<string, { steps?: WorkflowStep[] }>
+  }
+  const steps = workflow.jobs?.test?.steps ?? []
+  const names = steps.map((step) => step.name ?? '')
+  const chromiumStep = steps.find((step) => step.name === 'Install Chromium for browser tests')
+  expect(chromiumStep?.run).toBe('bunx playwright install --with-deps chromium')
+  expect(names.indexOf('Install Chromium for browser tests')).toBeGreaterThanOrEqual(0)
+  expect(names.indexOf('Install Chromium for browser tests')).toBeLessThan(
+    names.indexOf('Run full test suite'),
+  )
+  expect(steps.some((step) => step.run === 'bun test')).toBe(true)
+
+  const pkg = JSON.parse(readProjectFile('package.json')) as {
+    scripts?: Record<string, string>
+    devDependencies?: Record<string, string>
+  }
+  expect(pkg.scripts?.['test']).toContain('bun run build')
+  expect(pkg.scripts?.['test:browser']).toContain('tests/browser.test.ts')
+  expect(pkg.scripts?.['test:browser']).toContain('bun run build')
+  expect(pkg.scripts?.['test:browser']).toContain('TERMINAL_BROWSER_TEST_REQUIRED=1')
+  expect(pkg.devDependencies?.playwright).toBeTruthy()
+  expect(existsSync(join(projectRoot, 'tests/browser.test.ts'))).toBe(true)
+  expect(readProjectFile('README.md')).toContain('bun run test:browser')
+})
+
+test('CI runs the fast check on a clean checkout without the sandbox image or nginx', () => {
+  const workflow = Bun.YAML.parse(readProjectFile('.github/workflows/ci.yml')) as {
+    jobs?: Record<string, { steps?: WorkflowStep[]; 'timeout-minutes'?: number }>
+  }
+  const job = workflow.jobs?.['fast-check']
+  expect(job).toBeDefined()
+  const steps = job?.steps ?? []
+
+  // This job proves that `bun run check` works on a clean checkout. It must
+  // only check out the repo, install dependencies, run the fast check, and
+  // confirm that the check did not prepare the sandbox image.
+  expect(
+    steps.map((step) => (step.uses ? `uses:${step.uses}` : `run:${step.run}`)),
+  ).toEqual([
+    'uses:actions/checkout@v4',
+    'uses:oven-sh/setup-bun@v2',
+    'run:bun install --frozen-lockfile',
+    'run:bun run check',
+    'run:test ! -e .runtime/rootfs',
+  ])
+  expect(job?.['timeout-minutes']).toBeLessThanOrEqual(10)
+
+  // The fast check script must not start preparing the sandbox image or need
+  // nginx, docker, or a browser.
+  const pkg = JSON.parse(readProjectFile('package.json')) as {
+    scripts?: Record<string, string>
+  }
+  expect(pkg.scripts?.['check']).toBe('bash scripts/check-local.sh')
+  const checkCommands = scriptText('check-local.sh')
+    .split('\n')
+    .filter((line) => !line.trimStart().startsWith('#'))
+    .join('\n')
+  for (const tool of ['setup-rootfs', 'nginx', 'docker', 'playwright']) {
+    expect(checkCommands).not.toContain(tool)
+  }
+
+  // README.md and DEPLOY.md describe the same steps and the same clean-checkout
+  // promise as the workflow job.
+  const documentedSteps =
+    '`bun install --frozen-lockfile`, runs `bun run check` without preparing the sandbox image or installing nginx, and then runs `test ! -e .runtime/rootfs` to confirm that no sandbox image was created'
+  for (const doc of ['README.md', 'DEPLOY.md']) {
+    const prose = readProjectFile(doc).replace(/\s+/g, ' ')
+    expect(prose).toContain('`fast-check` job on a clean checkout')
+    expect(prose).toContain(documentedSteps)
+  }
+})
+
 test('CI container image and runtime paths match the Dockerfile', () => {
   const dockerfile = readProjectFile('Dockerfile')
   const ci = readProjectFile('.github/workflows/ci.yml')
@@ -888,4 +962,118 @@ test('scheduled E2B smoke workflow runs the real tests with configured secrets',
     expect(plain).toContain("E2B's default `base` template")
     expect(plain).toContain(missingKeyNote)
   }
+})
+
+test('GitHub sign-in flow stays consolidated with one config and state owner', () => {
+  const indexTs = readProjectFile('src/server/index.ts')
+  for (const forbidden of [
+    '/api/auth/github/start',
+    '/api/auth/github/callback',
+    '/api/auth/sign-in',
+    '/api/auth/sign-out',
+    'authorizeUrl(',
+    'exchangeCode(',
+    'fetchVerifiedEmails(',
+    'createOAuthState',
+    'verifyOAuthState',
+    'oauth_state',
+    'auth_error',
+    'SIGN_IN_NOT_CONFIGURED',
+    'completeSignIn',
+    'recordSignInFailure',
+  ]) {
+    expect(indexTs).not.toContain(forbidden)
+  }
+  expect(indexTs).toContain("url.pathname.startsWith('/api/auth/')")
+  expect(indexTs).toContain('authRoutes.handle(')
+
+  const routesTs = readProjectFile('src/server/auth-routes.ts')
+  expect(routesTs).toContain('githubSignIn.start(')
+  expect(routesTs).toContain('githubSignIn.callback(')
+  expect(routesTs).toContain('flow.completeSignIn(')
+  expect(routesTs).toContain('flow.recordFailedAttempt(')
+  expect(routesTs).toContain('flow.resetFailedAttempts(')
+
+  const githubSignInTs = readProjectFile('src/server/github-sign-in.ts')
+  expect(githubSignInTs).toContain('github.createOAuthState()')
+  expect(githubSignInTs).toContain('github.verifyOAuthState(stateParam)')
+  expect(githubSignInTs).toContain('flow.completeSignIn(')
+  expect(githubSignInTs).toContain('flow.recordFailedAttempt(')
+  expect(githubSignInTs).toContain('flow.resetFailedAttempts(')
+
+  const flowTs = readProjectFile('src/server/auth-flow.ts')
+  expect(flowTs).toContain('async function completeSignIn(')
+  expect(flowTs).toContain('async function recordFailedAttempt(')
+  expect(flowTs).toContain('async function resetFailedAttempts(')
+
+  const authTs = readProjectFile('src/server/auth.ts')
+  expect(authTs).not.toContain('githubConfigured')
+  expect(authTs).not.toContain('createOAuthState(')
+  expect(authTs).not.toContain('verifyOAuthState(')
+  expect(authTs).toContain('readonly github: GitHubOAuth')
+
+  const githubTs = readProjectFile('src/server/github-oauth.ts')
+  expect(githubTs).toContain('createOAuthState(')
+  expect(githubTs).toContain('verifyOAuthState(')
+})
+
+test('nginx reverse proxy example has TLS, WebSocket, body, timeout, and header settings', () => {
+  const proxyConfigPath = 'deploy/nginx/coding-terminal.conf'
+  const proxyConfig = readProjectFile(proxyConfigPath)
+  const deploy = readProjectFile('DEPLOY.md')
+  const readme = readProjectFile('README.md')
+
+  // TLS and HTTP to HTTPS redirect.
+  expect(proxyConfig).toContain('listen 443 ssl http2;')
+  expect(proxyConfig).toContain(
+    'ssl_certificate /etc/letsencrypt/live/terminal.example.com/fullchain.pem;',
+  )
+  expect(proxyConfig).toContain(
+    'ssl_certificate_key /etc/letsencrypt/live/terminal.example.com/privkey.pem;',
+  )
+  expect(proxyConfig).toContain('ssl_protocols TLSv1.2 TLSv1.3;')
+  expect(proxyConfig).toContain('listen 80;')
+  expect(proxyConfig).toContain('return 308 https://$host$request_uri;')
+
+  // WebSocket upgrade for /ws.
+  expect(proxyConfig).toContain('map $http_upgrade $connection_upgrade {')
+  expect(proxyConfig).toContain('default upgrade;')
+  expect(proxyConfig).toContain("'' close;")
+  expect(proxyConfig).toContain('proxy_http_version 1.1;')
+  expect(proxyConfig).toContain('proxy_set_header Upgrade $http_upgrade;')
+  expect(proxyConfig).toContain('proxy_set_header Connection $connection_upgrade;')
+
+  // Upload bodies of at least 33 MB.
+  const bodyMatch = proxyConfig.match(/client_max_body_size\s+(\d+)m;/)
+  expect(bodyMatch).not.toBeNull()
+  expect(Number(bodyMatch![1])).toBeGreaterThanOrEqual(33)
+
+  // Long idle timeouts, longer than the documented 15 minute minimum.
+  for (const directive of [
+    'proxy_read_timeout',
+    'proxy_send_timeout',
+    'client_body_timeout',
+    'send_timeout',
+  ]) {
+    const match = proxyConfig.match(new RegExp(`^\\s*${directive}\\s+1h;`, 'm'))
+    expect(match).not.toBeNull()
+  }
+
+  // Forwarding headers used by the app.
+  expect(proxyConfig).toContain('proxy_set_header Host $host;')
+  expect(proxyConfig).toContain('proxy_set_header X-Real-IP $remote_addr;')
+  expect(proxyConfig).toContain('proxy_set_header X-Forwarded-For $remote_addr;')
+  expect(proxyConfig).not.toContain('$proxy_add_x_forwarded_for')
+  expect(proxyConfig).toContain('proxy_set_header X-Forwarded-Proto $scheme;')
+  expect(proxyConfig).toContain('proxy_set_header X-Forwarded-Host $host;')
+  expect(proxyConfig).toContain('proxy_pass http://127.0.0.1:3000;')
+
+  // Docs link to the example and explain how to use and test it.
+  expect(deploy).toContain(proxyConfigPath)
+  expect(deploy).toContain('## HTTPS reverse proxy example')
+  expect(deploy).toContain('TRUST_PROXY=1')
+  expect(deploy).toContain('certbot certonly --standalone')
+  expect(deploy).toContain('X-Forwarded-Proto')
+  expect(deploy).toContain('real 33 MiB upload')
+  expect(readme).toContain(proxyConfigPath)
 })

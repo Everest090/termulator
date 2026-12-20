@@ -39,6 +39,8 @@ export type PendingCancelReason =
 
 export type PruneRemovalReason = 'expired' | 'count' | 'bytes' | 'temporary' | 'backup'
 
+export type WorkspaceDeleteReason = 'user' | 'operator'
+
 export type SignInFailureReason =
   | 'wrong-credentials'
   | 'rate-limited'
@@ -112,6 +114,17 @@ export type AuditEvent =
       event: 'workspace.pruned'
       workspaceId: string | null
       reason: PruneRemovalReason
+      bytes?: number
+    }
+  | {
+      event: 'workspace.reset'
+      workspaceId: string
+      bytes?: number
+    }
+  | {
+      event: 'workspace.deleted'
+      workspaceId: string
+      reason: WorkspaceDeleteReason
       bytes?: number
     }
   | {

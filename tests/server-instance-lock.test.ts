@@ -2,7 +2,6 @@ import { expect, test } from 'bun:test'
 import {
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   rmSync,
   statSync,
@@ -11,14 +10,13 @@ import {
 } from 'node:fs'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
-import { projectRoot } from '../src/server/container'
 import { acquireServerInstanceLease } from '../src/server/server-instance-lock'
+import { runtimeTempDir } from './test-helpers'
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
 function makeStore(prefix: string): { temp: string; store: string; lockDir: string } {
-  mkdirSync(join(projectRoot, '.runtime'), { recursive: true })
-  const temp = mkdtempSync(join(projectRoot, '.runtime', prefix))
+  const temp = runtimeTempDir(prefix)
   const store = join(temp, 'workspaces')
   return { temp, store, lockDir: join(store, '.locks', 'server-instance.lock') }
 }

@@ -1,5 +1,5 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
-import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { workspaceIdForEmail } from '../src/server/auth'
 import { projectRoot, rootfsReady } from '../src/server/container'
@@ -8,27 +8,18 @@ import {
   absorbCookies,
   authTestEnv,
   cookieHeader,
+  freePort,
+  openTerminal,
+  runtimeTempDir,
   signIn,
+  sleep,
+  verifyZip,
+  waitFor,
   type CookieJar,
+  type Terminal,
 } from './test-helpers'
 
 setDefaultTimeout(90_000)
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
-
-async function waitFor<T>(
-  label: string,
-  check: () => T | undefined | false | Promise<T | undefined | false>,
-  timeoutMs = 15_000,
-): Promise<T> {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    const value = await check()
-    if (value) return value
-    await sleep(50)
-  }
-  throw new Error(`Timed out waiting for ${label}`)
-}
 
 function settled(promise: Promise<unknown>): () => boolean {
   let done = false
@@ -41,29 +32,6 @@ function settled(promise: Promise<unknown>): () => boolean {
     },
   )
   return () => done
-}
-
-async function freePort(): Promise<number> {
-  const probe = Bun.serve({
-    hostname: '127.0.0.1',
-    port: 0,
-    fetch: () => new Response(''),
-  })
-  const port = probe.port
-  await probe.stop(true)
-  if (!port) throw new Error('Could not find a free port for the test server')
-  return port
-}
-
-type Terminal = {
-  sessionId: string
-  token: string
-  jar: CookieJar
-  controls: ServerMessage[]
-  output: () => string
-  send: (text: string) => void
-  run: (body: string) => Promise<{ output: string; tag: string }>
-  close: () => void
 }
 
 type WorkspaceUsage = {
@@ -79,106 +47,6 @@ type WorkspaceUsage = {
   maxFileBytes: number
 }
 
-async function openTerminal(base: string, port: number, jar: CookieJar): Promise<Terminal> {
-  const sessionResponse = await fetch(`${base}/api/session`, {
-    headers: jar.size ? { Cookie: cookieHeader(jar) } : {},
-  })
-  expect(sessionResponse.status).toBe(200)
-  absorbCookies(sessionResponse, jar)
-  const sessionId = jar.get('ct_session')!
-  const { token } = (await sessionResponse.json()) as { token: string }
-
-  const BunWebSocket = WebSocket as unknown as new (
-    url: string,
-    options: { headers: Record<string, string> },
-  ) => WebSocket
-  const ws = new BunWebSocket(
-    `ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(token)}`,
-    { headers: { Cookie: cookieHeader(jar) } },
-  )
-  ws.binaryType = 'arraybuffer'
-
-  let raw = ''
-  const controls: ServerMessage[] = []
-  ws.onmessage = (event) => {
-    if (typeof event.data === 'string') {
-      controls.push(JSON.parse(event.data) as ServerMessage)
-    } else if (event.data instanceof ArrayBuffer) {
-      raw += new TextDecoder().decode(event.data)
-    }
-  }
-  await new Promise<void>((resolve, reject) => {
-    ws.onopen = () => resolve()
-    ws.onerror = () => reject(new Error('WebSocket connection failed'))
-  })
-  await waitFor('ready message', () => controls.find((m) => m.type === 'ready'))
-  const output = () => raw.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '')
-  await waitFor('shell prompt', () => output().includes('dev@box:'))
-
-  const send = (text: string) => {
-    ws.send(JSON.stringify({ type: 'input', data: text }))
-  }
-
-  return {
-    sessionId,
-    token,
-    jar,
-    controls,
-    output,
-    send,
-    async run(body: string) {
-      const tag = Math.random().toString(36).slice(2, 8)
-      send(`T=${tag}; ${body}; echo "DONE-$T-END"\r`)
-      await waitFor(
-        `command result ${tag}`,
-        () => output().includes(`DONE-${tag}-END`),
-        10_000,
-      )
-      return { output: output(), tag }
-    },
-    close() {
-      try {
-        ws.close()
-      } catch {}
-    },
-  }
-}
-
-async function verifyZip(zipPath: string) {
-  const script = [
-    'import json, sys, zipfile',
-    'with zipfile.ZipFile(sys.argv[1]) as z:',
-    '    names = z.namelist()',
-    '    texts = {}',
-    '    sizes = {}',
-    '    for n in names:',
-    '        if n.endswith("/"):',
-    '            continue',
-    '        info = z.getinfo(n)',
-    '        sizes[n] = info.file_size',
-    '        if info.file_size < 200:',
-    '            texts[n] = z.read(n).decode("utf-8", "replace")',
-    '    print(json.dumps({"bad": z.testzip(), "names": names, "texts": texts, "sizes": sizes}))',
-  ].join('\n')
-  const result = Bun.spawnSync(['python3', '-c', script, zipPath])
-  expect(result.exitCode).toBe(0)
-  const data = JSON.parse(result.stdout.toString()) as {
-    bad: string | null
-    names: string[]
-    texts: Record<string, string>
-    sizes: Record<string, number>
-  }
-  expect(data.bad).toBeNull()
-  for (const name of data.names) {
-    expect(name.startsWith('/')).toBe(false)
-    expect(name.includes('\\')).toBe(false)
-    expect(name.split('/')).not.toContain('..')
-    expect(name.split('/')).not.toContain('.')
-    expect(name.includes('.upload-')).toBe(false)
-  }
-  return data
-}
-
 test('file uploads and workspace zip downloads check paths, sizes and auth', async () => {
   if (!rootfsReady()) {
     throw new Error(
@@ -189,7 +57,7 @@ test('file uploads and workspace zip downloads check paths, sizes and auth', asy
   expect(hasPython).toBe(true)
 
   const port = await freePort()
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-files-'))
+  const tempRoot = runtimeTempDir('e2e-files-')
   const instancesDir = join(tempRoot, 'instances')
   const workspacesDir = join(tempRoot, 'workspaces')
   const base = `http://127.0.0.1:${port}`
@@ -489,8 +357,8 @@ test('file uploads and workspace zip downloads check paths, sizes and auth', asy
     await sleep(40)
     const parallel = await uploadForm(a, [{ name: 'race-two.txt', data: 'fast upload\n' }])
     expect(parallel.status).toBe(409)
-    expect(((await parallel.json()) as { error: string }).error).toContain(
-      'already in progress',
+    expect(((await parallel.json()) as { error: string }).error).toBe(
+      'An upload is in progress for this workspace. Wait for it to finish.',
     )
     const slowResponse = await slow
     expect(slowResponse.status).toBe(200)

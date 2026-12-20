@@ -1,12 +1,12 @@
 import { expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { projectRoot } from '../src/server/container'
 import {
   readProcessTreeMemory,
   readSandboxTmpfsBytes,
   startSandboxMemoryWatch,
 } from '../src/server/sandbox-memory'
+import { runtimeTempDir } from './test-helpers'
 
 const MB = 1024 * 1024
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
@@ -61,7 +61,7 @@ function addProc(
 }
 
 test('process tree memory total includes descendants and excludes unrelated processes', () => {
-  const temp = mkdtempSync(join(projectRoot, '.runtime', 'sandbox-memory-test-'))
+  const temp = runtimeTempDir('sandbox-memory-test-')
   try {
     const proc = join(temp, 'proc')
     addProc(proc, 100, 1, 1 * MB)
@@ -81,7 +81,7 @@ test('process tree memory total includes descendants and excludes unrelated proc
 })
 
 test('tmpfs memory counts only sandbox mounts and each tmpfs once', () => {
-  const temp = mkdtempSync(join(projectRoot, '.runtime', 'sandbox-memory-test-'))
+  const temp = runtimeTempDir('sandbox-memory-test-')
   try {
     const proc = join(temp, 'proc')
     const pid = 100
@@ -117,7 +117,7 @@ test('tmpfs memory counts only sandbox mounts and each tmpfs once', () => {
 })
 
 test('fallback memory watchdog kills the largest process when total memory passes the cap', async () => {
-  const temp = mkdtempSync(join(projectRoot, '.runtime', 'sandbox-memory-test-'))
+  const temp = runtimeTempDir('sandbox-memory-test-')
   try {
     const proc = join(temp, 'proc')
     addProc(proc, 100, 1, 10 * MB)
@@ -165,7 +165,7 @@ test('fallback memory watchdog reports only kills on the sandbox session path as
     { leaderRss: 500 * MB, workerRss: 5 * MB, expectPid: 101, expectStop: true },
   ]
   for (const item of cases) {
-    const temp = mkdtempSync(join(projectRoot, '.runtime', 'sandbox-memory-test-'))
+    const temp = runtimeTempDir('sandbox-memory-test-')
     try {
       const proc = join(temp, 'proc')
       addProc(proc, 100, 1, 10 * MB)
@@ -202,7 +202,7 @@ test('fallback memory watchdog reports only kills on the sandbox session path as
 })
 
 test('fallback memory watchdog skips a PID reused by an unrelated process before kill', async () => {
-  const temp = mkdtempSync(join(projectRoot, '.runtime', 'sandbox-memory-test-'))
+  const temp = runtimeTempDir('sandbox-memory-test-')
   try {
     const proc = join(temp, 'proc')
     addProc(proc, 100, 1, 10 * MB)
@@ -249,7 +249,7 @@ test('fallback memory watchdog skips a PID reused by an unrelated process before
 })
 
 test('fallback memory watchdog kills every process when tmpfs alone passes the cap', async () => {
-  const temp = mkdtempSync(join(projectRoot, '.runtime', 'sandbox-memory-test-'))
+  const temp = runtimeTempDir('sandbox-memory-test-')
   try {
     const proc = join(temp, 'proc')
     addProc(proc, 100, 1, 2 * MB)

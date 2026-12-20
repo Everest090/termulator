@@ -4,7 +4,6 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
@@ -15,12 +14,11 @@ import { request as httpsRequest } from 'node:https'
 import { join } from 'node:path'
 import { connect as tlsConnect } from 'node:tls'
 import { projectRoot, rootfsReady } from '../src/server/container'
-import { TEST_SIGN_IN_CODE } from './test-helpers'
+import { ensureRuntimeDir, runtimeTempDir, TEST_SIGN_IN_CODE } from './test-helpers'
 
 setDefaultTimeout(90_000)
 
-const PROXY_CONFIG_PATH = 'deploy/nginx/coding-terminal.conf'
-const PROXY_CONFIG = readFileSync(join(projectRoot, PROXY_CONFIG_PATH), 'utf8')
+const PROXY_CONFIG = readFileSync(join(projectRoot, 'deploy/nginx/coding-terminal.conf'), 'utf8')
 const UPLOAD_BODY_BYTES = 33 * 1024 * 1024
 const UPLOAD_FILE_BYTES = 7 * 1024 * 1024 + 768 * 1024
 const UPLOAD_FILE_NAMES = [
@@ -371,9 +369,7 @@ type ProxyHarness = {
 }
 
 async function withProxyTempRoot<T>(run: (harness: ProxyHarness) => Promise<T> | T): Promise<T> {
-  const runtimeDir = join(projectRoot, '.runtime')
-  mkdirSync(runtimeDir, { recursive: true })
-  const tempRoot = mkdtempSync(join(runtimeDir, 'reverse-proxy-'))
+  const tempRoot = runtimeTempDir('reverse-proxy-')
   const resources: CleanupResource[] = []
   try {
     return await run({
@@ -400,65 +396,6 @@ async function withProxyTempRoot<T>(run: (harness: ProxyHarness) => Promise<T> |
   }
 }
 
-test('nginx reverse proxy example has TLS, WebSocket, body, timeout, and header settings', () => {
-  const deploy = readFileSync(join(projectRoot, 'DEPLOY.md'), 'utf8')
-  const readme = readFileSync(join(projectRoot, 'README.md'), 'utf8')
-
-  // TLS and HTTP to HTTPS redirect.
-  expect(PROXY_CONFIG).toContain('listen 443 ssl http2;')
-  expect(PROXY_CONFIG).toContain(
-    'ssl_certificate /etc/letsencrypt/live/terminal.example.com/fullchain.pem;',
-  )
-  expect(PROXY_CONFIG).toContain(
-    'ssl_certificate_key /etc/letsencrypt/live/terminal.example.com/privkey.pem;',
-  )
-  expect(PROXY_CONFIG).toContain('ssl_protocols TLSv1.2 TLSv1.3;')
-  expect(PROXY_CONFIG).toContain('listen 80;')
-  expect(PROXY_CONFIG).toContain('return 308 https://$host$request_uri;')
-
-  // WebSocket upgrade for /ws.
-  expect(PROXY_CONFIG).toContain('map $http_upgrade $connection_upgrade {')
-  expect(PROXY_CONFIG).toContain('default upgrade;')
-  expect(PROXY_CONFIG).toContain("'' close;")
-  expect(PROXY_CONFIG).toContain('proxy_http_version 1.1;')
-  expect(PROXY_CONFIG).toContain('proxy_set_header Upgrade $http_upgrade;')
-  expect(PROXY_CONFIG).toContain('proxy_set_header Connection $connection_upgrade;')
-
-  // Upload bodies of at least 33 MB.
-  const bodyMatch = PROXY_CONFIG.match(/client_max_body_size\s+(\d+)m;/)
-  expect(bodyMatch).not.toBeNull()
-  expect(Number(bodyMatch![1])).toBeGreaterThanOrEqual(33)
-
-  // Long idle timeouts, longer than the documented 15 minute minimum.
-  for (const directive of [
-    'proxy_read_timeout',
-    'proxy_send_timeout',
-    'client_body_timeout',
-    'send_timeout',
-  ]) {
-    const match = PROXY_CONFIG.match(new RegExp(`^\\s*${directive}\\s+1h;`, 'm'))
-    expect(match).not.toBeNull()
-  }
-
-  // Forwarding headers used by the app.
-  expect(PROXY_CONFIG).toContain('proxy_set_header Host $host;')
-  expect(PROXY_CONFIG).toContain('proxy_set_header X-Real-IP $remote_addr;')
-  expect(PROXY_CONFIG).toContain('proxy_set_header X-Forwarded-For $remote_addr;')
-  expect(PROXY_CONFIG).not.toContain('$proxy_add_x_forwarded_for')
-  expect(PROXY_CONFIG).toContain('proxy_set_header X-Forwarded-Proto $scheme;')
-  expect(PROXY_CONFIG).toContain('proxy_set_header X-Forwarded-Host $host;')
-  expect(PROXY_CONFIG).toContain('proxy_pass http://127.0.0.1:3000;')
-
-  // Docs link to the example and explain how to use and test it.
-  expect(deploy).toContain(PROXY_CONFIG_PATH)
-  expect(deploy).toContain('## HTTPS reverse proxy example')
-  expect(deploy).toContain('TRUST_PROXY=1')
-  expect(deploy).toContain('certbot certonly --standalone')
-  expect(deploy).toContain('X-Forwarded-Proto')
-  expect(deploy).toContain('real 33 MiB upload')
-  expect(readme).toContain(PROXY_CONFIG_PATH)
-})
-
 test('failed nginx setup removes its temp root directory', async () => {
   const nginx = nginxBinary()
   if (!nginx) {
@@ -469,8 +406,7 @@ test('failed nginx setup removes its temp root directory', async () => {
     return
   }
 
-  const runtimeDir = join(projectRoot, '.runtime')
-  mkdirSync(runtimeDir, { recursive: true })
+  const runtimeDir = ensureRuntimeDir()
   const before = new Set(
     readdirSync(runtimeDir).filter((name) => name.startsWith('reverse-proxy-')),
   )

@@ -1,13 +1,19 @@
-import { normalizeEmail } from './auth'
+import { createHmac, randomBytes } from 'node:crypto'
+import { tokensMatch } from './crypto'
+import { normalizeEmail } from './email'
 
 const DEFAULT_OAUTH_BASE_URL = 'https://github.com'
 const DEFAULT_API_BASE_URL = 'https://api.github.com'
 const DEFAULT_TIMEOUT_MS = 10_000
 const USER_AGENT = 'coding-terminal'
 
+export const OAUTH_STATE_COOKIE = 'ct_oauth_state'
+export const OAUTH_STATE_MAX_AGE_SECONDS = 10 * 60
+
 export type GitHubOAuthOptions = {
   clientId?: string
   clientSecret?: string
+  sessionSecret?: string
   oauthBaseUrl?: string
   apiBaseUrl?: string
   fetchImpl?: typeof fetch
@@ -28,12 +34,13 @@ function baseUrl(value: string, fallback: string): string {
 }
 
 /**
- * GitHub OAuth web flow. The client secret stays on the server. A verified
- * GitHub email is required before the allowlist is checked.
+ * GitHub OAuth client and state owner. The client secret stays on the server.
+ * A verified GitHub email is required before the allowlist is checked.
  */
 export class GitHubOAuth {
   private readonly clientId: string
   private readonly clientSecret: string
+  private readonly sessionSecret: string
   private readonly oauthBaseUrl: string
   private readonly apiBaseUrl: string
   private readonly fetchImpl: typeof fetch
@@ -43,8 +50,15 @@ export class GitHubOAuth {
     this.clientId = (options.clientId ?? process.env.GITHUB_OAUTH_CLIENT_ID ?? '').trim()
     this.clientSecret = (
       options.clientSecret ??
-      process.env.GITHUB_OAUTH_CLIENT_SECRET ?? ''
+      process.env.GITHUB_OAUTH_CLIENT_SECRET ??
+      ''
     ).trim()
+    const configuredSecret = (
+      options.sessionSecret ??
+      process.env.TERMINAL_SESSION_SECRET ??
+      ''
+    ).trim()
+    this.sessionSecret = configuredSecret || randomBytes(32).toString('hex')
     this.oauthBaseUrl = baseUrl(
       options.oauthBaseUrl ?? process.env.TERMINAL_GITHUB_OAUTH_BASE_URL ?? '',
       DEFAULT_OAUTH_BASE_URL,
@@ -68,6 +82,34 @@ export class GitHubOAuth {
     url.searchParams.set('scope', 'user:email')
     url.searchParams.set('state', state)
     return url.toString()
+  }
+
+  /**
+   * Signed OAuth state with a short expiry. The same value goes in the
+   * authorize URL and an HttpOnly cookie, so a callback must match both and
+   * must not be expired or tampered with.
+   */
+  createOAuthState(now = Date.now()): string {
+    const expiresAt = now + OAUTH_STATE_MAX_AGE_SECONDS * 1000
+    const payload = `${randomBytes(24).toString('base64url')}.${expiresAt}`
+    const signature = createHmac('sha256', this.sessionSecret)
+      .update(`oauth-state:${payload}`)
+      .digest('base64url')
+    return `${payload}.${signature}`
+  }
+
+  verifyOAuthState(state: string | null | undefined, now = Date.now()): boolean {
+    if (!state) return false
+    const parts = state.split('.')
+    if (parts.length !== 3) return false
+    const [nonce, expiresText, signature] = parts
+    if (!nonce || !expiresText || !signature) return false
+    const expiresAt = Number(expiresText)
+    if (!Number.isSafeInteger(expiresAt) || expiresAt <= now) return false
+    const expected = createHmac('sha256', this.sessionSecret)
+      .update(`oauth-state:${nonce}.${expiresText}`)
+      .digest('base64url')
+    return tokensMatch(signature, expected)
   }
 
   private async request(url: URL, init: RequestInit): Promise<Response | null> {

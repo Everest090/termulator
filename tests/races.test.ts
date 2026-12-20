@@ -2,7 +2,6 @@ import { expect, setDefaultTimeout, test } from 'bun:test'
 import {
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
@@ -19,6 +18,7 @@ import {
   absorbCookies,
   authTestEnv,
   cookieHeader,
+  runtimeTempDir,
   signIn,
   TEST_SIGN_IN_CODE,
   type CookieJar,
@@ -78,7 +78,7 @@ type ServerHandle = {
 
 async function startServer(): Promise<ServerHandle> {
   const port = await freePort()
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'races-'))
+  const tempRoot = runtimeTempDir('races-')
   const instancesDir = join(tempRoot, 'instances')
   const workspacesDir = join(tempRoot, 'workspaces')
   const base = `http://127.0.0.1:${port}`

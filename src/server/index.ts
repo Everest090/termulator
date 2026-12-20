@@ -1,24 +1,14 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { extname, join, normalize, sep } from 'node:path'
 import { buildWorkspaceZip } from './archive'
-import { auditLog, type SignInFailureReason } from './audit'
-import {
-  AllowlistAuth,
-  AUTH_COOKIE,
-  AUTH_COOKIE_MAX_AGE_SECONDS,
-  LOCAL_DEV_EMAIL,
-  normalizeEmail,
-  OAUTH_STATE_COOKIE,
-  OAUTH_STATE_MAX_AGE_SECONDS,
-  SHARED_CODE_DISABLED,
-  sharedCodeAllowed,
-  SIGN_IN_NOT_CONFIGURED,
-  workspaceIdForEmail,
-} from './auth'
+import { AllowlistAuth, sharedCodeAllowed, workspaceIdForEmail } from './auth'
+import { createAuthRoutes } from './auth-routes'
 import { projectRoot } from './container'
-import { GitHubOAuth } from './github-oauth'
+import { tokensMatch } from './crypto'
+import { json, sessionCookieHeader, sessionIdFrom } from './http'
 import {
   API_RATE_WINDOW_MS,
+  blockedRetrySeconds,
   MAX_LIVE_SESSIONS_PER_IP,
   MAX_LIVE_SESSIONS_PER_USER,
   MAX_REQUESTS_PER_IP,
@@ -34,6 +24,7 @@ import {
   SIGN_IN_WINDOW_MS,
 } from './limits'
 import { parsePort, resolveListenHost } from './listen'
+import { logError } from './log'
 import { operatorMetrics } from './metrics'
 import { createContainerRuntime } from './runtime'
 import { sandboxCgroups } from './sandbox-cgroup'
@@ -58,7 +49,14 @@ import {
   testSkipE2BReset,
   testThrowOnRequest,
 } from './test-hooks'
-import { MAX_UPLOAD_BODY_BYTES, readBodyLimited, saveUploads } from './upload'
+import { MAX_UPLOAD_BODY_BYTES, saveUploads } from './upload'
+import {
+  handleOperatorWorkspaceDelete,
+  handleUserWorkspaceDelete,
+  handleWorkspaceReset,
+  UPLOAD_IN_PROGRESS,
+  uploadInProgressBody,
+} from './workspace-actions'
 import {
   measureUsage,
   pruneWorkspaces,
@@ -77,9 +75,7 @@ const runtime = createContainerRuntime()
 const workspacesDir = defaultWorkspacesDir()
 const limitStore = new SharedLimitStore(workspacesDir)
 const manager = new SessionManager(runtime, new SessionLimiter(() => Date.now(), limitStore))
-const githubOAuth = new GitHubOAuth()
 const auth = new AllowlistAuth({
-  githubConfigured: githubOAuth.configured(),
   allowSharedCode: sharedCodeAllowed(runtime.name),
 })
 // Local development runs on the local runtime and only outside production.
@@ -196,17 +192,6 @@ function readinessSnapshot() {
   }
 }
 const RATE_LIMIT_CLEANUP_MS = 60 * 1000
-const recentRateLimitAudits = new Map<string, number>()
-function shouldRecordRateLimit(key: string): boolean {
-  const now = Date.now()
-  for (const [entry, at] of recentRateLimitAudits) {
-    if (now - at >= SIGN_IN_WINDOW_MS) recentRateLimitAudits.delete(entry)
-  }
-  const previous = recentRateLimitAudits.get(key)
-  if (previous !== undefined) return false
-  recentRateLimitAudits.set(key, now)
-  return true
-}
 const rateLimitCleanup = setInterval(() => {
   void Promise.all([
     signInFailuresByEmail.prune(),
@@ -216,11 +201,7 @@ const rateLimitCleanup = setInterval(() => {
   ]).catch(() => {})
 }, RATE_LIMIT_CLEANUP_MS)
 
-const COOKIE = 'ct_session'
-const ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
-const MAX_SIGN_IN_BODY_BYTES = 4096
 const encoder = new TextEncoder()
-const decoder = new TextDecoder()
 
 // Signs a short-lived token for each session. The token proves that the
 // WebSocket client came from this site, even behind a preview proxy that
@@ -236,12 +217,6 @@ const tokenKey = crypto.subtle.importKey(
 async function wsToken(sessionId: string): Promise<string> {
   const signature = await crypto.subtle.sign('HMAC', await tokenKey, encoder.encode(sessionId))
   return Buffer.from(signature).toString('base64url')
-}
-
-function tokensMatch(a: string, b: string): boolean {
-  const left = Buffer.from(a)
-  const right = Buffer.from(b)
-  return left.length === right.length && crypto.timingSafeEqual(left, right)
 }
 
 const MIME: Record<string, string> = {
@@ -260,135 +235,6 @@ const PAGE_HEADERS: Record<string, string> = {
   'Referrer-Policy': 'no-referrer',
   'Content-Security-Policy':
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' ws: wss:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-}
-
-function cookieValue(req: Request, name: string): string | null {
-  const header = req.headers.get('cookie')
-  if (!header) return null
-  for (const part of header.split(';')) {
-    const [key, ...rest] = part.trim().split('=')
-    if (key === name) return rest.join('=') || null
-  }
-  return null
-}
-
-function sessionIdFrom(req: Request): string | null {
-  const value = cookieValue(req, COOKIE)
-  return value && ID_PATTERN.test(value) ? value : null
-}
-
-// Add Secure when a proxy reports HTTPS, so the cookie never travels in clear text.
-function secureSuffix(req: Request): string {
-  const proto = req.headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase()
-  return proto === 'https' ? '; Secure' : ''
-}
-
-function authCookieHeader(req: Request, token: string): string {
-  return `${AUTH_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${AUTH_COOKIE_MAX_AGE_SECONDS}${secureSuffix(req)}`
-}
-
-function oauthStateCookieHeader(req: Request, state: string): string {
-  return `${OAUTH_STATE_COOKIE}=${state}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${OAUTH_STATE_MAX_AGE_SECONDS}${secureSuffix(req)}`
-}
-
-function sessionCookieHeader(req: Request, id: string): string {
-  return `${COOKIE}=${id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400${secureSuffix(req)}`
-}
-
-function clearCookieHeader(req: Request, name: string): string {
-  return `${name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureSuffix(req)}`
-}
-
-function redirectResponse(
-  location: string,
-  cookies: string[] = [],
-  extraHeaders: Record<string, string> = {},
-  status = 303,
-): Response {
-  const headers = new Headers({
-    Location: location,
-    'Cache-Control': 'private, no-store',
-    ...extraHeaders,
-  })
-  for (const cookie of cookies) headers.append('Set-Cookie', cookie)
-  return new Response(null, { status, headers })
-}
-
-/** Public base URL for the GitHub OAuth callback. */
-function publicBaseUrl(req: Request): string {
-  const configured = (process.env.TERMINAL_PUBLIC_URL ?? process.env.RENDER_EXTERNAL_URL ?? '').trim()
-  if (configured) {
-    try {
-      return new URL(configured).origin
-    } catch {}
-  }
-  const forwardedProto = req.headers
-    .get('x-forwarded-proto')
-    ?.split(',')[0]
-    ?.trim()
-    .toLowerCase()
-  const proto = forwardedProto === 'https' ? 'https' : 'http'
-  const host = req.headers.get('host')?.trim() || new URL(req.url).host
-  return `${proto}://${host}`
-}
-
-function oauthRedirectUri(req: Request): string {
-  return `${publicBaseUrl(req)}/api/auth/github/callback`
-}
-
-function json(
-  body: unknown,
-  status = 200,
-  cookies: string[] = [],
-  extraHeaders: Record<string, string> = {},
-): Response {
-  const headers = new Headers({
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'private, no-store',
-    ...extraHeaders,
-  })
-  for (const cookie of cookies) headers.append('Set-Cookie', cookie)
-  return new Response(JSON.stringify(body), { status, headers })
-}
-
-function currentUser(req: Request): string | null {
-  if (localOpen) return LOCAL_DEV_EMAIL
-  return auth.verifyToken(cookieValue(req, AUTH_COOKIE))
-}
-
-async function completeSignIn(
-  req: Request,
-  email: string,
-  extraCookies: string[] = [],
-): Promise<string[]> {
-  const previousUser = currentUser(req)
-  const previousSession = sessionIdFrom(req)
-  if (previousSession) {
-    await manager.endSession(
-      previousSession,
-      'stopped',
-      'You signed in again. Start a new session to continue.',
-      workspaceIdForEmail(previousUser ?? email),
-    )
-  }
-  return [
-    authCookieHeader(req, auth.createToken(email)),
-    sessionCookieHeader(req, crypto.randomUUID()),
-    ...extraCookies,
-  ]
-}
-
-async function blockedRetrySeconds(
-  userLimiter: RateLimiter,
-  userKey: string,
-  ipLimiter: RateLimiter,
-  ipKey: string,
-): Promise<number | null> {
-  const [userRetry, ipRetry] = await Promise.all([
-    userLimiter.retryAfterSeconds(userKey),
-    ipLimiter.retryAfterSeconds(ipKey),
-  ])
-  return userRetry === 0 && ipRetry === 0 ? null : Math.max(userRetry, ipRetry)
 }
 
 async function discardBody(req: Request): Promise<void> {
@@ -413,47 +259,16 @@ async function discardBody(req: Request): Promise<void> {
   }
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
+const authRoutes = createAuthRoutes({
+  auth,
+  manager,
+  signInFailuresByEmail,
+  signInFailuresByIp,
+  localOpen,
+})
 
-function logError(scope: string, error: unknown): void {
-  console.error(`${scope}: ${errorMessage(error)}`)
-}
-
-function recordSignInFailure(
-  reason: SignInFailureReason,
-  ip: string,
-  email: string | null,
-  retryAfterSeconds?: number,
-): void {
-  auditLog.record({
-    event: 'sign_in.failed',
-    email,
-    ip,
-    reason,
-    ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
-  })
-  operatorMetrics.recordSignInFailure(reason)
-}
-
-function signInRateLimitResponse(
-  retryAfterSeconds: number,
-  ip: string,
-  attemptedEmail: string | null,
-  auditKey: string,
-): Response {
-  const seconds = Math.max(1, retryAfterSeconds)
-  // Repeated blocked requests must not fill the audit log or disk.
-  if (shouldRecordRateLimit(auditKey)) {
-    recordSignInFailure('rate-limited', ip, attemptedEmail, seconds)
-  }
-  return json(
-    { error: 'Too many sign-in attempts. Wait a few minutes and try again.' },
-    429,
-    [],
-    { 'Retry-After': String(seconds) },
-  )
+function currentUser(req: Request): string | null {
+  return authRoutes.currentUser(req)
 }
 
 async function checkApiRateLimit(email: string, ip: string): Promise<Response | null> {
@@ -488,6 +303,25 @@ async function checkApiRateLimit(email: string, ip: string): Promise<Response | 
     logError('Could not check request limits', error)
     return json({ error: 'Could not check request limits. Please try again.' }, 503)
   }
+}
+
+type WorkspaceRequestAuth = { sessionId: string; workspaceId: string }
+
+async function authenticateWorkspaceRequest(
+  req: Request,
+  ip: string,
+): Promise<WorkspaceRequestAuth | Response> {
+  const user = currentUser(req)
+  if (!user) return json({ error: 'Sign in required.' }, 401)
+  const sessionId = sessionIdFrom(req)
+  if (!sessionId) return json({ error: 'Session cookie required.' }, 401)
+  const limited = await checkApiRateLimit(user, ip)
+  if (limited) return limited
+  const token = req.headers.get('x-terminal-token')
+  if (!token || !tokensMatch(token, await wsToken(sessionId))) {
+    return json({ error: 'Forbidden.' }, 403)
+  }
+  return { sessionId, workspaceId: workspaceIdForEmail(user) }
 }
 
 function serveStatic(req: Request, pathname: string): Response {
@@ -541,292 +375,9 @@ const server = Bun.serve<SocketData>({
     const url = new URL(req.url)
     testThrowOnRequest(url.pathname)
 
-    if (url.pathname === '/api/auth/me') {
-      if (req.method !== 'GET') return json({ error: 'Method not allowed.' }, 405)
-      const email = currentUser(req)
-      return json({
-        configured: auth.configured(),
-        methods: auth.methods(),
-        signedIn: email !== null,
-        ...(email ? { email } : {}),
-        ...(localOpen ? { local: true } : {}),
-      })
-    }
-
-    if (url.pathname === '/api/auth/github/start') {
-      if (req.method !== 'GET') return json({ error: 'Method not allowed.' }, 405)
-      const ip = normalizeClientIp(req, srv.requestIP(req)?.address)
-      if (!auth.methods().github) {
-        recordSignInFailure('not-configured', ip, null)
-        return json({ error: SIGN_IN_NOT_CONFIGURED }, 503)
-      }
-      if (localOpen) return redirectResponse('/', [], {}, 303)
-      let ipRetry: number
-      try {
-        ipRetry = await signInFailuresByIp.retryAfterSeconds(ip)
-      } catch (error) {
-        logError('Could not check sign-in attempts', error)
-        return json({ error: 'Could not check sign-in attempts. Please try again.' }, 503)
-      }
-      if (ipRetry > 0) {
-        const seconds = Math.max(1, ipRetry)
-        if ((req.headers.get('accept') ?? '').toLowerCase().includes('text/html')) {
-          if (shouldRecordRateLimit(`ip:${ip}`)) {
-            recordSignInFailure('rate-limited', ip, null, seconds)
-          }
-          return redirectResponse(
-            '/?auth_error=rate-limited',
-            [],
-            { 'Retry-After': String(seconds) },
-            303,
-          )
-        }
-        return signInRateLimitResponse(ipRetry, ip, null, `ip:${ip}`)
-      }
-      const state = auth.createOAuthState()
-      return redirectResponse(
-        githubOAuth.authorizeUrl(oauthRedirectUri(req), state),
-        [oauthStateCookieHeader(req, state)],
-        {},
-        302,
-      )
-    }
-
-    if (url.pathname === '/api/auth/github/callback') {
-      if (req.method !== 'GET') return json({ error: 'Method not allowed.' }, 405)
-      const ip = normalizeClientIp(req, srv.requestIP(req)?.address)
-      const clearState = () => clearCookieHeader(req, OAUTH_STATE_COOKIE)
-      const errorRedirect = (code: string, retryAfterSeconds?: number): Response =>
-        redirectResponse(
-          `/?auth_error=${encodeURIComponent(code)}`,
-          [clearState()],
-          retryAfterSeconds !== undefined && retryAfterSeconds > 0
-            ? { 'Retry-After': String(Math.max(1, retryAfterSeconds)) }
-            : {},
-          303,
-        )
-      const recordIpFailure = async (): Promise<void> => {
-        await Promise.resolve(signInFailuresByIp.record(ip)).catch((error) =>
-          logError('Could not record sign-in failure', error),
-        )
-      }
-      const failOAuth = async (
-        reason: SignInFailureReason,
-        errorCode: string,
-        email: string | null = null,
-        emailKey: string | null = null,
-      ): Promise<Response> => {
-        if (emailKey) {
-          await Promise.all([
-            Promise.resolve(signInFailuresByIp.record(ip)),
-            Promise.resolve(signInFailuresByEmail.record(emailKey)),
-          ]).catch((error) => logError('Could not record sign-in failure', error))
-        } else {
-          await recordIpFailure()
-        }
-        recordSignInFailure(reason, ip, email)
-        return errorRedirect(errorCode)
-      }
-
-      if (!auth.methods().github) {
-        recordSignInFailure('not-configured', ip, null)
-        return errorRedirect('not-configured')
-      }
-      let ipRetry: number
-      try {
-        ipRetry = await signInFailuresByIp.retryAfterSeconds(ip)
-      } catch (error) {
-        logError('Could not check sign-in attempts', error)
-        return errorRedirect('unavailable')
-      }
-      if (ipRetry > 0) {
-        if (shouldRecordRateLimit(`ip:${ip}:oauth`)) {
-          recordSignInFailure('rate-limited', ip, null, ipRetry)
-        }
-        return errorRedirect('rate-limited', ipRetry)
-      }
-
-      const stateParam = url.searchParams.get('state')
-      const stateCookie = cookieValue(req, OAUTH_STATE_COOKIE)
-      const stateValid = Boolean(
-        stateParam &&
-          stateCookie &&
-          tokensMatch(stateParam, stateCookie) &&
-          auth.verifyOAuthState(stateParam),
-      )
-      if (!stateValid) {
-        return failOAuth('oauth-state', 'oauth-state')
-      }
-
-      const providerError = url.searchParams.get('error')
-      if (providerError) {
-        return providerError === 'access_denied'
-          ? failOAuth('oauth-denied', 'oauth-denied')
-          : failOAuth('oauth-failed', 'oauth-failed')
-      }
-      const code = url.searchParams.get('code')?.trim() ?? ''
-      if (!code) return failOAuth('oauth-failed', 'oauth-failed')
-
-      const exchanged = await githubOAuth.exchangeCode(code, oauthRedirectUri(req))
-      if (!exchanged.ok) {
-        return exchanged.reason === 'unavailable'
-          ? failOAuth('oauth-unavailable', 'github-unavailable')
-          : failOAuth('oauth-failed', 'oauth-failed')
-      }
-      const profile = await githubOAuth.fetchVerifiedEmails(exchanged.accessToken)
-      if (!profile.ok) {
-        if (profile.reason === 'unverified') {
-          return failOAuth('email-unverified', 'email-unverified')
-        }
-        return profile.reason === 'unavailable'
-          ? failOAuth('oauth-unavailable', 'github-unavailable')
-          : failOAuth('oauth-failed', 'oauth-failed')
-      }
-      const verifiedEmails = profile.emails
-        .map(normalizeEmail)
-        .filter((candidate): candidate is string => candidate !== null)
-      if (verifiedEmails.length === 0) {
-        return failOAuth('email-unverified', 'email-unverified')
-      }
-      // Use the primary verified email when allowed; otherwise use another
-      // verified allowlisted email on the same GitHub account.
-      const email = verifiedEmails.find((candidate) => auth.allowedEmail(candidate))
-      const candidate = email ?? verifiedEmails[0]!
-
-      let retry: number | null
-      try {
-        retry = await blockedRetrySeconds(
-          signInFailuresByEmail,
-          candidate,
-          signInFailuresByIp,
-          ip,
-        )
-      } catch (error) {
-        logError('Could not check sign-in attempts', error)
-        return errorRedirect('unavailable')
-      }
-      if (retry !== null) {
-        if (shouldRecordRateLimit(`account:${ip}:${candidate}:oauth`)) {
-          recordSignInFailure('rate-limited', ip, candidate, retry)
-        }
-        return errorRedirect('rate-limited', retry)
-      }
-      if (!email) {
-        return failOAuth('not-allowed', 'not-allowed', candidate, candidate)
-      }
-
-      await Promise.all([
-        signInFailuresByIp.reset(ip),
-        signInFailuresByEmail.reset(email),
-      ]).catch((error) => logError('Could not reset sign-in failures', error))
-      const cookies = await completeSignIn(req, email, [clearState()])
-      return redirectResponse('/', cookies, {}, 303)
-    }
-
-    if (url.pathname === '/api/auth/sign-in') {
-      if (req.method !== 'POST') return json({ error: 'Method not allowed.' }, 405)
-      if (localOpen) return json({ ok: true, email: LOCAL_DEV_EMAIL })
-      const ip = normalizeClientIp(req, srv.requestIP(req)?.address)
-      if (!auth.configured()) {
-        recordSignInFailure('not-configured', ip, null)
-        return json({ error: SIGN_IN_NOT_CONFIGURED }, 503)
-      }
-      if (!auth.methods().code) {
-        return json({ error: SHARED_CODE_DISABLED }, 403)
-      }
-      let ipRetry: number
-      try {
-        ipRetry = await signInFailuresByIp.retryAfterSeconds(ip)
-      } catch (error) {
-        logError('Could not check sign-in attempts', error)
-        return json({ error: 'Could not check sign-in attempts. Please try again.' }, 503)
-      }
-      if (ipRetry > 0) {
-        return signInRateLimitResponse(ipRetry, ip, null, `ip:${ip}`)
-      }
-      const mediaType = (req.headers.get('content-type') ?? '')
-        .split(';', 1)[0]!
-        .trim()
-        .toLowerCase()
-      if (mediaType !== 'application/json') {
-        return json({ error: 'Send JSON with email and code.' }, 415)
-      }
-      const bodyBytes = await readBodyLimited(req, MAX_SIGN_IN_BODY_BYTES)
-      if (!bodyBytes) {
-        await Promise.resolve(signInFailuresByIp.record(ip)).catch((error) =>
-          logError('Could not record sign-in failure', error),
-        )
-        recordSignInFailure('body-too-large', ip, null)
-        return json({ error: 'Request body is too large.' }, 413)
-      }
-      const rawBody = decoder.decode(bodyBytes)
-      let body: Record<string, unknown>
-      try {
-        const parsed = JSON.parse(rawBody) as unknown
-        if (!parsed || typeof parsed !== 'object') throw new Error('bad body')
-        body = parsed as Record<string, unknown>
-      } catch {
-        await Promise.resolve(signInFailuresByIp.record(ip)).catch((error) =>
-          logError('Could not record sign-in failure', error),
-        )
-        recordSignInFailure('bad-request', ip, null)
-        return json({ error: 'Send JSON with email and code.' }, 400)
-      }
-      const emailInput = typeof body.email === 'string' ? body.email : ''
-      const normalizedEmail = normalizeEmail(emailInput)
-      const attemptedEmail =
-        normalizedEmail ?? (emailInput.trim().toLowerCase().slice(0, 254) || null)
-      const emailKey =
-        normalizedEmail ?? `invalid:${emailInput.trim().toLowerCase().slice(0, 80)}`
-      let retry: number | null
-      try {
-        retry = await blockedRetrySeconds(
-          signInFailuresByEmail,
-          emailKey,
-          signInFailuresByIp,
-          ip,
-        )
-      } catch (error) {
-        logError('Could not check sign-in attempts', error)
-        return json({ error: 'Could not check sign-in attempts. Please try again.' }, 503)
-      }
-      if (retry !== null) {
-        return signInRateLimitResponse(retry, ip, attemptedEmail, `account:${ip}:${emailKey}`)
-      }
-      const result = auth.signIn(emailInput, body.code)
-      if (!result.ok) {
-        await Promise.all([
-          signInFailuresByIp.record(ip),
-          signInFailuresByEmail.record(emailKey),
-        ]).catch((error) => logError('Could not record sign-in failure', error))
-        recordSignInFailure('wrong-credentials', ip, attemptedEmail)
-        return json({ error: result.error }, 401)
-      }
-      await Promise.all([
-        signInFailuresByIp.reset(ip),
-        signInFailuresByEmail.reset(emailKey),
-      ]).catch((error) => logError('Could not reset sign-in failures', error))
-
-      const cookies = await completeSignIn(req, result.email)
-      return json({ ok: true, email: result.email }, 200, cookies)
-    }
-
-    if (url.pathname === '/api/auth/sign-out') {
-      if (req.method !== 'POST') return json({ error: 'Method not allowed.' }, 405)
-      const user = currentUser(req)
-      const current = sessionIdFrom(req)
-      if (user && current) {
-        await manager.endSession(
-          current,
-          'stopped',
-          'You signed out. Start a new session after you sign in.',
-          workspaceIdForEmail(user),
-        )
-      }
-      return json({ ok: true }, 200, [
-        clearCookieHeader(req, AUTH_COOKIE),
-        clearCookieHeader(req, COOKIE),
-      ])
+    if (url.pathname.startsWith('/api/auth/')) {
+      const authResponse = await authRoutes.handle(req, url, srv.requestIP(req)?.address)
+      if (authResponse) return authResponse
     }
 
     if (url.pathname === '/ws') {
@@ -953,24 +504,15 @@ const server = Bun.serve<SocketData>({
 
     if (url.pathname === '/api/workspace/upload') {
       if (req.method !== 'POST') return json({ error: 'Method not allowed.' }, 405)
-      const user = currentUser(req)
-      if (!user) return json({ error: 'Sign in required.' }, 401)
-      const sessionId = sessionIdFrom(req)
-      if (!sessionId) return json({ error: 'Session cookie required.' }, 401)
-      const ip = normalizeClientIp(req, srv.requestIP(req)?.address)
-      const limited = await checkApiRateLimit(user, ip)
-      if (limited) return limited
-      const token = req.headers.get('x-terminal-token')
-      if (!token || !tokensMatch(token, await wsToken(sessionId))) {
-        return json({ error: 'Forbidden.' }, 403)
-      }
-      const workspaceId = workspaceIdForEmail(user)
+      const authz = await authenticateWorkspaceRequest(
+        req,
+        normalizeClientIp(req, srv.requestIP(req)?.address),
+      )
+      if (authz instanceof Response) return authz
+      const { sessionId, workspaceId } = authz
       if (uploadsInProgress.has(workspaceId)) {
         await discardBody(req)
-        return json(
-          { error: 'An upload is already in progress for this workspace. Wait for it to finish.' },
-          409,
-        )
+        return json(uploadInProgressBody(), UPLOAD_IN_PROGRESS.status)
       }
       uploadsInProgress.add(workspaceId)
       try {
@@ -1000,18 +542,12 @@ const server = Bun.serve<SocketData>({
 
     if (url.pathname === '/api/workspace/usage') {
       if (req.method !== 'GET') return json({ error: 'Method not allowed.' }, 405)
-      const user = currentUser(req)
-      if (!user) return json({ error: 'Sign in required.' }, 401)
-      const sessionId = sessionIdFrom(req)
-      if (!sessionId) return json({ error: 'Session cookie required.' }, 401)
-      const ip = normalizeClientIp(req, srv.requestIP(req)?.address)
-      const limited = await checkApiRateLimit(user, ip)
-      if (limited) return limited
-      const token = req.headers.get('x-terminal-token')
-      if (!token || !tokensMatch(token, await wsToken(sessionId))) {
-        return json({ error: 'Forbidden.' }, 403)
-      }
-      const workspaceId = workspaceIdForEmail(user)
+      const authz = await authenticateWorkspaceRequest(
+        req,
+        normalizeClientIp(req, srv.requestIP(req)?.address),
+      )
+      if (authz instanceof Response) return authz
+      const { workspaceId } = authz
       return withWorkspaceLock(workspaceId, async () => {
         const live = manager.activeWorkspaceForWorkspace(workspaceId)
         let usage = null
@@ -1042,18 +578,12 @@ const server = Bun.serve<SocketData>({
 
     if (url.pathname === '/api/workspace/download') {
       if (req.method !== 'GET') return json({ error: 'Method not allowed.' }, 405)
-      const user = currentUser(req)
-      if (!user) return json({ error: 'Sign in required.' }, 401)
-      const sessionId = sessionIdFrom(req)
-      if (!sessionId) return json({ error: 'Session cookie required.' }, 401)
-      const ip = normalizeClientIp(req, srv.requestIP(req)?.address)
-      const limited = await checkApiRateLimit(user, ip)
-      if (limited) return limited
-      const token = req.headers.get('x-terminal-token')
-      if (!token || !tokensMatch(token, await wsToken(sessionId))) {
-        return json({ error: 'Forbidden.' }, 403)
-      }
-      const workspaceId = workspaceIdForEmail(user)
+      const authz = await authenticateWorkspaceRequest(
+        req,
+        normalizeClientIp(req, srv.requestIP(req)?.address),
+      )
+      if (authz instanceof Response) return authz
+      const { workspaceId } = authz
       return withWorkspaceLock(workspaceId, async () => {
         const live = manager.activeWorkspaceForWorkspace(workspaceId)
         let zip
@@ -1085,6 +615,44 @@ const server = Bun.serve<SocketData>({
           },
         })
       })
+    }
+
+    if (url.pathname === '/api/workspace/reset') {
+      if (req.method !== 'POST') return json({ error: 'Method not allowed.' }, 405)
+      const authz = await authenticateWorkspaceRequest(
+        req,
+        normalizeClientIp(req, srv.requestIP(req)?.address),
+      )
+      if (authz instanceof Response) return authz
+      const { workspaceId } = authz
+      const result = await handleWorkspaceReset(workspaceId, {
+        sessions: manager,
+        isUploadInProgress: () => uploadsInProgress.has(workspaceId),
+      })
+      return json(result.body, result.status)
+    }
+
+    if (url.pathname === '/api/workspace/delete') {
+      if (req.method !== 'POST') return json({ error: 'Method not allowed.' }, 405)
+      const authz = await authenticateWorkspaceRequest(
+        req,
+        normalizeClientIp(req, srv.requestIP(req)?.address),
+      )
+      if (authz instanceof Response) return authz
+      const { workspaceId } = authz
+      const result = await handleUserWorkspaceDelete(workspaceId, {
+        sessions: manager,
+        isUploadInProgress: () => uploadsInProgress.has(workspaceId),
+      })
+      return json(result.body, result.status)
+    }
+
+    if (url.pathname === '/api/operator/workspaces/delete') {
+      const result = await handleOperatorWorkspaceDelete(req, {
+        metricsToken,
+        sessions: manager,
+      })
+      return json(result.body, result.status, [], result.headers ?? {})
     }
 
     if (req.method !== 'GET' && req.method !== 'HEAD') {

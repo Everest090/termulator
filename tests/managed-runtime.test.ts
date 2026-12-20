@@ -1542,6 +1542,36 @@ test('managed workspace uploads, downloads, usage and saved files use the local 
   }
 })
 
+test('managed workspace clear removes all files and folders in /root', async () => {
+  const store = tempStore()
+  try {
+    const sandbox = new FakeManagedSandbox()
+    sandbox.files.seedFile('/root/note.txt', 'note\n')
+    sandbox.files.seedFile('/root/notes/a.txt', 'nested\n')
+    sandbox.files.seedSymlink('/root/link', '/escaped.txt')
+    const runtime = new E2BSandboxRuntime({
+      apiKey: 'e2b_test_key',
+      workspacesDir: store,
+      createSandbox: async () => sandbox,
+    })
+    const session = await runtime.start(
+      startOptions({ sessionId: sid(15), workspaceId: wid(15) }),
+    )
+    const workspace = session.workspace!
+    expect(await workspace.clear?.()).toBe(true)
+    expect(sandbox.files.hasPath('/root/note.txt')).toBe(false)
+    expect(sandbox.files.hasPath('/root/notes')).toBe(false)
+    expect(sandbox.files.hasPath('/root/link')).toBe(false)
+    expect(sandbox.files.hasPath('/root')).toBe(true)
+    const usage = await workspace.usage()
+    expect(usage).toMatchObject({ bytes: 0, entries: 0, largestFileBytes: 0 })
+    expect(await workspace.clear?.()).toBe(true)
+    expect(await session.stop()).toEqual({ ok: true })
+  } finally {
+    rmSync(store, { recursive: true, force: true })
+  }
+})
+
 test('managed workspace rejects over-limit downloads and saves and keeps the old snapshot', async () => {
   const store = tempStore()
   const zipTemp = mkdtempSync(join(tmpdir(), 'managed-zip-test-'))

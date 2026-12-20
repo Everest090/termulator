@@ -1,7 +1,7 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { projectRoot, rootfsReady } from '../src/server/container'
+import { rootfsReady } from '../src/server/container'
 import type { ServerMessage } from '../src/shared/types'
 import {
   FILL_DISK,
@@ -15,6 +15,7 @@ import {
   type SharedServer,
   type TerminalSocket,
 } from './e2e-helpers'
+import { runtimeTempDir } from './test-helpers'
 
 setDefaultTimeout(60_000)
 
@@ -27,7 +28,7 @@ test(
       )
     }
 
-    const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-fallback-memory-save-'))
+    const tempRoot = runtimeTempDir('e2e-fallback-memory-save-')
     const workspacesDir = join(tempRoot, 'workspaces')
     const servers: SharedServer[] = []
     const sockets: TerminalSocket[] = []
@@ -97,7 +98,7 @@ test('deliberate exit with a full disk or full process table shows the generic e
     )
   }
 
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-explicit-exit-'))
+  const tempRoot = runtimeTempDir('e2e-explicit-exit-')
   const workspacesDir = join(tempRoot, 'workspaces')
   const servers: SharedServer[] = []
   const sockets: TerminalSocket[] = []
@@ -214,7 +215,7 @@ test('plain non-zero exits and a user kill show the generic exit message', async
     )
   }
 
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-plain-exit-'))
+  const tempRoot = runtimeTempDir('e2e-plain-exit-')
   const workspacesDir = join(tempRoot, 'workspaces')
   const servers: SharedServer[] = []
   const sockets: TerminalSocket[] = []

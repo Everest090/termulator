@@ -551,6 +551,58 @@ export class SessionManager {
     }
   }
 
+  /** Live, starting and ending sessions for one workspace. */
+  getWorkspaceActivity(workspaceId: string): {
+    live: WorkspaceAccess[]
+    starting: boolean
+    ending: boolean
+  } {
+    const live: WorkspaceAccess[] = []
+    let ending = false
+    for (const session of this.sessions.values()) {
+      if (session.workspaceId !== workspaceId) continue
+      if (session.finished) ending = true
+      else live.push(this.workspaceAccess(session.container))
+    }
+    let starting = false
+    for (const pending of this.starting.values()) {
+      if (pending.workspaceId === workspaceId) {
+        starting = true
+        break
+      }
+    }
+    return { live, starting, ending }
+  }
+
+  /**
+   * Stops every live or starting session for one workspace and waits for them.
+   * Set omitSavedNote when the caller deletes the saved files right after.
+   */
+  async endWorkspaceSessions(
+    workspaceId: string,
+    message: string,
+    options: { omitSavedNote?: boolean } = {},
+  ): Promise<number> {
+    const tasks: Promise<void>[] = []
+    let count = 0
+    for (const pending of [...this.starting.values()]) {
+      if (pending.workspaceId !== workspaceId) continue
+      count += 1
+      tasks.push(
+        pending.closed
+          ? pending.done
+          : this.cancelPending(pending, message, { reason: 'stopped' }),
+      )
+    }
+    for (const session of [...this.sessions.values()]) {
+      if (session.workspaceId !== workspaceId) continue
+      count += 1
+      tasks.push(this.startEnd(session, 'stopped', message, undefined, options))
+    }
+    await Promise.all(tasks)
+    return count
+  }
+
   /** Stop a session, optionally only when it belongs to this workspace. */
   endSession(
     id: string,
@@ -805,6 +857,7 @@ export class SessionManager {
     reason: EndReason,
     message: string,
     limit?: LimitStopKind,
+    options: { omitSavedNote?: boolean } = {},
   ): Promise<void> {
     if (session.done) return session.done
     if (reason === 'closed') this.rememberReconnectTimeout(session.id)
@@ -819,7 +872,10 @@ export class SessionManager {
       this.sessions.delete(session.id)
       this.recordSessionEnd(session, reason, durationMs, stopped.ok, { limit })
       if (socket) {
-        this.sendJson(socket, { type: 'ended', message: this.endedMessage(message, stopped) })
+        this.sendJson(socket, {
+          type: 'ended',
+          message: this.endedMessage(message, stopped, options.omitSavedNote === true),
+        })
         try {
           socket.close(1000, reason)
         } catch {}
@@ -910,8 +966,13 @@ export class SessionManager {
     }
   }
 
-  private endedMessage(message: string, stopped: ContainerStopResult): string {
+  private endedMessage(
+    message: string,
+    stopped: ContainerStopResult,
+    omitSavedNote = false,
+  ): string {
     if (!stopped.ok) return `${message} ${stopped.message}`
+    if (omitSavedNote) return message
     return !this.runtime.savesWorkspace
       ? `${message} Files in this sandbox are not saved.`
       : `${message} Your files in /root are saved.`

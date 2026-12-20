@@ -248,6 +248,77 @@ test('SessionManager starts, writes to, resizes and stops containers through the
   expect(manager.count()).toBe(0)
 })
 
+test('SessionManager reports workspace activity and force end can omit the saved note', async () => {
+  const runtime = new FakeRuntime()
+  const manager = new SessionManager(runtime)
+  let releaseStart!: () => void
+  runtime.startGate = new Promise<void>((resolve) => {
+    releaseStart = resolve
+  })
+  const ws = new FakeSocket()
+  const attaching = manager.attach(sid(20), wid(20), '203.0.113.20', ws, 'alice@example.test')
+  await waitFor('start to begin', () => runtime.startCalls === 1)
+  expect(manager.getWorkspaceActivity(wid(20))).toEqual({
+    live: [],
+    starting: true,
+    ending: false,
+  })
+  expect(manager.getWorkspaceActivity(wid(21))).toEqual({
+    live: [],
+    starting: false,
+    ending: false,
+  })
+
+  // Force ending a starting session closes its socket and releases the slot.
+  expect(
+    await manager.endWorkspaceSessions(wid(20), 'An operator deleted this workspace.', {
+      omitSavedNote: true,
+    }),
+  ).toBe(1)
+  releaseStart()
+  await attaching
+  await waitFor('late container stop', () => runtime.containers.get(sid(20))?.stopped === true)
+  expect(manager.getWorkspaceActivity(wid(20))).toEqual({
+    live: [],
+    starting: false,
+    ending: false,
+  })
+
+  runtime.startGate = null
+  const liveWs = new FakeSocket()
+  await manager.attach(sid(21), wid(20), '203.0.113.20', liveWs, 'alice@example.test')
+  const live = manager.getWorkspaceActivity(wid(20))
+  expect(live.starting).toBe(false)
+  expect(live.ending).toBe(false)
+  expect(live.live).toHaveLength(1)
+  expect(live.live[0]?.homeDir).toBeNull()
+
+  const ending = manager.endWorkspaceSessions(
+    wid(20),
+    'An operator deleted this workspace. Start a new session to continue.',
+    { omitSavedNote: true },
+  )
+  expect(manager.getWorkspaceActivity(wid(20))).toEqual({
+    live: [],
+    starting: false,
+    ending: true,
+  })
+  expect(await ending).toBe(1)
+  expect(manager.getWorkspaceActivity(wid(20))).toEqual({
+    live: [],
+    starting: false,
+    ending: false,
+  })
+  const ended = liveWs.controls().find((message) => message.type === 'ended')
+  expect(ended?.type).toBe('ended')
+  if (ended?.type === 'ended') {
+    expect(ended.message).toContain('An operator deleted this workspace.')
+    expect(ended.message).not.toContain('files in /root are saved')
+  }
+  expect(runtime.containers.get(sid(21))?.stopped).toBe(true)
+  expect(manager.count()).toBe(0)
+})
+
 test('ready status reports the actual memory and CPU quota modes for the sandbox', async () => {
   const runtime = new FakeRuntime()
   runtime.nextQuotaModes = { memory: 'per-process', cpu: 'cgroup' }

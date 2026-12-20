@@ -67,6 +67,8 @@ export type ContainerWorkspace = {
   upload(req: Request): Promise<UploadResult>
   zip(): Promise<ZipResult>
   usage(): Promise<WorkspaceUsage | null>
+  /** Removes all files and folders in the live workspace home. */
+  clear?(): Promise<boolean>
 }
 
 export type ContainerSession = {

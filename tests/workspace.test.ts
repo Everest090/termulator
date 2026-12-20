@@ -1,5 +1,5 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { workspaceIdForEmail } from '../src/server/auth'
 import { projectRoot, rootfsReady } from '../src/server/container'
@@ -8,6 +8,7 @@ import {
   absorbCookies,
   authTestEnv,
   cookieHeader,
+  runtimeTempDir,
   signIn,
   type CookieJar,
 } from './test-helpers'
@@ -187,7 +188,7 @@ test('files in /root are saved per account, restored, and kept within limits', a
   }
 
   const port = await freePort()
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-ws-'))
+  const tempRoot = runtimeTempDir('e2e-ws-')
   const instancesDir = join(tempRoot, 'instances')
   const workspacesDir = join(tempRoot, 'workspaces')
   const base = `http://127.0.0.1:${port}`
@@ -357,7 +358,7 @@ test('files are saved after a server crash and restored on restart', async () =>
   }
 
   const port = await freePort()
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-crash-'))
+  const tempRoot = runtimeTempDir('e2e-crash-')
   const instancesDir = join(tempRoot, 'instances')
   const workspacesDir = join(tempRoot, 'workspaces')
   const base = `http://127.0.0.1:${port}`

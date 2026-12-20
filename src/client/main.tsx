@@ -12,15 +12,15 @@ import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { RECONNECT_WINDOW_MS } from '../shared/timeouts'
 import type { ClientMessage, ServerMessage } from '../shared/types'
+import { resolveAuthResponse, type SignInMethods } from './auth-response'
 import { resolveSessionResponse, type SessionResponseBody } from './session-response'
 import './style.css'
 
 type Status = 'connecting' | 'reconnecting' | 'ready' | 'ended' | 'error'
 
-type SignInMethods = { github: boolean; code: boolean }
-
 type AuthState =
   | { status: 'checking' }
+  | { status: 'unavailable' }
   | { status: 'signed-out'; configured: boolean; methods: SignInMethods }
   | { status: 'signed-in'; email: string; local?: boolean }
 
@@ -58,6 +58,7 @@ type WorkspaceLevel = 'ok' | 'near' | 'over'
 
 const WORKSPACE_WARN_RATIO = 0.8
 const USAGE_POLL_MS = 5_000
+const AUTH_CHECK_TIMEOUT_MS = 10_000
 const RECONNECT_DELAYS_MS = [250, 500, 1_000, 2_000, 4_000, 8_000, 15_000]
 
 function formatSize(bytes: number): string {
@@ -277,6 +278,7 @@ function App() {
   const terminalEndedRef = useRef(false)
   const usageRefreshPausedRef = useRef(false)
   const [auth, setAuth] = useState<AuthState>({ status: 'checking' })
+  const [authAttempt, setAuthAttempt] = useState(0)
   const [status, setStatus] = useState<Status>('connecting')
   const [notice, setNotice] = useState('Starting your sandbox…')
   const [expiresAt, setExpiresAt] = useState<number | null>(null)
@@ -284,6 +286,8 @@ function App() {
   const [restarting, setRestarting] = useState(false)
   const [uploading, setUploading] = useState(false)
   const [downloading, setDownloading] = useState(false)
+  const [resetting, setResetting] = useState(false)
+  const [deleting, setDeleting] = useState(false)
   const [usage, setUsage] = useState<WorkspaceUsage | null>(null)
   const [runtimeName, setRuntimeName] = useState<'local' | 'managed' | null>(null)
   const [displaced, setDisplaced] = useState(false)
@@ -322,44 +326,30 @@ function App() {
 
   useEffect(() => {
     let cancelled = false
+    const controller = new AbortController()
+    const timeoutId = window.setTimeout(() => controller.abort(), AUTH_CHECK_TIMEOUT_MS)
     const check = async () => {
       try {
-        const response = await fetch('/api/auth/me', { cache: 'no-store' })
-        const body = (await response.json().catch(() => null)) as {
-          configured?: boolean
-          methods?: { github?: boolean; code?: boolean }
-          signedIn?: boolean
-          email?: string
-          local?: boolean
-        } | null
+        const response = await fetch('/api/auth/me', {
+          cache: 'no-store',
+          signal: controller.signal,
+        })
+        const body: unknown = await response.json().catch(() => null)
         if (cancelled) return
-        if (body?.signedIn && body.email) {
-          setAuth({ status: 'signed-in', email: body.email, local: Boolean(body.local) })
-        } else {
-          setAuth({
-            status: 'signed-out',
-            configured: body?.configured !== false,
-            methods: {
-              github: Boolean(body?.methods?.github),
-              code: body?.methods?.code !== false,
-            },
-          })
-        }
+        setAuth(resolveAuthResponse(response.status, body))
       } catch {
-        if (!cancelled) {
-          setAuth({
-            status: 'signed-out',
-            configured: true,
-            methods: { github: false, code: true },
-          })
-        }
+        if (!cancelled) setAuth({ status: 'unavailable' })
+      } finally {
+        window.clearTimeout(timeoutId)
       }
     }
     void check()
     return () => {
       cancelled = true
+      window.clearTimeout(timeoutId)
+      controller.abort()
     }
-  }, [])
+  }, [authAttempt])
 
   useEffect(() => {
     if (auth.status !== 'signed-in') {
@@ -745,6 +735,80 @@ function App() {
     }
   }
 
+  async function requestWorkspaceAction(
+    endpoint: string,
+    options: {
+      confirmMessage: string
+      missingTokenMessage: string
+      fallbackError: string
+      setBusy: (busy: boolean) => void
+      onSuccess: (body: { ok?: boolean; deleted?: boolean }) => void
+    },
+  ) {
+    if (!window.confirm(options.confirmMessage)) return
+    const token = tokenRef.current
+    if (!token) {
+      setNotice(options.missingTokenMessage)
+      return
+    }
+    options.setBusy(true)
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'X-Terminal-Token': token },
+        cache: 'no-store',
+      })
+      const body = (await response.json().catch(() => null)) as {
+        ok?: boolean
+        deleted?: boolean
+        error?: string
+      } | null
+      if (!response.ok || !body?.ok) {
+        setNotice(body?.error || options.fallbackError)
+        return
+      }
+      options.onSuccess(body)
+    } catch {
+      setNotice(options.fallbackError)
+    } finally {
+      options.setBusy(false)
+    }
+  }
+
+  async function resetWorkspace() {
+    if (resetting || deleting || restarting) return
+    await requestWorkspaceAction('/api/workspace/reset', {
+      confirmMessage:
+        'Reset the workspace? This removes all files in /root and the saved copy.',
+      missingTokenMessage: 'Could not reset the workspace. Reload the page to try again.',
+      fallbackError: 'Could not reset the workspace. Please try again.',
+      setBusy: setResetting,
+      onSuccess: () => {
+        setNotice('Workspace reset. All files in /root and the saved copy were removed.')
+        void refreshUsage()
+      },
+    })
+  }
+
+  async function deleteWorkspace() {
+    if (deleting || resetting || restarting) return
+    await requestWorkspaceAction('/api/workspace/delete', {
+      confirmMessage: 'Delete the saved workspace and all its files? This cannot be undone.',
+      missingTokenMessage: 'Could not delete the saved workspace. Reload the page to try again.',
+      fallbackError: 'Could not delete the saved workspace. Please try again.',
+      setBusy: setDeleting,
+      onSuccess: (body) => {
+        setUsage(null)
+        setNotice(
+          body.deleted
+            ? 'Deleted the saved workspace and its files.'
+            : 'There was no saved workspace to delete.',
+        )
+        if (status === 'ended') void refreshUsage()
+      },
+    })
+  }
+
   if (auth.status === 'checking') {
     return (
       <main className="app auth-app">
@@ -754,6 +818,34 @@ function App() {
         <p className="notice" role="status" aria-live="polite">
           Checking sign-in…
         </p>
+      </main>
+    )
+  }
+
+  if (auth.status === 'unavailable') {
+    return (
+      <main className="app auth-app">
+        <header className="topbar">
+          <Brand />
+        </header>
+        <section className="auth-shell" aria-labelledby="auth-unavailable-title">
+          <h1 className="auth-title" id="auth-unavailable-title">
+            Could not check sign-in
+          </h1>
+          <p className="auth-error" role="alert">
+            Could not reach the terminal server. Check your connection and try again.
+          </p>
+          <button
+            type="button"
+            className="new-session"
+            onClick={() => {
+              setAuth({ status: 'checking' })
+              setAuthAttempt((attempt) => attempt + 1)
+            }}
+          >
+            Try again
+          </button>
+        </section>
       </main>
     )
   }
@@ -784,7 +876,9 @@ function App() {
     <>
       Files in <code>/root</code> are saved for your next session: up to 32 MB and 1,000 files
       or folders, with 10 MB per file. Use <code>Upload files</code> to add files to{' '}
-      <code>/root</code>, or <code>Download zip</code> to get a copy.
+      <code>/root</code>, or <code>Download zip</code> to get a copy. Use{' '}
+      <code>Reset workspace</code> to empty <code>/root</code>, or{' '}
+      <code>Delete workspace</code> to remove the saved copy after the session ends.
     </>
   )
 
@@ -872,25 +966,51 @@ function App() {
           className={`workspace-panel workspace-${workspaceView.level}`}
           aria-label="Workspace size and limits"
         >
-          <div className="workspace-summary">
-            <span
-              className="workspace-title"
-              title="Files in /root are saved when the session ends."
-            >
-              Workspace
-            </span>
-            <span className="workspace-size">
-              {workspaceView.overBytes
-                ? `Over ${formatSize(usage.maxBytes)}`
-                : `${formatSize(usage.bytes)} / ${formatSize(usage.maxBytes)}`}
-            </span>
-            <span className="workspace-limit">
-              {formatCount(usage.entries)} / {formatCount(usage.maxEntries)} files or folders
-            </span>
-            <span className="workspace-limit">
-              Largest file {formatSize(usage.largestFileBytes)} (limit{' '}
-              {formatSize(usage.maxFileBytes)})
-            </span>
+          <div className="workspace-header">
+            <div className="workspace-summary">
+              <span
+                className="workspace-title"
+                title="Files in /root are saved when the session ends."
+              >
+                Workspace
+              </span>
+              <span className="workspace-size">
+                {workspaceView.overBytes
+                  ? `Over ${formatSize(usage.maxBytes)}`
+                  : `${formatSize(usage.bytes)} / ${formatSize(usage.maxBytes)}`}
+              </span>
+              <span className="workspace-limit">
+                {formatCount(usage.entries)} / {formatCount(usage.maxEntries)} files or folders
+              </span>
+              <span className="workspace-limit">
+                Largest file {formatSize(usage.largestFileBytes)} (limit{' '}
+                {formatSize(usage.maxFileBytes)})
+              </span>
+            </div>
+            <div className="workspace-actions">
+              <button
+                type="button"
+                className="workspace-action"
+                onClick={() => void resetWorkspace()}
+                disabled={resetting || deleting || restarting || uploading}
+                title="Remove all files in /root and the saved copy."
+              >
+                {resetting ? 'Resetting…' : 'Reset workspace'}
+              </button>
+              <button
+                type="button"
+                className="workspace-action workspace-action-danger"
+                onClick={() => void deleteWorkspace()}
+                disabled={deleting || resetting || restarting || uploading || status !== 'ended'}
+                title={
+                  status === 'ended'
+                    ? 'Delete the saved workspace and all its files.'
+                    : 'Exit the shell session before deleting the saved workspace.'
+                }
+              >
+                {deleting ? 'Deleting…' : 'Delete workspace'}
+              </button>
+            </div>
           </div>
           <div
             className="workspace-meter"

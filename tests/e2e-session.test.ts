@@ -1,5 +1,5 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { projectRoot, rootfsReady } from '../src/server/container'
 import { MAX_REQUESTS_PER_USER } from '../src/server/limits'
@@ -8,6 +8,7 @@ import {
   absorbCookies,
   authTestEnv,
   cookieHeader,
+  runtimeTempDir,
   signIn,
   type CookieJar,
 } from './test-helpers'
@@ -33,7 +34,7 @@ test('a terminal session runs a command in a hidden container and is removed on 
 
   const port = await freePort()
   // A separate instances folder lets the check run next to a live dev server.
-  const instancesDir = mkdtempSync(join(projectRoot, '.runtime', 'e2e-'))
+  const instancesDir = runtimeTempDir('e2e-')
   const base = `http://127.0.0.1:${port}`
   const serverProc = Bun.spawn([process.execPath, 'src/server/index.ts'], {
     cwd: projectRoot,
@@ -209,7 +210,7 @@ test('a reconnecting browser receives output produced while it was disconnected'
     )
   }
 
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-reconnect-'))
+  const tempRoot = runtimeTempDir('e2e-reconnect-')
   const workspacesDir = join(tempRoot, 'workspaces')
   const servers: SharedServer[] = []
   const sockets: TerminalSocket[] = []
@@ -263,7 +264,7 @@ test('per-user and per-IP limits block extra live sessions and release them when
   }
 
   const port = await freePort()
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-limits-'))
+  const tempRoot = runtimeTempDir('e2e-limits-')
   const instancesDir = join(tempRoot, 'instances')
   const workspacesDir = join(tempRoot, 'workspaces')
   const base = `http://127.0.0.1:${port}`
@@ -430,7 +431,7 @@ test('two servers share live session limits and rate limits', async () => {
     )
   }
 
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-shared-limits-'))
+  const tempRoot = runtimeTempDir('e2e-shared-limits-')
   const workspacesDir = join(tempRoot, 'workspaces')
   const servers: SharedServer[] = []
   const sockets: TerminalSocket[] = []
@@ -505,7 +506,7 @@ test('two servers share the global live session limit', async () => {
     )
   }
 
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-shared-capacity-'))
+  const tempRoot = runtimeTempDir('e2e-shared-capacity-')
   const workspacesDir = join(tempRoot, 'workspaces')
   const servers: SharedServer[] = []
   const sockets: TerminalSocket[] = []
@@ -552,7 +553,7 @@ test('session stop still removes the local sandbox when the workspace lock is un
     )
   }
 
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-stop-lock-'))
+  const tempRoot = runtimeTempDir('e2e-stop-lock-')
   const workspacesDir = join(tempRoot, 'workspaces')
   const servers: SharedServer[] = []
   const sockets: TerminalSocket[] = []

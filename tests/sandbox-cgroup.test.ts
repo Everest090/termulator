@@ -2,14 +2,12 @@ import { expect, test } from 'bun:test'
 import {
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   rmSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import { projectRoot } from '../src/server/container'
 import { operatorMetrics } from '../src/server/metrics'
 import { testQuotaOptions } from '../src/server/test-hooks'
 import {
@@ -23,6 +21,7 @@ import {
   SANDBOX_CPU_QUOTA_US,
   SANDBOX_MAX_MEMORY_BYTES,
 } from '../src/server/sandbox-limits'
+import { runtimeTempDir } from './test-helpers'
 
 function makeCgroupDir(path: string, controllers: string) {
   mkdirSync(path, { recursive: true })
@@ -31,7 +30,7 @@ function makeCgroupDir(path: string, controllers: string) {
 }
 
 function makeTempRoot(): string {
-  return mkdtempSync(join(projectRoot, '.runtime', 'sandbox-cgroup-test-'))
+  return runtimeTempDir('sandbox-cgroup-test-')
 }
 
 test('sandbox cgroup manager enables memory and CPU and sets one total cap per sandbox', () => {

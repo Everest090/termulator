@@ -1,8 +1,8 @@
 import { expect, setDefaultTimeout, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
 import { join } from 'node:path'
-import { projectRoot, rootfsReady } from '../src/server/container'
+import { rootfsReady } from '../src/server/container'
 import { readCgroupCpuUsageMs } from '../src/server/sandbox-cpu'
 import { sandboxCgroups } from '../src/server/sandbox-cgroup'
 import {
@@ -21,6 +21,7 @@ import {
   type SharedServer,
   type TerminalSocket,
 } from './e2e-helpers'
+import { runtimeTempDir } from './test-helpers'
 
 setDefaultTimeout(90_000)
 
@@ -37,7 +38,7 @@ test.skipIf(!requireCgroup && memoryCgroupMode !== 'cgroup')(
   }
   if (requireCgroup) expect(memoryCgroupMode).toBe('cgroup')
 
-  const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-cgroup-memory-'))
+  const tempRoot = runtimeTempDir('e2e-cgroup-memory-')
   const workspacesDir = join(tempRoot, 'workspaces')
   const servers: SharedServer[] = []
   const sockets: TerminalSocket[] = []
@@ -180,7 +181,7 @@ test.skipIf(!requireCgroup && !cpuCgroupCapable)(
       expect(availableParallelism()).toBeGreaterThanOrEqual(2)
     }
 
-    const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-cgroup-cpu-'))
+    const tempRoot = runtimeTempDir('e2e-cgroup-cpu-')
     const workspacesDir = join(tempRoot, 'workspaces')
     const servers: SharedServer[] = []
     const sockets: TerminalSocket[] = []
@@ -248,7 +249,7 @@ test.skipIf(!requireCgroup && !cpuQuotaCapable)(
     const cgroupRoot = sandboxCgroups.rootPath
     if (!cgroupRoot) throw new Error('Sandbox cgroup folder is unavailable')
 
-    const tempRoot = mkdtempSync(join(projectRoot, '.runtime', 'e2e-cgroup-cpu-total-'))
+    const tempRoot = runtimeTempDir('e2e-cgroup-cpu-total-')
     const workspacesDir = join(tempRoot, 'workspaces')
     const servers: SharedServer[] = []
     const sockets: TerminalSocket[] = []

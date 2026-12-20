@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, setDefaultTimeout, test } from 'bun:test'
-import { existsSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, openSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { chromium, type Browser, type BrowserContext, type Page, type Route } from 'playwright'
 import { projectRoot, rootfsReady } from '../src/server/container'
@@ -55,9 +55,41 @@ beforeAll(async () => {
   }
 })
 
+/**
+ * Bun 1.3.14 closes the two extra stdio pipes that Playwright gives Chromium
+ * (stdio index 3 and 4) a second time when the child process handle is
+ * garbage collected (oven-sh/bun#47561). If those fd numbers are in use by
+ * then, the stale close breaks an unrelated socket, pipe or pidfd in this
+ * test process: a stalled read, a lost child exit event or EBADF. Open
+ * harmless placeholder fds so the stale close lands on them, collect now,
+ * then close the placeholders so later test files start with no stale close.
+ */
+async function defusePlaywrightPipeDoubleClose(): Promise<void> {
+  const sponge: number[] = []
+  try {
+    for (let i = 0; i < 256; i++) sponge.push(openSync('/dev/null', 'r'))
+    for (let i = 0; i < 4; i++) {
+      Bun.gc(true)
+      await sleep(20)
+    }
+  } catch {
+    // Best effort: a missing /dev/null must not hide the browser test result.
+  } finally {
+    for (const fd of sponge) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
+  }
+}
+
 afterAll(async () => {
-  await browser?.close()
-  browser = null
+  try {
+    await browser?.close()
+  } finally {
+    browser = null
+    await defusePlaywrightPipeDoubleClose()
+  }
 })
 
 function requireBrowser(): Browser {

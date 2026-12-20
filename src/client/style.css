@@ -384,6 +384,7 @@ body {
 }
 
 .hint-details {
+  display: none;
   font-size: 12px;
   line-height: 1.55;
   color: var(--faint);
@@ -393,14 +394,16 @@ body {
   display: none;
 }
 
-.hint {
+.hint,
+.hint-wide {
   margin: 0;
   font-size: 12px;
   line-height: 1.55;
   color: var(--faint);
 }
 
-.hint code {
+.hint code,
+.hint-wide code {
   font-family: var(--mono);
   font-size: 11.5px;
   color: #b8c0cc;
@@ -528,6 +531,14 @@ body {
 
   .workspace-action {
     padding: 9px 12px;
+  }
+
+  .hint-wide {
+    display: none;
+  }
+
+  .hint-details {
+    display: block;
   }
 
   .hint-details summary {

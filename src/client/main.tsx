@@ -112,9 +112,6 @@ function App() {
   const [workspaceDeleted, setWorkspaceDeleted] = useState(false)
   const [runtimeName, setRuntimeName] = useState<'local' | 'managed' | null>(null)
   const [displaced, setDisplaced] = useState(false)
-  const [hintOpen, setHintOpen] = useState(
-    () => typeof window === 'undefined' || !window.matchMedia('(max-width: 640px)').matches,
-  )
   const { hostRef, tokenRef, reconnectNowRef } = useTerminalConnection({
     signedIn: auth.status === 'signed-in',
     setStatus,
@@ -139,14 +136,6 @@ function App() {
     return () => {
       cancelled = true
     }
-  }, [])
-
-  useEffect(() => {
-    const query = window.matchMedia('(max-width: 640px)')
-    const sync = () => setHintOpen(!query.matches)
-    sync()
-    query.addEventListener('change', sync)
-    return () => query.removeEventListener('change', sync)
   }, [])
 
   const refreshUsage = useCallback(async () => {
@@ -796,13 +785,8 @@ function App() {
       <p className="notice" role="status" aria-live="polite">
         {notice}
       </p>
-      <details
-        className="hint-details"
-        open={hintOpen}
-        onToggle={(event) => {
-          if (event.currentTarget.open !== hintOpen) setHintOpen(event.currentTarget.open)
-        }}
-      >
+      <p className="hint-wide">{hintContent}</p>
+      <details className="hint-details">
         <summary>About this sandbox</summary>
         <p className="hint">{hintContent}</p>
       </details>

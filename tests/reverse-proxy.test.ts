@@ -4,6 +4,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -42,6 +43,46 @@ type RequestOptions = {
   body?: Buffer | string
   ca?: string
   timeoutMs?: number
+}
+
+function tailText(text: string, max = 2000): string {
+  const trimmed = text.trimEnd()
+  return trimmed.length > max ? `...${trimmed.slice(-max)}` : trimmed
+}
+
+function readTextFile(path: string, max = 2000): string {
+  try {
+    return tailText(readFileSync(path, 'utf8'), max)
+  } catch (error) {
+    return `<could not read: ${error instanceof Error ? error.message : String(error)}>`
+  }
+}
+
+function readNginxPid(root: string): string {
+  try {
+    const pid = readFileSync(join(root, 'nginx.pid'), 'utf8').trim()
+    return /^\d+$/.test(pid) ? pid : ''
+  } catch {
+    return ''
+  }
+}
+
+function listDir(path: string): string {
+  try {
+    const names = readdirSync(path)
+    if (names.length === 0) return '<empty>'
+    return names
+      .map((name) => {
+        try {
+          return `${name}(${lstatSync(join(path, name)).size})`
+        } catch {
+          return name
+        }
+      })
+      .join(', ')
+  } catch (error) {
+    return `<could not list: ${error instanceof Error ? error.message : String(error)}>`
+  }
 }
 
 function request({
@@ -170,14 +211,24 @@ async function waitFor<T>(
   label: string,
   check: () => T | undefined | false | Promise<T | undefined | false>,
   timeoutMs = 10_000,
+  describe?: () => string,
 ): Promise<T> {
+  const timeoutError = () => {
+    let details = ''
+    try {
+      details = describe?.() ?? ''
+    } catch (error) {
+      details = `could not collect details: ${error instanceof Error ? error.message : String(error)}`
+    }
+    return new Error(`Timed out waiting for ${label}${details ? `\n${details}` : ''}`)
+  }
   const deadline = Date.now() + timeoutMs
   while (true) {
     const remaining = deadline - Date.now()
     if (remaining <= 0) break
     const pending: { timer: ReturnType<typeof setTimeout> | null } = { timer: null }
     const expire = new Promise<never>((_, reject) => {
-      pending.timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), remaining)
+      pending.timer = setTimeout(() => reject(timeoutError()), remaining)
     })
     try {
       const value = await Promise.race([Promise.resolve().then(check), expire])
@@ -189,7 +240,7 @@ async function waitFor<T>(
     if (pause <= 0) break
     await new Promise((resolve) => setTimeout(resolve, pause))
   }
-  throw new Error(`Timed out waiting for ${label}`)
+  throw timeoutError()
 }
 
 function replaceOnce(source: string, from: string, to: string): string {
@@ -403,6 +454,12 @@ async function openAppTerminal(port: number, token: string, cookies: string) {
     ws.onclose = () => settle(() => reject(new Error('WebSocket closed before it opened')))
   })
   const output = () => raw.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '')
+  const describe = () =>
+    [
+      `WebSocket state: ${ws.readyState}`,
+      `controls: ${JSON.stringify(controls)}`,
+      `output: ${tailText(output(), 1500) || '<empty>'}`,
+    ].join('\n')
   try {
     await waitFor(
       'session ready or error',
@@ -412,15 +469,16 @@ async function openAppTerminal(port: number, token: string, cookies: string) {
         return controls.some((message) => message.type === 'ready')
       },
       15_000,
+      describe,
     )
-    await waitFor('shell prompt', () => output().includes('dev@box:'), 15_000)
+    await waitFor('shell prompt', () => output().includes('dev@box:'), 15_000, describe)
   } catch (error) {
     try {
       ws.close()
     } catch {}
     throw error
   }
-  return { ws, output }
+  return { ws, output, controls }
 }
 
 async function stopProcess(proc: ReturnType<typeof Bun.spawn>): Promise<void> {
@@ -460,7 +518,12 @@ const APP_LISTENING_PREFIX = 'Coding terminal server listening on '
 async function startAppServer(options: {
   tempRoot: string
   keep: ProxyHarness['keep']
-}): Promise<{ proc: ReturnType<typeof Bun.spawn>; appBase: string; appPort: number }> {
+}): Promise<{
+  proc: ReturnType<typeof Bun.spawn>
+  appBase: string
+  appPort: number
+  logs: () => string
+}> {
   const maxAttempts = 5
   let lastError: Error | null = null
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -485,23 +548,36 @@ async function startAppServer(options: {
         TERMINAL_WORKSPACES_DIR: join(options.tempRoot, 'workspaces'),
       },
       stdout: 'pipe',
-      stderr: 'ignore',
+      stderr: 'pipe',
     })
     let listening = false
-    const drain = (async () => {
-      const reader = app.stdout.getReader()
+    let appOutput = ''
+    let appErrors = ''
+    const drainStream = async (
+      stream: ReadableStream<Uint8Array>,
+      onText: (text: string) => void,
+    ) => {
+      const reader = stream.getReader()
       const decoder = new TextDecoder()
-      let output = ''
       try {
         while (true) {
           const { done, value } = await reader.read()
           if (done) break
-          if (listening) continue
-          output += decoder.decode(value, { stream: true })
-          if (output.includes(`${APP_LISTENING_PREFIX}${appBase} `)) listening = true
+          onText(decoder.decode(value, { stream: true }))
         }
       } catch {}
-    })()
+    }
+    const drain = drainStream(app.stdout, (text) => {
+      appOutput = (appOutput + text).slice(-4000)
+      if (!listening && appOutput.includes(`${APP_LISTENING_PREFIX}${appBase} `)) {
+        listening = true
+      }
+    })
+    const drainErrors = drainStream(app.stderr, (text) => {
+      appErrors = (appErrors + text).slice(-2000)
+    })
+    const logs = () =>
+      `app exit code: ${app.exitCode}\napp stdout:\n${appOutput || '<empty>'}\napp stderr:\n${appErrors || '<empty>'}`
     try {
       await waitFor(
         'app server readiness',
@@ -522,18 +598,19 @@ async function startAppServer(options: {
           }
         },
         15_000,
+        logs,
       )
       if (app.exitCode !== null) {
         throw new PortConflictError('App server stopped while it was starting.')
       }
       options.keep({ kind: 'proc', proc: app })
-      return { proc: app, appBase, appPort }
+      return { proc: app, appBase, appPort, logs }
     } catch (error) {
       try {
         app.kill('SIGKILL')
       } catch {}
       await app.exited.catch(() => {})
-      await drain
+      await Promise.all([drain, drainErrors])
       lastError = error instanceof Error ? error : new Error(String(error))
       if (!(error instanceof PortConflictError) || attempt === maxAttempts) throw lastError
     }
@@ -556,6 +633,7 @@ async function startNginxProxy<T>(options: {
   keep: ProxyHarness['keep']
   ready: (ports: { httpPort: number; httpsPort: number }) => Promise<T | undefined | false>
   timeoutMs?: number
+  describe?: () => string
 }): Promise<{
   proc: ReturnType<typeof Bun.spawn>
   root: string
@@ -603,12 +681,22 @@ async function startNginxProxy<T>(options: {
           if (log.includes('Address already in use') || log.includes('still could not bind()')) {
             throw new PortConflictError(`${options.label} could not bind its ports:\n${log.trim()}`)
           }
-          // nginx writes its pid file only after both listeners are bound, so
-          // a reply that arrives before that comes from another process.
-          if (!existsSync(join(root, 'nginx.pid'))) return false
+          // nginx writes its pid into the pid file only after both listeners
+          // are bound, so a reply that arrives before that comes from another
+          // process. nginx -t leaves an empty pid file behind.
+          const pid = readNginxPid(root)
+          if (!pid) return false
           return options.ready({ httpPort, httpsPort })
         },
         options.timeoutMs ?? 10_000,
+        () =>
+          [
+            `httpPort ${httpPort}, httpsPort ${httpsPort}, exit code ${proc.exitCode}`,
+            `pid: ${readNginxPid(root) || '<none>'} (raw: ${readTextFile(join(root, 'nginx.pid'), 100) || '<empty>'})`,
+            ...(options.describe ? [options.describe()] : []),
+            `error.log:\n${readTextFile(join(root, 'error.log'), 3000) || '<empty>'}`,
+            `access.log:\n${readTextFile(join(root, 'access.log'), 1500) || '<empty>'}`,
+          ].join('\n'),
       )
       if (proc.exitCode !== null) {
         throw new PortConflictError(
@@ -734,6 +822,7 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
     const ca = readFileSync(certPath, 'utf8')
 
     const app = await startAppServer({ tempRoot, keep })
+    let appProxyProbe = 'not probed yet'
     const appProxy = await startNginxProxy({
       nginx,
       tempRoot,
@@ -743,6 +832,7 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
       keyPath,
       keep,
       timeoutMs: 15_000,
+      describe: () => `last probe: ${appProxyProbe}`,
       ready: async ({ httpsPort }) => {
         try {
           const response = await request({
@@ -752,8 +842,10 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
             headers: { Host: 'terminal.example.com' },
             timeoutMs: 2_000,
           })
+          appProxyProbe = `HTTP ${response.status}`
           return response.status === 200 ? response : false
-        } catch {
+        } catch (error) {
+          appProxyProbe = `error: ${error instanceof Error ? error.message : String(error)}`
           return false
         }
       },
@@ -927,6 +1019,14 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
       'shell verifies uploaded files',
       () => terminal.output().includes(`PROXY-UPLOAD-${tag}-OK`),
       10_000,
+      () =>
+        [
+          `WebSocket state: ${terminal.ws.readyState}`,
+          `controls: ${JSON.stringify(terminal.controls)}`,
+          `home: ${listDir(home)}`,
+          app.logs(),
+          `output:\n${tailText(terminal.output(), 2000) || '<empty>'}`,
+        ].join('\n'),
     )
 
     // One byte over 33 MiB must be rejected by nginx with HTTP 413 before it
@@ -983,6 +1083,7 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
     keep({ kind: 'server', server: echoServer })
     const echoBackendPort = echoServer.port
     if (!echoBackendPort) throw new Error('Could not start the echo backend server.')
+    let echoProbe = 'not probed yet'
     const echoProxy = await startNginxProxy({
       nginx,
       tempRoot,
@@ -991,6 +1092,7 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
       certPath,
       keyPath,
       keep,
+      describe: () => `last probe: ${echoProbe}`,
       ready: async ({ httpsPort }) => {
         try {
           const response = await request({
@@ -1000,8 +1102,10 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
             headers: { Host: 'terminal.example.com' },
             timeoutMs: 2_000,
           })
+          echoProbe = `HTTP ${response.status}, body: ${tailText(response.body.toString('utf8'), 300)}`
           return response.status === 200
-        } catch {
+        } catch (error) {
+          echoProbe = `error: ${error instanceof Error ? error.message : String(error)}`
           return false
         }
       },

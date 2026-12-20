@@ -199,8 +199,13 @@ bun run test:e2b
 
 The `.github/workflows/e2b-smoke.yml` workflow runs the same tests every week
 and can be started by hand. Add repository secrets `E2B_API_KEY` and, when
-needed, `E2B_TEMPLATE`. The workflow fails with a clear message when
-`E2B_API_KEY` is absent, empty, or only whitespace; it does not skip the run.
+needed, `E2B_TEMPLATE`. Each run first checks `E2B_API_KEY` in a small
+configure job. When the secret is set, the workflow runs the real E2B smoke
+tests and fails if they fail. The workflow skips the smoke tests with a clear
+message and a green run when `E2B_API_KEY` is absent, empty, or only
+whitespace; no smoke test runs until the secret is set. The message appears in
+the job log and the run summary, and the smoke job is shown as skipped. A
+manual run without the secret gets the same clear skip with a warning notice.
 Without `E2B_TEMPLATE`, the tests use E2B's default `base` template. To check a
 custom template, set the `E2B_TEMPLATE` secret to `coding-terminal:v1` (after
 `bun run e2b:template` builds it in the same project) and start the workflow by

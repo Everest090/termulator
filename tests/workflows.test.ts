@@ -875,8 +875,23 @@ test('backup and restore scripts are single-sourced and shared by CI and DEPLOY.
   expect(deploy).toContain('write a new file in the restored workspace folder')
 })
 
-test('scheduled E2B smoke workflow runs the real tests with configured secrets', () => {
+test('E2B smoke workflow runs the real tests with secrets and skips cleanly without them', () => {
   const source = readProjectFile('.github/workflows/e2b-smoke.yml')
+  type SmokeStep = {
+    id?: string
+    name?: string
+    uses?: string
+    run?: string
+    env?: Record<string, string>
+    with?: Record<string, string>
+  }
+  type SmokeJob = {
+    needs?: string | string[]
+    if?: string
+    'timeout-minutes'?: number
+    outputs?: Record<string, string>
+    steps?: SmokeStep[]
+  }
   const workflow = Bun.YAML.parse(source) as {
     on?: {
       schedule?: Array<{ cron?: string }>
@@ -884,19 +899,7 @@ test('scheduled E2B smoke workflow runs the real tests with configured secrets',
     }
     permissions?: Record<string, string>
     concurrency?: { group?: string; 'cancel-in-progress'?: boolean }
-    jobs?: Record<
-      string,
-      {
-        'timeout-minutes'?: number
-        steps?: Array<{
-          name?: string
-          uses?: string
-          run?: string
-          env?: Record<string, string>
-          with?: Record<string, string>
-        }>
-      }
-    >
+    jobs?: Record<string, SmokeJob>
   }
 
   // Runs weekly and by hand only. It must not run on pull_request,
@@ -907,9 +910,23 @@ test('scheduled E2B smoke workflow runs the real tests with configured secrets',
   expect(workflow.permissions).toEqual({ contents: 'read' })
   expect(workflow.concurrency).toEqual({ group: 'e2b-smoke', 'cancel-in-progress': false })
 
-  const jobs = Object.values(workflow.jobs ?? {})
-  expect(jobs).toHaveLength(1)
-  const job = jobs[0]!
+  const jobs = workflow.jobs ?? {}
+  expect(Object.keys(jobs).sort()).toEqual(['configure', 'e2b'])
+  const configureJob = jobs.configure!
+  const job = jobs.e2b!
+  const gateStep = (configureJob.steps ?? []).find((step) => step.id === 'e2b-secret')
+  expect(gateStep).toBeDefined()
+  expect(gateStep?.env).toEqual({
+    E2B_API_KEY: '${{ secrets.E2B_API_KEY }}',
+    EVENT_NAME: '${{ github.event_name }}',
+  })
+  expect(configureJob.outputs).toEqual({ run_e2b: '${{ steps.e2b-secret.outputs.run }}' })
+
+  // Without a key the configure job explains the skip and sets run=false, so
+  // the smoke job is skipped and the run stays green. With a key it sets
+  // run=true, and the real smoke job runs and fails if a smoke test fails.
+  expect(job.needs).toBe('configure')
+  expect(job.if).toBe("needs.configure.outputs.run_e2b == 'true'")
   expect(job['timeout-minutes']).toBeGreaterThanOrEqual(10)
   const steps = job.steps ?? []
 
@@ -1043,6 +1060,72 @@ test('scheduled E2B smoke workflow runs the real tests with configured secrets',
     rmSync(guardDir, { recursive: true, force: true })
   }
 
+  // Run the actual configure step with a fake GitHub output and summary file.
+  // Missing, empty, or whitespace-only keys must exit green with run=false, a
+  // clear message, and a skipped-job notice; a set key must set run=true and
+  // must never print the secret value.
+  const gateDir = mkdtempSync(join(tmpdir(), 'coding-terminal-e2b-gate-'))
+  try {
+    const gatePath = join(gateDir, 'gate.sh')
+    writeFileSync(gatePath, gateStep?.run ?? '')
+    const runGate = (eventName: string, apiKey: string | undefined, template?: string) => {
+      const outputPath = join(gateDir, 'output.txt')
+      const summaryPath = join(gateDir, 'summary.md')
+      writeFileSync(outputPath, '')
+      writeFileSync(summaryPath, '')
+      const env: Record<string, string> = {
+        PATH: process.env.PATH ?? '',
+        EVENT_NAME: eventName,
+        GITHUB_OUTPUT: outputPath,
+        GITHUB_STEP_SUMMARY: summaryPath,
+      }
+      for (const name of ['HOME', 'TMPDIR']) {
+        const value = process.env[name]
+        if (value !== undefined) env[name] = value
+      }
+      if (apiKey !== undefined) env.E2B_API_KEY = apiKey
+      if (template !== undefined) env.E2B_TEMPLATE = template
+      const result = Bun.spawnSync(['bash', gatePath], { env })
+      return {
+        exitCode: result.exitCode,
+        stdout: result.stdout.toString(),
+        stderr: result.stderr.toString(),
+        output: readFileSync(outputPath, 'utf8'),
+        summary: readFileSync(summaryPath, 'utf8'),
+      }
+    }
+    for (const eventName of ['schedule', 'workflow_dispatch']) {
+      for (const apiKey of [undefined, '', ' \t\n ']) {
+        const result = runGate(eventName, apiKey, 'team-template')
+        expect(result.exitCode).toBe(0)
+        expect(result.output).toContain('run=false')
+        expect(result.output).not.toContain('run=true')
+        expect(result.stdout).toContain('Repository secret E2B_API_KEY is not set.')
+        expect(result.stdout).toContain('E2B smoke tests skipped')
+        expect(result.stdout).toContain(eventName === 'schedule' ? '::notice' : '::warning')
+        expect(result.stdout).not.toContain('team-template')
+        expect(result.summary).toContain('E2B smoke tests skipped')
+        expect(result.summary).toContain('E2B_API_KEY')
+        expect(result.summary).toContain(eventName === 'schedule' ? 'scheduled run' : 'manual run')
+        expect(result.stderr).toBe('')
+      }
+    }
+    const secretValue = 'e2b_gate_secret_value_0123456789'
+    for (const eventName of ['schedule', 'workflow_dispatch']) {
+      const result = runGate(eventName, secretValue, 'team-template')
+      expect(result.exitCode).toBe(0)
+      expect(result.output).toContain('run=true')
+      expect(result.output).not.toContain('run=false')
+      expect(result.stdout).toContain('Repository secret E2B_API_KEY is set.')
+      expect(result.stdout + result.summary).not.toContain(secretValue)
+      expect(result.stdout + result.summary).not.toContain('team-template')
+      expect(result.summary).toBe('')
+      expect(result.stderr).toBe('')
+    }
+  } finally {
+    rmSync(gateDir, { recursive: true, force: true })
+  }
+
   // The package script enables the opt-in tests for both real E2B test files.
   const pkg = JSON.parse(readProjectFile('package.json')) as {
     scripts?: Record<string, string>
@@ -1061,7 +1144,7 @@ test('scheduled E2B smoke workflow runs the real tests with configured secrets',
   // The docs tell operators how to enable the scheduled workflow and what
   // happens when the key is missing.
   const missingKeyNote =
-    'The workflow fails with a clear message when `E2B_API_KEY` is absent, empty, or only whitespace; it does not skip the run.'
+    'The workflow skips the smoke tests with a clear message and a green run when `E2B_API_KEY` is absent, empty, or only whitespace; no smoke test runs until the secret is set.'
   for (const doc of [readProjectFile('DEPLOY.md'), readProjectFile('README.md')]) {
     const plain = doc.replace(/\s+/g, ' ')
     expect(plain).toContain('.github/workflows/e2b-smoke.yml')

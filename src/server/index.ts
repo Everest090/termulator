@@ -526,7 +526,12 @@ const server = Bun.serve<SocketData>({
             : live.homeDir
               ? await saveUploads(req, live.homeDir)
               : await live.workspace!.upload(req)
-          if (!result.ok) return json({ error: result.error }, result.status)
+          if (!result.ok) {
+            return json(
+              { error: result.error, ...(result.existing ? { existing: result.existing } : {}) },
+              result.status,
+            )
+          }
           return json({ ok: true, files: result.files, bytes: result.bytes })
         })
       } finally {

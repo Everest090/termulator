@@ -19,7 +19,7 @@ const MB = 1024 * 1024
 
 export type UploadResult =
   | { ok: true; files: string[]; bytes: number }
-  | { ok: false; status: number; error: string }
+  | { ok: false; status: number; error: string; existing?: string[] }
 
 export type UploadEntry = { kind: 'file' | 'dir' | 'symlink' | 'other'; size: number }
 
@@ -65,8 +65,16 @@ function nameError(name: string): string | null {
 }
 
 type ParsedUpload =
-  | { ok: true; files: File[] }
+  | { ok: true; files: File[]; replaceExisting: boolean }
   | { ok: false; status: number; error: string }
+
+function requestsOverwrite(req: Request): boolean {
+  try {
+    return new URL(req.url).searchParams.get('overwrite') === '1'
+  } catch {
+    return false
+  }
+}
 
 async function parseUpload(req: Request): Promise<ParsedUpload> {
   const contentType = req.headers.get('content-type') ?? ''
@@ -117,7 +125,7 @@ async function parseUpload(req: Request): Promise<ParsedUpload> {
     }
     files.push(value)
   }
-  return { ok: true, files }
+  return { ok: true, files, replaceExisting: requestsOverwrite(req) }
 }
 
 async function removeStaged(target: UploadTarget, staged: { temp: string }[]): Promise<void> {
@@ -141,6 +149,7 @@ export async function saveUploadsToTarget(
   const parsed = await parseUpload(req)
   if (!parsed.ok) return parsed
   const files = parsed.files
+  const replaceExisting = parsed.replaceExisting
 
   if (!(await target.open())) {
     return fail(409, 'The /root folder is not available. Start a new session or check /root.')
@@ -156,6 +165,7 @@ export async function saveUploadsToTarget(
 
     let nextBytes = usage.bytes
     let nextEntries = usage.entries
+    const existingFiles: string[] = []
     for (const file of files) {
       const existing = await target.lstat(file.name)
       if (existing) {
@@ -168,6 +178,7 @@ export async function saveUploadsToTarget(
         if (existing.kind !== 'file') {
           return fail(409, `"${file.name}" already exists in /root and is not a regular file.`)
         }
+        if (!replaceExisting) existingFiles.push(file.name)
         nextBytes -= existing.size
       } else {
         nextEntries += 1
@@ -175,6 +186,15 @@ export async function saveUploadsToTarget(
       nextBytes += file.size
       if (nextBytes > WORKSPACE_MAX_BYTES) return fail(413, limitText('size'))
       if (nextEntries > WORKSPACE_MAX_ENTRIES) return fail(413, limitText('entries'))
+    }
+    if (existingFiles.length > 0) {
+      const names = existingFiles.map((name) => `"${name}"`).join(', ')
+      return {
+        ok: false,
+        status: 409,
+        error: `These files already exist in /root: ${names}. Confirm to replace them.`,
+        existing: existingFiles,
+      }
     }
 
     const staged: { temp: string; dest: string }[] = []

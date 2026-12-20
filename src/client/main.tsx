@@ -242,18 +242,43 @@ function App() {
       return
     }
     setUploading(true)
-    try {
+    const send = (overwrite: boolean) => {
       const form = new FormData()
       for (const file of files) form.append('files', file, file.name)
-      const response = await fetch('/api/workspace/upload', {
+      return fetch(`/api/workspace/upload${overwrite ? '?overwrite=1' : ''}`, {
         method: 'POST',
         headers: { 'X-Terminal-Token': token },
         body: form,
       })
-      const body = (await response.json().catch(() => null)) as {
+    }
+    try {
+      let response = await send(false)
+      let body = (await response.json().catch(() => null)) as {
         files?: string[]
         error?: string
+        existing?: unknown
       } | null
+      let replaced: string[] = []
+      if (response.status === 409 && Array.isArray(body?.existing)) {
+        replaced = body.existing.filter((name): name is string => typeof name === 'string')
+        if (replaced.length > 0) {
+          const shownExisting = replaced
+            .slice(0, 5)
+            .map((name) => `- ${name}`)
+            .join('\n')
+          const extraExisting =
+            replaced.length > 5 ? `\n- and ${replaced.length - 5} more` : ''
+          const confirmed = window.confirm(
+            `These files already exist in /root:\n${shownExisting}${extraExisting}\n\nReplace them?`,
+          )
+          if (!confirmed) {
+            setNotice('Upload canceled. Existing files were not changed.')
+            return
+          }
+          response = await send(true)
+          body = (await response.json().catch(() => null)) as typeof body
+        }
+      }
       if (!response.ok) {
         setNotice(body?.error || 'Could not upload the files. Please try again.')
         return
@@ -261,7 +286,13 @@ function App() {
       const names = body?.files ?? []
       const shown = names.slice(0, 3).join(', ')
       const extra = names.length > 3 ? ` and ${names.length - 3} more` : ''
-      setNotice(`Uploaded to /root: ${shown}${extra}.`)
+      const replacedText =
+        replaced.length === 1
+          ? ' (replaced existing file).'
+          : replaced.length > 1
+            ? ` (replaced ${replaced.length} existing files).`
+            : '.'
+      setNotice(`Uploaded to /root: ${shown}${extra}${replacedText}`)
       void refreshUsage()
     } catch {
       setNotice('Could not upload the files. Please try again.')

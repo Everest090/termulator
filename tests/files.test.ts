@@ -113,10 +113,11 @@ test('file uploads and workspace zip downloads check paths, sizes and auth', asy
     const uploadForm = (
       t: Terminal,
       files: { name: string; data: string | Uint8Array<ArrayBuffer> }[],
+      overwrite = false,
     ) => {
       const form = new FormData()
       for (const file of files) form.append('files', new File([file.data], file.name))
-      return fetch(`${base}/api/workspace/upload`, {
+      return fetch(`${base}/api/workspace/upload${overwrite ? '?overwrite=1' : ''}`, {
         method: 'POST',
         headers: uploadHeaders(t),
         body: form,
@@ -408,8 +409,28 @@ test('file uploads and workspace zip downloads check paths, sizes and auth', asy
       usageBefore.bytes + Buffer.byteLength('usage upload bytes\n'),
     )
 
-    // Replacing a regular file works.
-    const overwrite = await uploadForm(a, [{ name: 'note.txt', data: 'second version\n' }])
+    // Replacing a regular file needs an explicit overwrite after a 409 response.
+    const existingConflict = await uploadForm(a, [{ name: 'note.txt', data: 'second version\n' }])
+    expect(existingConflict.status).toBe(409)
+    expect(await existingConflict.json()).toMatchObject({
+      existing: ['note.txt'],
+    })
+    expect(readFileSync(join(home, 'note.txt'), 'utf8')).toBe('first upload\n')
+
+    const mixedConflict = await uploadForm(a, [
+      { name: 'note.txt', data: 'second version\n' },
+      { name: 'mixed-new.txt', data: 'new file\n' },
+    ])
+    expect(mixedConflict.status).toBe(409)
+    expect(await mixedConflict.json()).toMatchObject({ existing: ['note.txt'] })
+    expect(existsSync(join(home, 'mixed-new.txt'))).toBe(false)
+    expect(readFileSync(join(home, 'note.txt'), 'utf8')).toBe('first upload\n')
+
+    const overwrite = await uploadForm(
+      a,
+      [{ name: 'note.txt', data: 'second version\n' }],
+      true,
+    )
     expect(overwrite.status).toBe(200)
     expect(readFileSync(join(home, 'note.txt'), 'utf8')).toBe('second version\n')
 
@@ -445,13 +466,13 @@ test('file uploads and workspace zip downloads check paths, sizes and auth', asy
     expect(((await duplicate.json()) as { error: string }).error).toContain('more than once')
     expect(readFileSync(join(home, 'note.txt'), 'utf8')).toBe('second version\n')
 
-    // A folder or a symlink with the same name cannot be replaced.
-    const overFolder = await uploadForm(a, [{ name: 'notes', data: 'x' }])
+    // A folder or a symlink with the same name cannot be replaced, even when overwrite is set.
+    const overFolder = await uploadForm(a, [{ name: 'notes', data: 'x' }], true)
     expect(overFolder.status).toBe(409)
     expect(((await overFolder.json()) as { error: string }).error).toContain('folder')
     expect(lstatSync(join(home, 'notes')).isDirectory()).toBe(true)
 
-    const overLink = await uploadForm(a, [{ name: 'link', data: 'x' }])
+    const overLink = await uploadForm(a, [{ name: 'link', data: 'x' }], true)
     expect(overLink.status).toBe(409)
     expect(((await overLink.json()) as { error: string }).error).toContain('link')
     expect(lstatSync(join(home, 'link')).isSymbolicLink()).toBe(true)

@@ -1,19 +1,47 @@
 # Coding Terminal
 
-A website with a real terminal that runs on the server. On a shared server,
+Coding Terminal (repository: `termulator`) is a web terminal that runs each
+session in its own isolated Linux sandbox on the server. On a shared server,
 users sign in with GitHub through an email allowlist. Each signed-in account
-gets its own container, and commands run in a real Alpine Linux shell. Files in
-`/root` are saved for the next session of that account. Local development on
-the local runtime can use a shared sign-in code and stays open without sign-in
-when no sign-in is set up; it listens on loopback only by default.
+gets its own sandbox, and commands run in a real Alpine Linux shell. Files in
+`/root` are saved for the next session of that account. You can upload and
+download files, and the server enforces time, output, memory, CPU and disk
+limits. Local development on the local runtime can use a shared sign-in code
+and stays open without sign-in when no sign-in is set up; it listens on
+loopback only by default.
 
-The page started from the Freebuff `web-app` template. The notes demo, Worker
+What it does:
+
+- Runs a real terminal (xterm.js over WebSocket) from a Bun server, with a
+  real shell inside an isolated sandbox.
+- Saves the files in `/root` for each signed-in account between sessions.
+- Supports upload, zip download, workspace reset and delete, with size and
+  file-count limits.
+- Offers GitHub OAuth sign-in with an email allowlist, rate limits, audit
+  events and metrics.
+- Has two sandbox backends: a local runtime (Linux namespaces, chroot and
+  optional cgroup v2 caps) and a managed cloud runtime (E2B).
+
+What it does not do:
+
+- It is not a hardened security boundary. Its limits guard against mistakes
+  and simple abuse; see "Limits and what they do not cover" below.
+- It does not run on static hosts, serverless platforms or Cloudflare Workers.
+  It needs one long-running Bun process, or the Docker image.
+- It has no anonymous public access in production, no password accounts and no
+  multi-tenant administration. Sign-in is GitHub OAuth plus an allowlist.
+- It does not run more than one server instance for a deployment. Run one
+  server for each workspace store and each E2B project.
+- Local sandboxes have no internet access and no compilers, so `pip` and
+  `npm install` cannot download packages.
+
+The project began from the Freebuff `web-app` starter. The notes demo, Worker
 API, D1 database and Cloudflare build were replaced by a Bun server with a
-WebSocket terminal. React and the template's build setup are kept.
+WebSocket terminal. React and the build setup are kept.
 
 ## Run it yourself
 
-Follow these steps to run the app on your own machine for private use. You
+Follow these steps to run the app on your own machine for local use. You
 need Linux with user namespaces and Bun. No paid host, Docker or E2B account
 is needed.
 
@@ -27,8 +55,9 @@ is needed.
    ```
 
 2. Create a private `.env` in the project root. Only `dev@local.test` may sign
-   in, and the server listens on `127.0.0.1` only. Replace each placeholder
-   with your own random value:
+   in, and the server listens on `127.0.0.1` only. `dev@local.test` is a demo
+   account for these steps only; no real account or credential is included in
+   this repository. Replace each placeholder with your own random value:
 
    ```sh
    TERMINAL_ALLOWED_EMAILS=dev@local.test
@@ -103,13 +132,13 @@ Chromium is missing or cannot start.
 With `bun run dev` running, `curl http://127.0.0.1:3000/api/health` must return
 HTTP 200 with `"ok": true`.
 
-For private use alone, you do not need a paid host, E2B, Render, nginx or
+For local use alone, you do not need a paid host, E2B, Render, nginx or
 Docker. `bun run dev` runs the local runtime and saves files in
-`.runtime/workspaces`. The workspace `.env` allows only `dev@local.test` and
-requires the random sign-in code from `.env`; read the code there to sign in.
-The `Dockerfile`, `render.yaml`, `.github/workflows/e2b-smoke.yml` and
-[DEPLOY.md](DEPLOY.md) are optional for later. Nothing is deployed or published
-yet.
+`.runtime/workspaces`. The `.env` from the steps above allows only
+`dev@local.test` and requires the random sign-in code from `.env`; read the
+code there to sign in. The `Dockerfile`, `render.yaml`,
+`.github/workflows/e2b-smoke.yml` and [DEPLOY.md](DEPLOY.md) are optional and
+are only needed for hosting.
 
 To deploy with the managed E2B runtime, see [DEPLOY.md](DEPLOY.md). The repo
 includes a production `Dockerfile`, `.dockerignore`, a `render.yaml`
@@ -187,18 +216,17 @@ exist. The build writes the page to `dist/`.
 
 Local sign-in comes from `.env` in the project root. Copy `.env.example` and
 set `TERMINAL_ALLOWED_EMAILS`, `TERMINAL_SIGN_IN_CODE` and
-`TERMINAL_SESSION_SECRET`. The local `.env` in this workspace is set for
-private use by one account, `dev@local.test`: sign-in is required with the
-random code in `TERMINAL_SIGN_IN_CODE`, and `TERMINAL_LOCAL_OPEN` is not set.
-`TERMINAL_HOST=0.0.0.0` keeps the cloud preview reachable through the sign-in
-page. Set `TERMINAL_HOST=127.0.0.1` for loopback-only access on a local
-machine; removing it keeps the all-interfaces `0.0.0.0` default when sign-in is
-required. `TERMINAL_METRICS_TOKEN` is also set, so `/api/metrics` needs the
-bearer token from `.env`. Read the code and token from `.env`;
-do not commit `.env`. Generate values with `openssl rand -hex 16` for the
-sign-in code and `openssl rand -hex 32` for secrets and tokens. Without an
-allowlist and sign-in code, the local runtime opens as `local@dev.local` on
-loopback. The managed runtime and production
+`TERMINAL_SESSION_SECRET`. For a local demo, set `TERMINAL_ALLOWED_EMAILS` to
+`dev@local.test` only, use a random `TERMINAL_SIGN_IN_CODE` and leave
+`TERMINAL_LOCAL_OPEN` unset so sign-in is required; `dev@local.test` is only a
+demo account and does not need to exist. Set `TERMINAL_HOST=127.0.0.1` for
+loopback-only access; removing it keeps the all-interfaces `0.0.0.0` default
+when sign-in is required, so another machine or a preview proxy can reach the
+sign-in page. Set `TERMINAL_METRICS_TOKEN` to make `/api/metrics` require the
+bearer token from `.env`. Do not commit `.env`. Generate values with
+`openssl rand -hex 16` for the sign-in code and `openssl rand -hex 32` for
+secrets and tokens. Without an allowlist and sign-in code, the local runtime
+opens as `local@dev.local` on loopback. The managed runtime and production
 (`NODE_ENV=production`) stay locked and show a setup message when sign-in is
 not configured. Change the allowlist values before any shared use. To test
 GitHub sign-in locally, create a GitHub OAuth App with the callback URL
@@ -619,13 +647,14 @@ environment):
 - `TERMINAL_AUDIT_LOG` — optional file for audit events, one JSON object per
   line. When it is not set, or set to `-`, audit events go to stdout.
 
-See `.env.example` for the template. The local workspace `.env` is set for
-private use by the single account `dev@local.test`: it has a random
-`TERMINAL_SIGN_IN_CODE` and `TERMINAL_METRICS_TOKEN` (read them from `.env`),
-does not set `TERMINAL_LOCAL_OPEN`, and sets `TERMINAL_HOST=0.0.0.0` so the
-cloud preview can reach the sign-in page. Set `TERMINAL_HOST=127.0.0.1` for
-loopback-only use; removing it keeps the `0.0.0.0` default when sign-in is
-required. Change these local values before any shared use.
+See `.env.example` for the template. For a local demo, copy it to `.env` and
+use only `dev@local.test` in `TERMINAL_ALLOWED_EMAILS`, with a random
+`TERMINAL_SIGN_IN_CODE` and `TERMINAL_SESSION_SECRET`. Leave
+`TERMINAL_LOCAL_OPEN` unset so sign-in is required. Set
+`TERMINAL_METRICS_TOKEN` to protect `/api/metrics`. Set
+`TERMINAL_HOST=127.0.0.1` for loopback-only use; removing it keeps the
+`0.0.0.0` default when sign-in is required. No real secrets or accounts are
+included in this repository. Change these local values before any shared use.
 
 Local development is open when the local runtime has no sign-in configured
 (and is not in production), or when `TERMINAL_LOCAL_OPEN=1`. The open terminal
@@ -959,15 +988,20 @@ checks all names and sizes with the same rules on both runtimes; the page
 checks are only for quick feedback. After a session ends, both runtimes
 download the zip from the saved workspace copy.
 
-## Publish note
+## Hosting note
 
 The build output in `dist/` is a static Vite page, but the terminal needs the
-Bun server to start sandboxes. Freebuff Sites serves static files or Workers,
-so a published copy shows the page but cannot run a terminal. Cloudflare
-Workers also cannot run this server. For public hosting, run this Bun server on a host for long-running processes,
-set `CONTAINER_RUNTIME=managed` with `E2B_API_KEY`, and set GitHub OAuth
-credentials (`GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET`),
-`TERMINAL_PUBLIC_URL`, `TERMINAL_SESSION_SECRET` and the allowed emails.
-The `Dockerfile` and [DEPLOY.md](DEPLOY.md) cover the image, persistent disk,
-secrets, host requirements, and health checks. Nothing is deployed or published
-yet. Right now the app is set up for private local use only.
+Bun server to start sandboxes. Static hosts, serverless platforms and
+Cloudflare Workers cannot run this server, so a static copy shows the page but
+cannot run a terminal. To host it yourself, run this Bun server on a host that
+keeps long-running processes, set `CONTAINER_RUNTIME=managed` with
+`E2B_API_KEY`, and set GitHub OAuth credentials (`GITHUB_OAUTH_CLIENT_ID`,
+`GITHUB_OAUTH_CLIENT_SECRET`), `TERMINAL_PUBLIC_URL`,
+`TERMINAL_SESSION_SECRET` and the allowed emails. The `Dockerfile` and
+[DEPLOY.md](DEPLOY.md) cover the image, persistent disk, secrets, host
+requirements, and health checks. This repository is source code only; there is
+no hosted public demo.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

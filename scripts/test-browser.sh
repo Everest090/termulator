@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds the page and runs the browser tests. In this workspace, Chromium may
-# need libraries and fonts kept in .runtime/chromium-libs. Use them only
+# Builds the page and runs the browser tests. On some Linux hosts, Chromium
+# may need libraries and fonts kept in .runtime/chromium-libs. Use them only
 # outside CI and only when the caller has not set the matching variable.
 set -euo pipefail
 

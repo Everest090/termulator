@@ -14,9 +14,9 @@ The production image builds from these files:
 - Server code: `src/server/`
 - Built page: `dist/` (the image builds it from source)
 
-Do not copy `.env` into the image or commit it. The local workspace `.env` is
-ignored and holds private preview values, including a random sign-in code. The
-image does not copy it.
+Do not copy `.env` into the image or commit it. Your local `.env` is ignored
+and holds private values, including a random sign-in code. The image does not
+copy it.
 
 The server needs a persistent writable disk for `TERMINAL_WORKSPACES_DIR`.
 It stores saved workspaces, `.locks/`, and `.limits/state.json` there. The
@@ -353,8 +353,8 @@ Render's routed port, `TRUST_PROXY=1` to use Render's forwarded client IP, and
 
 To create the staging service:
 
-1. Sign in at [Render](https://dashboard.render.com/) and connect the private
-   GitHub repo `Everest090/coding-terminal`.
+1. Sign in at [Render](https://dashboard.render.com/) and connect your GitHub
+   repo `Everest090/termulator` (or your fork).
 2. Create a GitHub OAuth App for the staging URL. Set the homepage to
    `https://coding-terminal-staging.onrender.com` and the authorization
    callback URL to

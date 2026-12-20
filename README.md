@@ -35,12 +35,16 @@ created. This keeps the fast-check path tested.
 The browser page tests need Chromium and the built page. Install Chromium once
 with `bunx playwright install --with-deps chromium`. `bun run test:browser`
 prepares the sandbox image, builds the page and runs the browser tests; it fails
-when Chromium is missing or cannot start. `bun run test` also builds the page
-and runs every test, including the browser tests when Chromium can start.
-Outside CI, a direct `bun test` reports the browser tests as skipped when
-Chromium or the built page is missing; a Chromium install that cannot start
-fails the run. CI installs Chromium and runs the browser tests with the full
-suite; they fail there when Chromium is missing or cannot start.
+when Chromium is missing or cannot start. `scripts/test-browser.sh` uses the
+local libraries and fonts in `.runtime/chromium-libs` when that folder exists,
+outside CI, and only for `LD_LIBRARY_PATH` and `FONTCONFIG_FILE` when they are
+not set. It keeps values that are already set and does not apply local
+defaults in CI. `bun run test` also builds the page and runs every test,
+including the browser tests when Chromium can start. Outside CI, a direct
+`bun test` reports the browser tests as skipped when Chromium or the built page
+is missing; a Chromium install that cannot start fails the run. CI installs
+Chromium and runs the browser tests with the full suite; they fail there when
+Chromium is missing or cannot start.
 
 With `bun run dev` running, `curl http://127.0.0.1:3000/api/health` must return
 HTTP 200 with `"ok": true`.

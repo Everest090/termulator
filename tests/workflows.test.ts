@@ -165,12 +165,120 @@ test('CI installs Chromium and runs the browser page tests', () => {
     devDependencies?: Record<string, string>
   }
   expect(pkg.scripts?.['test']).toContain('bun run build')
-  expect(pkg.scripts?.['test:browser']).toContain('tests/browser.test.ts')
-  expect(pkg.scripts?.['test:browser']).toContain('bun run build')
-  expect(pkg.scripts?.['test:browser']).toContain('TERMINAL_BROWSER_TEST_REQUIRED=1')
+  expect(pkg.scripts?.['test:browser']).toBe('bash scripts/test-browser.sh')
+  const browserScript = scriptText('test-browser.sh')
+  expect(browserScript).toContain('bash scripts/setup-rootfs.sh')
+  expect(browserScript).toContain('bun run build')
+  expect(browserScript).toContain('TERMINAL_BROWSER_TEST_REQUIRED=1 bun test tests/browser.test.ts')
   expect(pkg.devDependencies?.playwright).toBeTruthy()
   expect(existsSync(join(projectRoot, 'tests/browser.test.ts'))).toBe(true)
   expect(readProjectFile('README.md')).toContain('bun run test:browser')
+})
+
+test('browser test script adds local library and font defaults only outside CI and preserves set values', () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'coding-terminal-browser-env-'))
+  try {
+    const root = join(tempDir, 'repo')
+    const scriptsDir = join(root, 'scripts')
+    mkdirSync(scriptsDir, { recursive: true })
+    writeFileSync(join(scriptsDir, 'test-browser.sh'), scriptText('test-browser.sh'))
+    writeFileSync(join(scriptsDir, 'setup-rootfs.sh'), '#!/usr/bin/env bash\nexit 0\n')
+
+    const libDir = join(root, '.runtime', 'chromium-libs', 'usr', 'lib', 'x86_64-linux-gnu')
+    const gbmDir = join(libDir, 'gbm')
+    mkdirSync(gbmDir, { recursive: true })
+    writeFileSync(join(libDir, 'libglib-2.0.so.0'), '')
+    writeFileSync(join(gbmDir, 'libgbm.so.1'), '')
+    const fontConfig = join(root, '.runtime', 'chromium-libs', 'etc', 'fonts', 'fonts.local.conf')
+    mkdirSync(dirname(fontConfig), { recursive: true })
+    writeFileSync(fontConfig, '<fontconfig/>\n')
+
+    const binDir = join(tempDir, 'bin')
+    mkdirSync(binDir)
+    const fakeBun = join(binDir, 'bun')
+    writeFileSync(
+      fakeBun,
+      [
+        '#!/usr/bin/env bash',
+        "printf 'BUN_ARGS=%s\\n' \"$*\"",
+        "printf 'LD_LIBRARY_PATH=%s\\n' \"${LD_LIBRARY_PATH-<unset>}\"",
+        "printf 'FONTCONFIG_FILE=%s\\n' \"${FONTCONFIG_FILE-<unset>}\"",
+        "printf 'TERMINAL_BROWSER_TEST_REQUIRED=%s\\n' \"${TERMINAL_BROWSER_TEST_REQUIRED-<unset>}\"",
+        '',
+      ].join('\n'),
+    )
+    chmodSync(fakeBun, 0o755)
+
+    const runScript = (extraEnv: Record<string, string>) => {
+      const result = Bun.spawnSync(['bash', join(scriptsDir, 'test-browser.sh')], {
+        env: {
+          PATH: `${binDir}:/usr/bin:/bin`,
+          HOME: tempDir,
+          ...extraEnv,
+        },
+      })
+      if (result.exitCode !== 0) {
+        throw new Error(`test-browser.sh failed: ${result.stderr.toString()}`)
+      }
+      return result.stdout.toString()
+    }
+    const testOutput = (output: string) => {
+      const marker = 'BUN_ARGS=test tests/browser.test.ts\n'
+      const index = output.indexOf(marker)
+      return index === -1 ? '' : output.slice(index)
+    }
+    const expectedTestOutput = (libPath: string, fontPath: string) =>
+      [
+        'BUN_ARGS=test tests/browser.test.ts',
+        `LD_LIBRARY_PATH=${libPath}`,
+        `FONTCONFIG_FILE=${fontPath}`,
+        'TERMINAL_BROWSER_TEST_REQUIRED=1',
+        '',
+      ].join('\n')
+
+    const localDefaults = runScript({})
+    expect(localDefaults).toContain(
+      'BUN_ARGS=run build\nLD_LIBRARY_PATH=<unset>\nFONTCONFIG_FILE=<unset>\nTERMINAL_BROWSER_TEST_REQUIRED=<unset>\n',
+    )
+    const expectedLocalLibs = [libDir, gbmDir].sort().join(':')
+    expect(testOutput(localDefaults)).toBe(expectedTestOutput(expectedLocalLibs, fontConfig))
+
+    const cases: Array<{
+      env: Record<string, string>
+      libPath: string
+      fontPath: string
+    }> = [
+      { env: {}, libPath: expectedLocalLibs, fontPath: fontConfig },
+      {
+        env: { LD_LIBRARY_PATH: '/custom/lib', FONTCONFIG_FILE: '/custom/fonts.conf' },
+        libPath: '/custom/lib',
+        fontPath: '/custom/fonts.conf',
+      },
+      { env: { LD_LIBRARY_PATH: '/custom/lib' }, libPath: '/custom/lib', fontPath: fontConfig },
+      {
+        env: { FONTCONFIG_FILE: '/custom/fonts.conf' },
+        libPath: expectedLocalLibs,
+        fontPath: '/custom/fonts.conf',
+      },
+      { env: { LD_LIBRARY_PATH: '', FONTCONFIG_FILE: '' }, libPath: '', fontPath: '' },
+      { env: { CI: 'true' }, libPath: '<unset>', fontPath: '<unset>' },
+      {
+        env: { CI: 'true', LD_LIBRARY_PATH: '/ci/lib', FONTCONFIG_FILE: '/ci/fonts.conf' },
+        libPath: '/ci/lib',
+        fontPath: '/ci/fonts.conf',
+      },
+    ]
+    for (const entry of cases) {
+      expect(testOutput(runScript(entry.env))).toBe(
+        expectedTestOutput(entry.libPath, entry.fontPath),
+      )
+    }
+
+    rmSync(join(root, '.runtime'), { recursive: true, force: true })
+    expect(testOutput(runScript({}))).toBe(expectedTestOutput('<unset>', '<unset>'))
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true })
+  }
 })
 
 test('CI runs the fast check on a clean checkout without the sandbox image or nginx', () => {

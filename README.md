@@ -247,9 +247,9 @@ it takes priority over the local shared code.
   page, wires the auth routes, checks the allowlist cookie on protected routes
   (or uses the open local account on the local runtime), issues a signed token
   for `/ws`, applies HTTP rate limits, and routes `/ws` to the session manager.
-  The preview proxy rewrites the `Host` header, so the token, not the `Host`
-  header, proves the WebSocket is same-site. It also serves the upload,
-  download and usage endpoints.
+  A reverse proxy or preview proxy can rewrite the `Host` header, so the
+  token, not the `Host` header, proves the WebSocket is same-site. It also
+  serves the upload, download and usage endpoints.
 - `src/server/auth-routes.ts` — `/api/auth/*` route dispatch, local
   shared-code sign-in, sign-out, and `/api/auth/me`. It delegates GitHub OAuth
   start and callback handling to `github-sign-in.ts`.
@@ -348,9 +348,10 @@ it takes priority over the local shared code.
 
 ### Why namespaces instead of Docker
 
-Docker is not installed in this environment, and the server user has no root
-access, so Docker cannot run here. Each container is built from Linux
-namespaces, the same kernel features Docker uses:
+The local runtime does not need Docker or root access, so it can run on a
+host where Docker is not installed or the server user has no root access.
+Each container is built from Linux namespaces, the same kernel features
+Docker uses:
 
 - user namespace: the shell is "root" only inside its own namespace
 - mount namespace and chroot: a private view of the Alpine filesystem; host

@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, expect, setDefaultTimeout, test } from 'bun:test'
 import { existsSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { chromium, type Browser, type BrowserContext, type Page } from 'playwright'
+import { chromium, type Browser, type BrowserContext, type Page, type Route } from 'playwright'
 import { projectRoot, rootfsReady } from '../src/server/container'
 import {
   authTestEnv,
@@ -582,15 +582,23 @@ browserTest('active session actions ask first and phone layout stays compact', a
     await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor()
 
     let releaseReset!: () => void
+    let resetStarted = false
+    let resetRouteDone: Promise<void> | null = null
     const resetGate = new Promise<void>((resolve) => {
       releaseReset = resolve
     })
-    await page.route('**/api/workspace/reset', async (route) => {
-      await resetGate
-      await route.continue()
-    })
+    const resetHandler = (route: Route) => {
+      resetStarted = true
+      resetRouteDone = (async () => {
+        await resetGate
+        await route.continue()
+      })()
+      return resetRouteDone
+    }
+    await page.route('**/api/workspace/reset', resetHandler)
     try {
       await acceptNextConfirm(page, 'Reset workspace', 'Reset the workspace?')
+      await waitFor('reset request to reach the route gate', () => resetStarted, 5_000)
       await page
         .getByText('Wait for the workspace action to finish. Upload and download are paused.')
         .waitFor()
@@ -602,7 +610,10 @@ browserTest('active session actions ask first and phone layout stays compact', a
       )
     } finally {
       releaseReset()
-      await page.unroute('**/api/workspace/reset')
+      // Let the delayed request finish before removing the route so its handler's
+      // route.continue() cannot race with unroute and fail with "Route is already handled!".
+      if (resetRouteDone) await resetRouteDone
+      await page.unroute('**/api/workspace/reset', resetHandler)
     }
     await waitForNotice(page, 'Workspace reset.')
 

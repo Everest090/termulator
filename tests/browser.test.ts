@@ -690,6 +690,29 @@ browserTest('session end confirmations show only while a shell session is runnin
       await page.unroute('**/api/session', sessionHandler)
     }
 
+    // A failed first /api/session leaves the page retrying with no shell yet.
+    const retryHandler = (route: Route) =>
+      route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'Server busy. Try again.' }),
+      })
+    await page.route('**/api/session', retryHandler)
+    try {
+      await page.goto(server.base)
+      await page.getByLabel('Email address').waitFor({ timeout: 15_000 })
+      await page.getByLabel('Email address').fill('alice@example.test')
+      await page.getByLabel('Sign-in code').fill(TEST_SIGN_IN_CODE)
+      await page.getByRole('button', { name: 'Sign in', exact: true }).click()
+      await waitForStatus(page, 'Reconnecting')
+      await waitForNotice(page, 'Server busy. Try again.')
+      await page.getByRole('button', { name: 'Sign out', exact: true }).click()
+      await page.getByRole('heading', { name: 'Sign in', exact: true }).waitFor({ timeout: 10_000 })
+      expect(dialogs).toEqual([])
+    } finally {
+      await page.unroute('**/api/session', retryHandler)
+    }
+
     await signInThroughPage(page, server.base)
     await runTerminalCommand(page, 'exit 0')
     await waitForStatus(page, 'Session ended')

@@ -89,12 +89,6 @@ function formatRemaining(ms: number): string {
   return `${minutes}:${seconds.toString().padStart(2, '0')}`
 }
 
-// A session is running while connected or while reconnecting, when the server
-// keeps the shell alive. A sandbox that is still starting has no shell to stop.
-function sessionIsRunning(current: TerminalStatus): boolean {
-  return current === 'ready' || current === 'reconnecting'
-}
-
 function App() {
   const fileInputRef = useRef<HTMLInputElement>(null)
   const usageRefreshPausedRef = useRef(false)
@@ -114,7 +108,7 @@ function App() {
   const [workspaceDeleted, setWorkspaceDeleted] = useState(false)
   const [runtimeName, setRuntimeName] = useState<'local' | 'managed' | null>(null)
   const [displaced, setDisplaced] = useState(false)
-  const { hostRef, tokenRef, reconnectNowRef } = useTerminalConnection({
+  const { hostRef, tokenRef, reconnectNowRef, sessionRunningRef } = useTerminalConnection({
     signedIn: auth.status === 'signed-in',
     setStatus,
     setNotice,
@@ -210,7 +204,7 @@ function App() {
   async function startNewSession() {
     if (restarting || signingOut) return
     if (
-      sessionIsRunning(status) &&
+      sessionRunningRef.current &&
       !window.confirm(
         'Start a new session? This ends the current session and stops running commands. Files in /root are saved.',
       )
@@ -234,7 +228,7 @@ function App() {
   async function signOut() {
     if (restarting || signingOut) return
     if (
-      sessionIsRunning(status) &&
+      sessionRunningRef.current &&
       !window.confirm(
         'Sign out and end the current session? Running commands will stop. Files in /root are saved.',
       )

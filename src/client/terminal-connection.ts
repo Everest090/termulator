@@ -34,6 +34,10 @@ export function useTerminalConnection({
   const hostRef = useRef<HTMLDivElement>(null)
   const tokenRef = useRef<string | null>(null)
   const reconnectNowRef = useRef<(() => void) | null>(null)
+  // True from the first "ready" message until the shell ends or the session
+  // is lost. The exit-session confirms read this so they ask only for a
+  // running shell, not while it is starting or retrying its first connection.
+  const sessionRunningRef = useRef(false)
 
   useEffect(() => {
     const host = hostRef.current
@@ -109,6 +113,7 @@ export function useTerminalConnection({
       connecting = false
       if (disposed) return
       terminalEnded = true
+      sessionRunningRef.current = false
       clearReconnectTimer()
       setStatus('error')
       setNotice(message)
@@ -120,6 +125,7 @@ export function useTerminalConnection({
       const remaining = reconnectDeadline - Date.now()
       if (remaining <= 0) {
         terminalEnded = true
+        sessionRunningRef.current = false
         clearReconnectTimer()
         setStatus((current) =>
           current === 'ready' || current === 'connecting' || current === 'reconnecting'
@@ -235,6 +241,7 @@ export function useTerminalConnection({
           return
         }
         if (message.type === 'ready') {
+          sessionRunningRef.current = true
           reconnectAttempt = 0
           reconnectDeadline = 0
           clearReconnectTimer()
@@ -245,6 +252,7 @@ export function useTerminalConnection({
           terminal.focus()
         } else if (message.type === 'exit') {
           terminalEnded = true
+          sessionRunningRef.current = false
           clearReconnectTimer()
           setStatus('ended')
           if (message.workspaceError) {
@@ -258,12 +266,14 @@ export function useTerminalConnection({
           }
         } else if (message.type === 'ended') {
           terminalEnded = true
+          sessionRunningRef.current = false
           clearReconnectTimer()
           setStatus('ended')
           setNotice(message.message)
           terminal.write(`\r\n\x1b[33m[${message.message}]\x1b[0m\r\n`)
         } else if (message.type === 'error') {
           terminalEnded = true
+          sessionRunningRef.current = false
           clearReconnectTimer()
           setStatus('error')
           setNotice(message.message)
@@ -276,6 +286,7 @@ export function useTerminalConnection({
         if (terminalEnded) return
         if (event.code === 4001) {
           terminalEnded = true
+          sessionRunningRef.current = false
           clearReconnectTimer()
           setDisplaced(true)
           setStatus('ended')
@@ -296,9 +307,10 @@ export function useTerminalConnection({
       socket?.close()
       socket = null
       tokenRef.current = null
+      sessionRunningRef.current = false
       terminal.dispose()
     }
   }, [signedIn])
 
-  return { hostRef, tokenRef, reconnectNowRef }
+  return { hostRef, tokenRef, reconnectNowRef, sessionRunningRef }
 }

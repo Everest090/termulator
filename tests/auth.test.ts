@@ -68,6 +68,36 @@ async function freePort(): Promise<number> {
   return port
 }
 
+/**
+ * Holds a port open until it is released, so servers that start later cannot
+ * take it for themselves, then closes it so requests to it fail to connect.
+ */
+async function reserveClosedPort(): Promise<{ port: number; release: () => Promise<void> }> {
+  const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
+  const port = probe.port
+  if (!port) throw new Error('Could not reserve a closed port for the OAuth unreachable test')
+  let stopped = false
+  return {
+    port,
+    release: async () => {
+      if (stopped) return
+      stopped = true
+      await probe.stop(true)
+    },
+  }
+}
+
+class PortConflictError extends Error {}
+
+function hasListeningLine(output: string, port: number): boolean {
+  return output
+    .split('\n')
+    .some(
+      (line) =>
+        line.startsWith('Coding terminal server listening on ') && line.includes(`:${port} (`),
+    )
+}
+
 type EnvOverrides = Record<string, string> | ((base: string) => Record<string, string>)
 
 async function startTestServer(
@@ -79,37 +109,81 @@ async function startTestServer(
   proc: ReturnType<typeof Bun.spawn>
   auditLog?: string
 }> {
-  const port = await freePort()
-  const tempRoot = runtimeTempDir('e2e-auth-')
-  const base = `http://127.0.0.1:${port}`
-  const overrides =
-    typeof envOverrides === 'function' ? envOverrides(base) : envOverrides
-  const auditLog = options.auditLog ? join(tempRoot, 'audit.jsonl') : undefined
-  const proc = Bun.spawn([process.execPath, 'src/server/index.ts'], {
-    cwd: projectRoot,
-    env: {
-      ...process.env,
-      ...authTestEnv(),
-      ...(auditLog ? { TERMINAL_AUDIT_LOG: auditLog } : {}),
-      ...overrides,
-      PORT: String(port),
-      TERMINAL_INSTANCES_DIR: join(tempRoot, 'instances'),
-      TERMINAL_WORKSPACES_DIR: join(tempRoot, 'workspaces'),
-    },
-    stdout: 'ignore',
-    stderr: 'ignore',
-  })
-  await waitFor('server health', async () => {
+  const maxAttempts = 5
+  let lastError: Error | null = null
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const port = await freePort()
+    const tempRoot = runtimeTempDir('e2e-auth-')
+    const base = `http://127.0.0.1:${port}`
+    const overrides =
+      typeof envOverrides === 'function' ? envOverrides(base) : envOverrides
+    const auditLog = options.auditLog ? join(tempRoot, 'audit.jsonl') : undefined
+    const proc = Bun.spawn([process.execPath, 'src/server/index.ts'], {
+      cwd: projectRoot,
+      env: {
+        ...process.env,
+        ...authTestEnv(),
+        ...(auditLog ? { TERMINAL_AUDIT_LOG: auditLog } : {}),
+        ...overrides,
+        PORT: String(port),
+        TERMINAL_INSTANCES_DIR: join(tempRoot, 'instances'),
+        TERMINAL_WORKSPACES_DIR: join(tempRoot, 'workspaces'),
+      },
+      stdout: 'pipe',
+      stderr: 'ignore',
+    })
+    // The listening line is printed only after Bun.serve bound the port, so
+    // it proves this process owns the port and not another test's server.
+    let listening = false
+    const drain = (async () => {
+      const reader = proc.stdout.getReader()
+      const decoder = new TextDecoder()
+      let output = ''
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (listening) continue
+          output += decoder.decode(value, { stream: true })
+          if (hasListeningLine(output, port)) listening = true
+        }
+      } catch {}
+    })()
     try {
-      const response = await fetch(`${base}/api/health`)
-      if (!response.ok) return false
-      const data = (await response.json()) as { ok?: boolean }
-      return Boolean(data.ok)
-    } catch {
-      return false
+      await waitFor('server health', async () => {
+        if (proc.exitCode !== null) {
+          throw new PortConflictError(
+            `Test server exited with code ${proc.exitCode} before it was listening.`,
+          )
+        }
+        if (!listening) return false
+        try {
+          const response = await fetch(`${base}/api/health`, {
+            signal: AbortSignal.timeout(2_000),
+          })
+          if (!response.ok) return false
+          const data = (await response.json()) as { ok?: boolean }
+          return Boolean(data.ok)
+        } catch {
+          return false
+        }
+      })
+      if (proc.exitCode !== null) {
+        throw new PortConflictError('Test server stopped while it was starting.')
+      }
+      return { base, tempRoot, proc, ...(auditLog ? { auditLog } : {}) }
+    } catch (error) {
+      try {
+        proc.kill('SIGKILL')
+      } catch {}
+      await proc.exited.catch(() => {})
+      await drain
+      rmSync(tempRoot, { recursive: true, force: true })
+      lastError = error instanceof Error ? error : new Error(String(error))
+      if (!(error instanceof PortConflictError) || attempt === maxAttempts) throw lastError
     }
-  })
-  return { base, tempRoot, proc, ...(auditLog ? { auditLog } : {}) }
+  }
+  throw lastError ?? new Error('Could not start the test server.')
 }
 
 type SignInAuditEntry = {
@@ -1250,78 +1324,84 @@ test('GitHub OAuth failure paths redirect with documented reasons and audit them
       await stopTestServer(server.proc, server.tempRoot)
     }
 
-    // GitHub reachable for OAuth but unreachable for the emails API call.
-    const deadPort = await freePort()
-    const unreachable = await startTestServer(
-      (baseUrl) => ({
-        NODE_ENV: 'test',
-        TERMINAL_ALLOWED_EMAILS: 'alice@example.test',
-        GITHUB_OAUTH_CLIENT_ID: fake.clientId,
-        GITHUB_OAUTH_CLIENT_SECRET: fake.clientSecret,
-        TERMINAL_GITHUB_OAUTH_BASE_URL: fake.url,
-        TERMINAL_GITHUB_API_BASE_URL: `http://127.0.0.1:${deadPort}`,
-        TERMINAL_PUBLIC_URL: baseUrl,
-      }),
-      { auditLog: true },
-    )
+    // GitHub reachable for OAuth but unreachable for the emails API call,
+    // then GitHub unreachable during the token exchange API call. Hold the
+    // closed port while both servers pick their ports, so neither server can
+    // bind the port that must stay closed.
+    const closedPort = await reserveClosedPort()
+    const deadPort = closedPort.port
     try {
-      fake.setEmailsResponse(null)
-      fake.setTokenExchangeResponse(null)
-      const jar: CookieJar = new Map()
-      const flow = await startOAuthFlow(unreachable.base, jar, fake.url)
-      const callback = await finishOAuthFlow(unreachable.base, flow.callbackUrl, jar)
-      expect(callback.status).toBe(303)
-      expect(callback.headers.get('location')).toBe('/?auth_error=github-unavailable')
-      expect(jar.has('ct_user')).toBe(false)
-      expect(jar.has(OAUTH_STATE_COOKIE)).toBe(false)
-      expect(readSignInAudit(unreachable.auditLog!).map((entry) => entry.reason)).toEqual([
-        'oauth-unavailable',
-      ])
-    } finally {
-      await stopTestServer(unreachable.proc, unreachable.tempRoot)
-    }
+      const unreachable = await startTestServer(
+        (baseUrl) => ({
+          NODE_ENV: 'test',
+          TERMINAL_ALLOWED_EMAILS: 'alice@example.test',
+          GITHUB_OAUTH_CLIENT_ID: fake.clientId,
+          GITHUB_OAUTH_CLIENT_SECRET: fake.clientSecret,
+          TERMINAL_GITHUB_OAUTH_BASE_URL: fake.url,
+          TERMINAL_GITHUB_API_BASE_URL: `http://127.0.0.1:${deadPort}`,
+          TERMINAL_PUBLIC_URL: baseUrl,
+        }),
+        { auditLog: true },
+      )
+      try {
+        const unreachableOAuth = await startTestServer(
+          (baseUrl) => ({
+            NODE_ENV: 'test',
+            TERMINAL_ALLOWED_EMAILS: 'alice@example.test',
+            GITHUB_OAUTH_CLIENT_ID: fake.clientId,
+            GITHUB_OAUTH_CLIENT_SECRET: fake.clientSecret,
+            TERMINAL_GITHUB_OAUTH_BASE_URL: `http://127.0.0.1:${deadPort}`,
+            TERMINAL_GITHUB_API_BASE_URL: fake.url,
+            TERMINAL_PUBLIC_URL: baseUrl,
+          }),
+          { auditLog: true },
+        )
+        try {
+          await closedPort.release()
+          fake.setEmailsResponse(null)
+          fake.setTokenExchangeResponse(null)
+          const jar: CookieJar = new Map()
+          const flow = await startOAuthFlow(unreachable.base, jar, fake.url)
+          const callback = await finishOAuthFlow(unreachable.base, flow.callbackUrl, jar)
+          expect(callback.status).toBe(303)
+          expect(callback.headers.get('location')).toBe('/?auth_error=github-unavailable')
+          expect(jar.has('ct_user')).toBe(false)
+          expect(jar.has(OAUTH_STATE_COOKIE)).toBe(false)
+          expect(readSignInAudit(unreachable.auditLog!).map((entry) => entry.reason)).toEqual([
+            'oauth-unavailable',
+          ])
 
-    // GitHub unreachable during the token exchange API call.
-    fake.setEmailsResponse(null)
-    fake.setTokenExchangeResponse(null)
-    const unreachableOAuth = await startTestServer(
-      (baseUrl) => ({
-        NODE_ENV: 'test',
-        TERMINAL_ALLOWED_EMAILS: 'alice@example.test',
-        GITHUB_OAUTH_CLIENT_ID: fake.clientId,
-        GITHUB_OAUTH_CLIENT_SECRET: fake.clientSecret,
-        TERMINAL_GITHUB_OAUTH_BASE_URL: `http://127.0.0.1:${deadPort}`,
-        TERMINAL_GITHUB_API_BASE_URL: fake.url,
-        TERMINAL_PUBLIC_URL: baseUrl,
-      }),
-      { auditLog: true },
-    )
-    try {
-      const jar: CookieJar = new Map()
-      const start = await fetch(`${unreachableOAuth.base}/api/auth/github/start`, {
-        redirect: 'manual',
-      })
-      absorbCookies(start, jar)
-      expect(start.status).toBe(302)
-      expect(start.headers.get('location')).toStartWith(
-        `http://127.0.0.1:${deadPort}/login/oauth/authorize?`,
-      )
-      const state = jar.get(OAUTH_STATE_COOKIE)
-      expect(state).toBeTruthy()
-      const callback = await finishOAuthFlow(
-        unreachableOAuth.base,
-        `${unreachableOAuth.base}/api/auth/github/callback?code=offline&state=${encodeURIComponent(state!)}`,
-        jar,
-      )
-      expect(callback.status).toBe(303)
-      expect(callback.headers.get('location')).toBe('/?auth_error=github-unavailable')
-      expect(jar.has('ct_user')).toBe(false)
-      expect(jar.has(OAUTH_STATE_COOKIE)).toBe(false)
-      expect(readSignInAudit(unreachableOAuth.auditLog!).map((entry) => entry.reason)).toEqual([
-        'oauth-unavailable',
-      ])
+          const oauthJar: CookieJar = new Map()
+          const start = await fetch(`${unreachableOAuth.base}/api/auth/github/start`, {
+            redirect: 'manual',
+          })
+          absorbCookies(start, oauthJar)
+          expect(start.status).toBe(302)
+          expect(start.headers.get('location')).toStartWith(
+            `http://127.0.0.1:${deadPort}/login/oauth/authorize?`,
+          )
+          const state = oauthJar.get(OAUTH_STATE_COOKIE)
+          expect(state).toBeTruthy()
+          const oauthCallback = await finishOAuthFlow(
+            unreachableOAuth.base,
+            `${unreachableOAuth.base}/api/auth/github/callback?code=offline&state=${encodeURIComponent(state!)}`,
+            oauthJar,
+          )
+          expect(oauthCallback.status).toBe(303)
+          expect(oauthCallback.headers.get('location')).toBe('/?auth_error=github-unavailable')
+          expect(oauthJar.has('ct_user')).toBe(false)
+          expect(oauthJar.has(OAUTH_STATE_COOKIE)).toBe(false)
+          expect(
+            readSignInAudit(unreachableOAuth.auditLog!).map((entry) => entry.reason),
+          ).toEqual(['oauth-unavailable'])
+        } finally {
+          await stopTestServer(unreachableOAuth.proc, unreachableOAuth.tempRoot)
+        }
+      } finally {
+        await stopTestServer(unreachable.proc, unreachable.tempRoot)
+      }
     } finally {
-      await stopTestServer(unreachableOAuth.proc, unreachableOAuth.tempRoot)
+      await closedPort.release()
     }
   } finally {
     await fake.stop()

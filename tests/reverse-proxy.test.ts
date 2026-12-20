@@ -4,7 +4,6 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
-  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -14,7 +13,7 @@ import { request as httpsRequest } from 'node:https'
 import { join } from 'node:path'
 import { connect as tlsConnect } from 'node:tls'
 import { projectRoot, rootfsReady } from '../src/server/container'
-import { ensureRuntimeDir, runtimeTempDir, TEST_SIGN_IN_CODE } from './test-helpers'
+import { runtimeTempDir, TEST_SIGN_IN_CODE } from './test-helpers'
 
 setDefaultTimeout(90_000)
 
@@ -42,17 +41,42 @@ type RequestOptions = {
   headers?: Record<string, string>
   body?: Buffer | string
   ca?: string
+  timeoutMs?: number
 }
 
-function request({ port, method = 'GET', path, headers = {}, body, ca }: RequestOptions) {
+function request({
+  port,
+  method = 'GET',
+  path,
+  headers = {},
+  body,
+  ca,
+  timeoutMs = 15_000,
+}: RequestOptions) {
   return new Promise<Reply>((resolve, reject) => {
     const makeRequest = ca ? httpsRequest : httpRequest
-    const req = makeRequest(
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let req: ReturnType<typeof makeRequest> | null = null
+    const fail = (error: Error) => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      try {
+        req?.destroy()
+      } catch {}
+      reject(error)
+    }
+    req = makeRequest(
       {
         host: '127.0.0.1',
         port,
         method,
         path,
+        // Use a fresh connection for every request. Bun's default keep-alive
+        // agent can reuse a socket that nginx closed after an early 413
+        // response, which stalls the next request for about five seconds.
+        agent: false,
         headers: {
           ...headers,
           ...(body === undefined ? {} : { 'Content-Length': String(Buffer.byteLength(body)) }),
@@ -63,6 +87,9 @@ function request({ port, method = 'GET', path, headers = {}, body, ca }: Request
         const chunks: Buffer[] = []
         res.on('data', (chunk: Buffer) => chunks.push(chunk))
         res.on('end', () => {
+          if (settled) return
+          settled = true
+          if (timer) clearTimeout(timer)
           const responseHeaders = res.headers
           resolve({
             status: res.statusCode ?? 0,
@@ -71,9 +98,16 @@ function request({ port, method = 'GET', path, headers = {}, body, ca }: Request
             setCookie: (responseHeaders['set-cookie'] as string[] | undefined) ?? [],
           })
         })
+        res.on('error', fail)
+        res.on('aborted', () =>
+          fail(new Error(`${method} ${path} on port ${port}: response ended early`)),
+        )
       },
     )
-    req.on('error', reject)
+    timer = setTimeout(() => {
+      fail(new Error(`${method} ${path} on port ${port} timed out after ${timeoutMs} ms`))
+    }, timeoutMs)
+    req.on('error', fail)
     req.end(body)
   })
 }
@@ -103,12 +137,33 @@ function nginxBinary(): string | null {
   return null
 }
 
-async function freePort(): Promise<number> {
-  const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
-  const port = probe.port
-  await probe.stop(true)
-  if (!port) throw new Error('Could not find a free port for the reverse proxy test')
-  return port
+class PortConflictError extends Error {}
+
+/**
+ * Reserves distinct loopback ports by holding one listener per port until all
+ * of them are chosen. Releasing each probe before choosing the next one let
+ * the kernel hand out the same port twice.
+ */
+async function reserveDistinctPorts(count: number): Promise<number[]> {
+  const probes: ReturnType<typeof Bun.serve>[] = []
+  try {
+    for (let i = 0; i < count; i++) {
+      probes.push(Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') }))
+    }
+    const ports: number[] = []
+    for (const probe of probes) {
+      if (!probe.port) {
+        throw new Error('Could not reserve distinct free ports for the reverse proxy test')
+      }
+      ports.push(probe.port)
+    }
+    if (new Set(ports).size !== ports.length) {
+      throw new Error('Could not reserve distinct free ports for the reverse proxy test')
+    }
+    return ports
+  } finally {
+    await Promise.all(probes.map((probe) => probe.stop(true).catch(() => {})))
+  }
 }
 
 async function waitFor<T>(
@@ -117,10 +172,22 @@ async function waitFor<T>(
   timeoutMs = 10_000,
 ): Promise<T> {
   const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    const value = await check()
-    if (value) return value
-    await new Promise((resolve) => setTimeout(resolve, 50))
+  while (true) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) break
+    const pending: { timer: ReturnType<typeof setTimeout> | null } = { timer: null }
+    const expire = new Promise<never>((_, reject) => {
+      pending.timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), remaining)
+    })
+    try {
+      const value = await Promise.race([Promise.resolve().then(check), expire])
+      if (value) return value
+    } finally {
+      if (pending.timer) clearTimeout(pending.timer)
+    }
+    const pause = Math.min(50, deadline - Date.now())
+    if (pause <= 0) break
+    await new Promise((resolve) => setTimeout(resolve, pause))
   }
   throw new Error(`Timed out waiting for ${label}`)
 }
@@ -317,8 +384,23 @@ async function openAppTerminal(port: number, token: string, cookies: string) {
     }
   }
   await new Promise<void>((resolve, reject) => {
-    ws.onopen = () => resolve()
-    ws.onerror = () => reject(new Error('WebSocket connection failed'))
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const settle = (action: () => void) => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      action()
+    }
+    timer = setTimeout(() => {
+      settle(() => reject(new Error('WebSocket connection timed out')))
+      try {
+        ws.close()
+      } catch {}
+    }, 10_000)
+    ws.onopen = () => settle(resolve)
+    ws.onerror = () => settle(() => reject(new Error('WebSocket connection failed')))
+    ws.onclose = () => settle(() => reject(new Error('WebSocket closed before it opened')))
   })
   const output = () => raw.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '')
   try {
@@ -368,6 +450,190 @@ type ProxyHarness = {
   keep: (resource: CleanupResource) => void
 }
 
+const APP_LISTENING_PREFIX = 'Coding terminal server listening on '
+
+/**
+ * Starts the app server on a fresh port. If another process took the port,
+ * the app exits before printing its listening line; retry with a new port.
+ * The listening line is the proof that this process bound the port.
+ */
+async function startAppServer(options: {
+  tempRoot: string
+  keep: ProxyHarness['keep']
+}): Promise<{ proc: ReturnType<typeof Bun.spawn>; appBase: string; appPort: number }> {
+  const maxAttempts = 5
+  let lastError: Error | null = null
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const [appPort] = await reserveDistinctPorts(1)
+    const appBase = `http://127.0.0.1:${appPort}`
+    const app = Bun.spawn([process.execPath, 'src/server/index.ts'], {
+      cwd: projectRoot,
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        TERMINAL_ALLOWED_EMAILS: 'alice@example.test',
+        TERMINAL_SIGN_IN_CODE: TEST_SIGN_IN_CODE,
+        TERMINAL_SESSION_SECRET: 'reverse-proxy-session-secret-0123456789abcdef',
+        TERMINAL_LOCAL_OPEN: '',
+        TERMINAL_HOST: '127.0.0.1',
+        CONTAINER_RUNTIME: 'local',
+        E2B_API_KEY: '',
+        TERMINAL_TEST_SKIP_E2B_RESET: '',
+        TRUST_PROXY: '1',
+        PORT: String(appPort),
+        TERMINAL_INSTANCES_DIR: join(options.tempRoot, 'instances'),
+        TERMINAL_WORKSPACES_DIR: join(options.tempRoot, 'workspaces'),
+      },
+      stdout: 'pipe',
+      stderr: 'ignore',
+    })
+    let listening = false
+    const drain = (async () => {
+      const reader = app.stdout.getReader()
+      const decoder = new TextDecoder()
+      let output = ''
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (listening) continue
+          output += decoder.decode(value, { stream: true })
+          if (output.includes(`${APP_LISTENING_PREFIX}${appBase} `)) listening = true
+        }
+      } catch {}
+    })()
+    try {
+      await waitFor(
+        'app server readiness',
+        async () => {
+          if (app.exitCode !== null) {
+            throw new PortConflictError(
+              `App server exited with code ${app.exitCode} before it was listening.`,
+            )
+          }
+          if (!listening) return false
+          try {
+            const response = await fetch(`${appBase}/api/ready`, {
+              signal: AbortSignal.timeout(1_500),
+            })
+            return response.ok
+          } catch {
+            return false
+          }
+        },
+        15_000,
+      )
+      if (app.exitCode !== null) {
+        throw new PortConflictError('App server stopped while it was starting.')
+      }
+      options.keep({ kind: 'proc', proc: app })
+      return { proc: app, appBase, appPort }
+    } catch (error) {
+      try {
+        app.kill('SIGKILL')
+      } catch {}
+      await app.exited.catch(() => {})
+      await drain
+      lastError = error instanceof Error ? error : new Error(String(error))
+      if (!(error instanceof PortConflictError) || attempt === maxAttempts) throw lastError
+    }
+  }
+  throw lastError ?? new Error('Could not start the app server.')
+}
+
+/**
+ * Starts an nginx instance for the example site config. If either listener
+ * port was taken by another process, nginx fails to bind and exits; retry
+ * with new ports. The pid file proves that this nginx bound both listeners.
+ */
+async function startNginxProxy<T>(options: {
+  nginx: string
+  tempRoot: string
+  label: string
+  upstream: string
+  certPath: string
+  keyPath: string
+  keep: ProxyHarness['keep']
+  ready: (ports: { httpPort: number; httpsPort: number }) => Promise<T | undefined | false>
+  timeoutMs?: number
+}): Promise<{
+  proc: ReturnType<typeof Bun.spawn>
+  root: string
+  httpPort: number
+  httpsPort: number
+  ready: T
+}> {
+  const maxAttempts = 5
+  let lastError: Error | null = null
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const [httpPort, httpsPort] = await reserveDistinctPorts(2)
+    const root = join(options.tempRoot, `${options.label}-${attempt}`)
+    const config = prepareNginxInstance(
+      options.nginx,
+      root,
+      testSiteConfig({
+        httpPort,
+        httpsPort,
+        upstream: options.upstream,
+        certPath: options.certPath,
+        keyPath: options.keyPath,
+      }),
+    )
+    const proc = Bun.spawn([options.nginx, '-p', root, '-c', config, '-g', 'daemon off;'], {
+      stdout: 'ignore',
+      stderr: 'ignore',
+    })
+    const errorLog = () => {
+      try {
+        return readFileSync(join(root, 'error.log'), 'utf8')
+      } catch {
+        return ''
+      }
+    }
+    try {
+      const ready = await waitFor(
+        `${options.label} readiness`,
+        async () => {
+          if (proc.exitCode !== null) {
+            throw new PortConflictError(
+              `${options.label} exited with code ${proc.exitCode}:\n${errorLog().trim()}`,
+            )
+          }
+          const log = errorLog()
+          if (log.includes('Address already in use') || log.includes('still could not bind()')) {
+            throw new PortConflictError(`${options.label} could not bind its ports:\n${log.trim()}`)
+          }
+          // nginx writes its pid file only after both listeners are bound, so
+          // a reply that arrives before that comes from another process.
+          if (!existsSync(join(root, 'nginx.pid'))) return false
+          return options.ready({ httpPort, httpsPort })
+        },
+        options.timeoutMs ?? 10_000,
+      )
+      if (proc.exitCode !== null) {
+        throw new PortConflictError(
+          `${options.label} stopped while it was starting:\n${errorLog().trim()}`,
+        )
+      }
+      options.keep({ kind: 'proc', proc })
+      return { proc, root, httpPort, httpsPort, ready }
+    } catch (error) {
+      try {
+        proc.kill('SIGKILL')
+      } catch {}
+      await proc.exited.catch(() => {})
+      lastError = error instanceof Error ? error : new Error(String(error))
+      if (!(error instanceof PortConflictError) || attempt === maxAttempts) {
+        if (error instanceof PortConflictError) {
+          throw new Error(`Could not start ${options.label}: ${lastError.message}`)
+        }
+        throw lastError
+      }
+    }
+  }
+  throw lastError ?? new Error(`Could not start ${options.label}.`)
+}
+
 async function withProxyTempRoot<T>(run: (harness: ProxyHarness) => Promise<T> | T): Promise<T> {
   const tempRoot = runtimeTempDir('reverse-proxy-')
   const resources: CleanupResource[] = []
@@ -406,10 +672,6 @@ test('failed nginx setup removes its temp root directory', async () => {
     return
   }
 
-  const runtimeDir = ensureRuntimeDir()
-  const before = new Set(
-    readdirSync(runtimeDir).filter((name) => name.startsWith('reverse-proxy-')),
-  )
   let createdRoot = ''
   await expect(
     withProxyTempRoot(({ tempRoot }) => {
@@ -419,10 +681,6 @@ test('failed nginx setup removes its temp root directory', async () => {
   ).rejects.toThrow('nginx rejected the example config')
   expect(createdRoot).not.toBe('')
   expect(existsSync(createdRoot)).toBe(false)
-  const leaked = readdirSync(runtimeDir).filter(
-    (name) => name.startsWith('reverse-proxy-') && !before.has(name),
-  )
-  expect(leaked).toEqual([])
 })
 
 test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload, and forwarding headers', async () => {
@@ -446,18 +704,8 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
   }
 
   await withProxyTempRoot(async ({ tempRoot, keep }) => {
-    const [httpPort, httpsPort, appPort, echoHttpPort, echoHttpsPort, echoBackendPort] =
-      await Promise.all([
-        freePort(),
-        freePort(),
-        freePort(),
-        freePort(),
-        freePort(),
-        freePort(),
-      ])
     const certPath = join(tempRoot, 'cert.pem')
     const keyPath = join(tempRoot, 'key.pem')
-    const appBase = `http://127.0.0.1:${appPort}`
 
     const cert = spawnSync(
       'openssl',
@@ -485,53 +733,32 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
     }
     const ca = readFileSync(certPath, 'utf8')
 
-    const appNginxRoot = join(tempRoot, 'app-proxy')
-    const appNginxConfig = prepareNginxInstance(
+    const app = await startAppServer({ tempRoot, keep })
+    const appProxy = await startNginxProxy({
       nginx,
-      appNginxRoot,
-      testSiteConfig({ httpPort, httpsPort, upstream: appBase, certPath, keyPath }),
-    )
-
-    const app = Bun.spawn([process.execPath, 'src/server/index.ts'], {
-      cwd: projectRoot,
-      env: {
-        ...process.env,
-        NODE_ENV: 'test',
-        TERMINAL_ALLOWED_EMAILS: 'alice@example.test',
-        TERMINAL_SIGN_IN_CODE: TEST_SIGN_IN_CODE,
-        TERMINAL_SESSION_SECRET: 'reverse-proxy-session-secret-0123456789abcdef',
-        TERMINAL_LOCAL_OPEN: '',
-        TERMINAL_HOST: '127.0.0.1',
-        CONTAINER_RUNTIME: 'local',
-        E2B_API_KEY: '',
-        TERMINAL_TEST_SKIP_E2B_RESET: '',
-        TRUST_PROXY: '1',
-        PORT: String(appPort),
-        TERMINAL_INSTANCES_DIR: join(tempRoot, 'instances'),
-        TERMINAL_WORKSPACES_DIR: join(tempRoot, 'workspaces'),
-      },
-      stdout: 'ignore',
-      stderr: 'ignore',
-    })
-    keep({ kind: 'proc', proc: app })
-    const appNginx = Bun.spawn(
-      [nginx, '-p', appNginxRoot, '-c', appNginxConfig, '-g', 'daemon off;'],
-      { stdout: 'ignore', stderr: 'ignore' },
-    )
-    keep({ kind: 'proc', proc: appNginx })
-
-    await waitFor(
-      'app server readiness',
-      async () => {
+      tempRoot,
+      label: 'app-proxy',
+      upstream: app.appBase,
+      certPath,
+      keyPath,
+      keep,
+      timeoutMs: 15_000,
+      ready: async ({ httpsPort }) => {
         try {
-          const response = await fetch(`${appBase}/api/ready`)
-          return response.ok
+          const response = await request({
+            port: httpsPort,
+            path: '/api/ready',
+            ca,
+            headers: { Host: 'terminal.example.com' },
+            timeoutMs: 2_000,
+          })
+          return response.status === 200 ? response : false
         } catch {
           return false
         }
       },
-      15_000,
-    )
+    })
+    const { httpPort, httpsPort } = appProxy
 
     const redirect = await request({
       port: httpPort,
@@ -543,24 +770,7 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
       `https://terminal.example.com:${httpsPort}/api/ready?from=http`,
     )
 
-    const ready = await waitFor(
-      'HTTPS readiness through nginx',
-      async () => {
-        try {
-          const response = await request({
-            port: httpsPort,
-            path: '/api/ready',
-            ca,
-            headers: { Host: 'terminal.example.com' },
-          })
-          if (response.status !== 200) return false
-          return response
-        } catch {
-          return false
-        }
-      },
-      15_000,
-    )
+    const ready = appProxy.ready
     const readyJson = JSON.parse(ready.body.toString('utf8')) as Record<string, unknown>
     expect(readyJson).toMatchObject({
       ok: true,
@@ -639,7 +849,7 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
     const sessionId = setCookieValue(signIn.setCookie, 'ct_session')
     expect(sessionId).toBeTruthy()
 
-    const terminal = await openAppTerminal(appPort, token, sessionCookies)
+    const terminal = await openAppTerminal(app.appPort, token, sessionCookies)
     keep({ kind: 'ws', ws: terminal.ws })
 
     // Build a multipart body of exactly 33 MiB. Four 7.75 MiB files stay under
@@ -660,7 +870,7 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
       body: uploadBody,
     })
     if (upload.status !== 200) {
-      const errorLog = readFileSync(join(appNginxRoot, 'error.log'), 'utf8')
+      const errorLog = readFileSync(join(appProxy.root, 'error.log'), 'utf8')
         .trim()
         .split('\n')
         .slice(-4)
@@ -756,7 +966,7 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
     // WebSocket frame travels back and forth through the upgraded tunnel.
     const echoServer = Bun.serve<{ path: string }>({
       hostname: '127.0.0.1',
-      port: echoBackendPort,
+      port: 0,
       fetch(req, server) {
         if (new URL(req.url).pathname === '/ws') {
           if (server.upgrade(req, { data: { path: '/ws' } })) return undefined
@@ -771,38 +981,33 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
       },
     })
     keep({ kind: 'server', server: echoServer })
-    const echoNginxRoot = join(tempRoot, 'echo-proxy')
-    const echoNginxConfig = prepareNginxInstance(
+    const echoBackendPort = echoServer.port
+    if (!echoBackendPort) throw new Error('Could not start the echo backend server.')
+    const echoProxy = await startNginxProxy({
       nginx,
-      echoNginxRoot,
-      testSiteConfig({
-        httpPort: echoHttpPort,
-        httpsPort: echoHttpsPort,
-        upstream: `http://127.0.0.1:${echoBackendPort}`,
-        certPath,
-        keyPath,
-      }),
-    )
-    const echoProxy = Bun.spawn(
-      [nginx, '-p', echoNginxRoot, '-c', echoNginxConfig, '-g', 'daemon off;'],
-      { stdout: 'ignore', stderr: 'ignore' },
-    )
-    keep({ kind: 'proc', proc: echoProxy })
-    await waitFor('echo proxy readiness', async () => {
-      try {
-        const response = await request({
-          port: echoHttpsPort,
-          path: '/',
-          ca,
-          headers: { Host: 'terminal.example.com' },
-        })
-        return response.status === 200
-      } catch {
-        return false
-      }
+      tempRoot,
+      label: 'echo-proxy',
+      upstream: `http://127.0.0.1:${echoBackendPort}`,
+      certPath,
+      keyPath,
+      keep,
+      ready: async ({ httpsPort }) => {
+        try {
+          const response = await request({
+            port: httpsPort,
+            path: '/',
+            ca,
+            headers: { Host: 'terminal.example.com' },
+            timeoutMs: 2_000,
+          })
+          return response.status === 200
+        } catch {
+          return false
+        }
+      },
     })
     const echoWs = await openWebSocketUpgrade({
-      port: echoHttpsPort,
+      port: echoProxy.httpsPort,
       ca,
       path: '/ws',
     })

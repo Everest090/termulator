@@ -13,7 +13,7 @@ import { request as httpsRequest } from 'node:https'
 import { join } from 'node:path'
 import { connect as tlsConnect } from 'node:tls'
 import { projectRoot, rootfsReady } from '../src/server/container'
-import { runtimeTempDir, TEST_SIGN_IN_CODE } from './test-helpers'
+import { runtimeTempDir, sleep, TEST_SIGN_IN_CODE } from './test-helpers'
 
 setDefaultTimeout(90_000)
 
@@ -84,8 +84,6 @@ function listDir(path: string): string {
   }
 }
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
-
 /** Runs a helper command without blocking the test process, with a hard timeout. */
 async function runCommand(
   command: string,
@@ -125,78 +123,27 @@ async function runCommand(
       proc.kill('SIGKILL')
     } catch {}
   }, timeoutMs)
-  const exitCode = await proc.exited
-  clearTimeout(timer)
+  let exitCode: number | null = null
+  try {
+    exitCode = await proc.exited
+  } catch {
+    exitCode = proc.exitCode
+  } finally {
+    clearTimeout(timer)
+  }
   await Promise.race([pumps, sleep(2_000)])
   return { exitCode, stdout: stdout.trim(), stderr: stderr.trim(), timedOut }
 }
 
 async function waitExit(proc: ReturnType<typeof Bun.spawn>, timeoutMs = 5_000): Promise<void> {
-  await Promise.race([proc.exited.catch(() => {}), sleep(timeoutMs)])
-}
-
-type TrackedProcess = { label: string; proc: ReturnType<typeof Bun.spawn> }
-const trackedProcesses: TrackedProcess[] = []
-const stepWatch = { label: 'idle', since: Date.now() }
-const activeDiagnostics: {
-  tempRoot?: string
-  home?: string
-  terminal?: { ws: WebSocket; controls: unknown[]; output: () => string }
-  appLogs?: () => string
-} = {}
-
-function markStep(label: string): void {
-  stepWatch.label = label
-  stepWatch.since = Date.now()
-}
-
-function readProcState(pid: number | undefined): string {
-  if (!pid) return 'no pid'
-  try {
-    const status = readFileSync(`/proc/${pid}/status`, 'utf8')
-    return status.match(/^State:\s*(.+)$/m)?.[1]?.trim() ?? 'unknown'
-  } catch {
-    return 'gone'
-  }
-}
-
-/** Dumps what the test is waiting for and the state of every helper process. */
-function collectDiagnostics(): string {
-  const lines: string[] = []
-  try {
-    lines.push(`stuck step: ${stepWatch.label} for ${Date.now() - stepWatch.since} ms`)
-    for (const { label, proc } of trackedProcesses) {
-      lines.push(
-        `process ${label}: pid=${proc.pid} exitCode=${proc.exitCode} state=${readProcState(proc.pid)}`,
-      )
-    }
-    const { tempRoot, home, terminal, appLogs } = activeDiagnostics
-    if (appLogs) lines.push(appLogs())
-    if (terminal) {
-      lines.push(
-        `terminal ws state: ${terminal.ws.readyState} controls: ${JSON.stringify(terminal.controls)}`,
-      )
-      lines.push(`terminal output:\n${tailText(terminal.output(), 2500) || '<empty>'}`)
-    }
-    if (home) lines.push(`home: ${listDir(home)}`)
-    if (tempRoot) {
-      lines.push(`tempRoot: ${listDir(tempRoot)}`)
+  await Promise.race([
+    (async () => {
       try {
-        for (const name of readdirSync(tempRoot)) {
-          if (!name.includes('-proxy-')) continue
-          const root = join(tempRoot, name)
-          lines.push(
-            `proxy ${name}: pid=${readNginxPid(root) || '<none>'} pidRaw=${readTextFile(join(root, 'nginx.pid'), 60) || '<empty>'}`,
-          )
-          lines.push(`  error.log: ${readTextFile(join(root, 'error.log'), 1500) || '<empty>'}`)
-          lines.push(`  access.log: ${readTextFile(join(root, 'access.log'), 800) || '<empty>'}`)
-        }
+        await proc.exited
       } catch {}
-    }
-  } catch (error) {
-    lines.push(`diagnostics failed: ${error instanceof Error ? error.message : String(error)}`)
-  }
-  return lines.join('\n')
+    })(),
+    sleep(timeoutMs),
+  ])
 }
 
 function request({
@@ -604,10 +551,21 @@ async function stopProcess(proc: ReturnType<typeof Bun.spawn>): Promise<void> {
   try {
     proc.kill('SIGTERM')
   } catch {}
+  let timer: ReturnType<typeof setTimeout> | null = null
   const exited = await Promise.race([
-    proc.exited.then(() => true),
-    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 8_000)),
+    (async () => {
+      try {
+        await proc.exited
+        return true
+      } catch {
+        return proc.exitCode !== null
+      }
+    })(),
+    new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), 8_000)
+    }),
   ])
+  if (timer) clearTimeout(timer)
   if (!exited) {
     try {
       proc.kill('SIGKILL')
@@ -648,7 +606,6 @@ async function startAppServer(options: {
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const [appPort] = await reserveDistinctPorts(1)
     const appBase = `http://127.0.0.1:${appPort}`
-    markStep(`start app attempt ${attempt}`)
     const app = Bun.spawn([process.execPath, 'src/server/index.ts'], {
       cwd: projectRoot,
       env: {
@@ -670,7 +627,6 @@ async function startAppServer(options: {
       stdout: 'pipe',
       stderr: 'pipe',
     })
-    trackedProcesses.push({ label: `app#${attempt}`, proc: app })
     let listening = false
     let appOutput = ''
     let appErrors = ''
@@ -699,7 +655,6 @@ async function startAppServer(options: {
     })
     const logs = () =>
       `app exit code: ${app.exitCode}\napp stdout:\n${appOutput || '<empty>'}\napp stderr:\n${appErrors || '<empty>'}`
-    activeDiagnostics.appLogs = logs
     try {
       await waitFor(
         'app server readiness',
@@ -768,7 +723,6 @@ async function startNginxProxy<T>(options: {
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const [httpPort, httpsPort] = await reserveDistinctPorts(2)
     const root = join(options.tempRoot, `${options.label}-${attempt}`)
-    markStep(`${options.label} config test attempt ${attempt}`)
     const config = await prepareNginxInstance(
       options.nginx,
       root,
@@ -780,12 +734,10 @@ async function startNginxProxy<T>(options: {
         keyPath: options.keyPath,
       }),
     )
-    markStep(`${options.label} readiness attempt ${attempt}`)
     const proc = Bun.spawn([options.nginx, '-p', root, '-c', config, '-g', 'daemon off;'], {
       stdout: 'ignore',
       stderr: 'ignore',
     })
-    trackedProcesses.push({ label: `${options.label}#${attempt}`, proc })
     const errorLog = () => {
       try {
         return readFileSync(join(root, 'error.log'), 'utf8')
@@ -849,20 +801,7 @@ async function startNginxProxy<T>(options: {
 
 async function withProxyTempRoot<T>(run: (harness: ProxyHarness) => Promise<T> | T): Promise<T> {
   const tempRoot = runtimeTempDir('reverse-proxy-')
-  markStep('setup')
   const resources: CleanupResource[] = []
-  trackedProcesses.length = 0
-  activeDiagnostics.tempRoot = tempRoot
-  activeDiagnostics.home = undefined
-  activeDiagnostics.terminal = undefined
-  activeDiagnostics.appLogs = undefined
-  // A test timeout hides where the test was waiting. Print the current step
-  // and helper state while a wait is stuck, so the CI log shows the cause.
-  const watchdog = setInterval(() => {
-    if (Date.now() - stepWatch.since < 20_000) return
-    console.error(`[reverse-proxy-test] still running\n${collectDiagnostics()}`)
-  }, 10_000)
-  watchdog.unref?.()
   try {
     return await run({
       tempRoot,
@@ -871,7 +810,6 @@ async function withProxyTempRoot<T>(run: (harness: ProxyHarness) => Promise<T> |
       },
     })
   } finally {
-    clearInterval(watchdog)
     try {
       const procs: ReturnType<typeof Bun.spawn>[] = []
       for (const resource of resources) {
@@ -885,14 +823,7 @@ async function withProxyTempRoot<T>(run: (harness: ProxyHarness) => Promise<T> |
       }
       await Promise.all(procs.map((proc) => stopProcess(proc)))
     } finally {
-      try {
-        rmSync(tempRoot, { recursive: true, force: true })
-      } finally {
-        activeDiagnostics.tempRoot = undefined
-        activeDiagnostics.home = undefined
-        activeDiagnostics.terminal = undefined
-        activeDiagnostics.appLogs = undefined
-      }
+      rmSync(tempRoot, { recursive: true, force: true })
     }
   }
 }
@@ -928,7 +859,6 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
     return
   }
 
-  markStep('nginx version')
   const nginxVersion = await runCommand(nginx, ['-v'], 10_000)
   if (nginxVersion.timedOut || nginxVersion.exitCode !== 0) {
     throw new Error(`Could not run nginx: ${nginxVersion.stderr || nginxVersion.stdout}`)
@@ -943,7 +873,6 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
     const certPath = join(tempRoot, 'cert.pem')
     const keyPath = join(tempRoot, 'key.pem')
 
-    markStep('create TLS certificate')
     const cert = await runCommand(
       'openssl',
       [
@@ -1090,15 +1019,12 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
     const sessionId = setCookieValue(signIn.setCookie, 'ct_session')
     expect(sessionId).toBeTruthy()
 
-    markStep('open app terminal')
     const terminal = await openAppTerminal(app.appPort, token, sessionCookies)
     keep({ kind: 'ws', ws: terminal.ws })
-    activeDiagnostics.terminal = { ws: terminal.ws, controls: terminal.controls, output: terminal.output }
 
     // Build a multipart body of exactly 33 MiB. Four 7.75 MiB files stay under
     // the 10 MiB file limit and 32 MiB workspace limit. A non-file padding field
     // brings the request body to exactly 33 MiB, the proxy and app limit.
-    markStep('upload 33 MiB')
     const { body: uploadBody, boundary } = buildLargeUploadBody()
     const upload = await request({
       port: httpsPort,
@@ -1130,7 +1056,6 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
     })
 
     const home = join(tempRoot, 'instances', sessionId!, 'rootfs', 'root')
-    activeDiagnostics.home = home
     for (const name of UPLOAD_FILE_NAMES) {
       expect(existsSync(join(home, name))).toBe(true)
       expect(lstatSync(join(home, name)).size).toBe(UPLOAD_FILE_BYTES)
@@ -1161,7 +1086,6 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
     expect(usageJson.bytes).toBeGreaterThanOrEqual(UPLOAD_FILE_BYTES * UPLOAD_FILE_NAMES.length)
     expect(usageJson.bytes).toBeLessThan(32 * 1024 * 1024)
 
-    markStep('shell verify uploaded files')
     const tag = Math.random().toString(36).slice(2, 8)
     terminal.ws.send(
       JSON.stringify({
@@ -1185,7 +1109,6 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
 
     // One byte over 33 MiB must be rejected by nginx with HTTP 413 before it
     // reaches the real upload endpoint.
-    markStep('oversized upload')
     const oversizedBody = Buffer.alloc(UPLOAD_BODY_BYTES + 1, 0x62)
     const oversized = await request({
       port: httpsPort,
@@ -1204,7 +1127,6 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
     expect(String(oversized.headers['content-type'])).toContain('text/html')
 
     // WebSocket upgrade through nginx with a real session token.
-    markStep('websocket upgrade via nginx')
     const upgrade = await openWebSocketUpgrade({
       port: httpsPort,
       ca,
@@ -1220,7 +1142,6 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
 
     // Echo backend and a second instance of the same example config prove a
     // WebSocket frame travels back and forth through the upgraded tunnel.
-    markStep('echo backend')
     const echoServer = Bun.serve<{ path: string }>({
       hostname: '127.0.0.1',
       port: 0,
@@ -1267,7 +1188,6 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
         }
       },
     })
-    markStep('echo websocket upgrade')
     const echoWs = await openWebSocketUpgrade({
       port: echoProxy.httpsPort,
       ca,
@@ -1283,7 +1203,6 @@ test('nginx reverse proxy example serves HTTPS, WebSockets, a real 33 MiB upload
         mask,
         masked,
       ])
-      markStep('echo frame exchange')
       const received = await new Promise<Buffer>((resolve, reject) => {
         let buffer = Buffer.alloc(0)
         const timer = setTimeout(() => reject(new Error('WebSocket echo timed out')), 10_000)

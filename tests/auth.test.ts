@@ -33,14 +33,13 @@ import {
   cookieHeader,
   runtimeTempDir,
   signIn,
+  sleep,
   TEST_SIGN_IN_CODE,
   TEST_SESSION_SECRET,
   type CookieJar,
 } from './test-helpers'
 
 setDefaultTimeout(30_000)
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
 async function waitFor<T>(
   label: string,
@@ -176,8 +175,15 @@ async function startTestServer(
       try {
         proc.kill('SIGKILL')
       } catch {}
-      await proc.exited.catch(() => {})
-      await drain
+      await Promise.race([
+        (async () => {
+          try {
+            await proc.exited
+          } catch {}
+        })(),
+        sleep(5_000),
+      ])
+      await Promise.race([drain, sleep(2_000)])
       rmSync(tempRoot, { recursive: true, force: true })
       lastError = error instanceof Error ? error : new Error(String(error))
       if (!(error instanceof PortConflictError) || attempt === maxAttempts) throw lastError
@@ -207,7 +213,14 @@ async function stopTestServer(proc: ReturnType<typeof Bun.spawn>, tempRoot: stri
   try {
     proc.kill('SIGKILL')
   } catch {}
-  await proc.exited
+  await Promise.race([
+    (async () => {
+      try {
+        await proc.exited
+      } catch {}
+    })(),
+    sleep(5_000),
+  ])
   rmSync(tempRoot, { recursive: true, force: true })
 }
 

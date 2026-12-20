@@ -1,20 +1,13 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes } from 'node:crypto'
 import { tokensMatch } from './crypto'
 import { normalizeEmail } from './email'
 import { GitHubOAuth } from './github-oauth'
 
 export { normalizeEmail } from './email'
-export { OAUTH_STATE_COOKIE, OAUTH_STATE_MAX_AGE_SECONDS } from './github-oauth'
 
 export const AUTH_COOKIE = 'ct_user'
 export const AUTH_COOKIE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 export const LOCAL_DEV_EMAIL = 'local@dev.local'
-
-function safeEqual(a: string, b: string): boolean {
-  const left = createHash('sha256').update(a).digest()
-  const right = createHash('sha256').update(b).digest()
-  return timingSafeEqual(left, right)
-}
 
 /**
  * Each signed-in email gets its own saved workspace. The ID is stable across
@@ -113,12 +106,13 @@ export class AllowlistAuth {
     )
   }
 
-  configured(): boolean {
-    return this.githubReady() || this.sharedCodeReady()
-  }
-
   methods(): SignInMethods {
     return { github: this.githubReady(), code: this.sharedCodeReady() }
+  }
+
+  configured(): boolean {
+    const methods = this.methods()
+    return methods.github || methods.code
   }
 
   /** Checks the allowlist and returns the normalized email. */
@@ -142,7 +136,7 @@ export class AllowlistAuth {
     }
     const email = this.allowedEmail(emailInput)
     const code = typeof codeInput === 'string' ? codeInput.trim() : ''
-    const codeMatches = safeEqual(code, this.signInCode)
+    const codeMatches = tokensMatch(code, this.signInCode)
     if (!email || !codeMatches) return { ok: false, error: WRONG_CREDENTIALS }
     return { ok: true, email }
   }

@@ -18,7 +18,6 @@ import {
   auditLog,
   type AuditLog,
   type PruneRemovalReason,
-  type WorkspaceDeleteReason,
 } from './audit'
 import { operatorMetrics, type Metrics } from './metrics'
 import { PinnedDir, readFdLimited } from './pinned-dir'
@@ -442,12 +441,11 @@ export async function resetSavedWorkspace(
 export async function deleteWorkspace(
   id: string,
   dir = defaultWorkspacesDir(),
-  options: WorkspaceObservers & { reason?: WorkspaceDeleteReason } = {},
+  options: WorkspaceObservers = {},
 ): Promise<WorkspaceDeleteResult> {
   if (!ID_PATTERN.test(id)) return { ok: false, error: 'Invalid workspace ID.' }
   const audit = options.audit ?? auditLog
   const metrics = options.metrics ?? operatorMetrics
-  const reason = options.reason ?? 'user'
   let result: WorkspaceDeleteResult
   try {
     result = await withWorkspaceLock(
@@ -480,10 +478,9 @@ export async function deleteWorkspace(
     audit.record({
       event: 'workspace.deleted',
       workspaceId: id,
-      reason,
       ...(result.bytesRemoved > 0 ? { bytes: result.bytesRemoved } : {}),
     })
-    metrics.recordWorkspaceDeleted(reason, result.bytesRemoved)
+    metrics.recordWorkspaceDeleted(result.bytesRemoved)
   }
   return result
 }

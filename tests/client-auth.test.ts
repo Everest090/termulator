@@ -1,34 +1,39 @@
 import { expect, test } from 'bun:test'
 import { resolveAuthResponse } from '../src/client/auth-response'
 
-test('signed-out auth responses keep the configured sign-in methods', () => {
+test('signed-out auth responses keep the available sign-in methods', () => {
   expect(
     resolveAuthResponse(200, {
-      configured: true,
       methods: { github: true, code: false },
       signedIn: false,
     }),
   ).toEqual({
     status: 'signed-out',
-    configured: true,
     methods: { github: true, code: false },
   })
-  expect(resolveAuthResponse(200, { signedIn: false })).toEqual({
+  expect(
+    resolveAuthResponse(200, {
+      methods: { github: false, code: true },
+      signedIn: false,
+    }),
+  ).toEqual({
     status: 'signed-out',
-    configured: true,
     methods: { github: false, code: true },
   })
-  expect(resolveAuthResponse(200, { configured: false, signedIn: false })).toEqual({
+  expect(
+    resolveAuthResponse(200, {
+      methods: { github: false, code: false },
+      signedIn: false,
+    }),
+  ).toEqual({
     status: 'signed-out',
-    configured: false,
-    methods: { github: false, code: true },
+    methods: { github: false, code: false },
   })
 })
 
 test('signed-in auth responses include the email and local flag', () => {
   expect(
     resolveAuthResponse(200, {
-      configured: false,
       signedIn: true,
       email: 'local@dev.local',
       local: true,
@@ -43,7 +48,12 @@ test('signed-in auth responses include the email and local flag', () => {
 
 test('failed or malformed auth responses are unavailable', () => {
   for (const status of [404, 500, 503]) {
-    expect(resolveAuthResponse(status, { signedIn: false })).toEqual({ status: 'unavailable' })
+    expect(
+      resolveAuthResponse(status, {
+        methods: { github: false, code: true },
+        signedIn: false,
+      }),
+    ).toEqual({ status: 'unavailable' })
   }
   for (const body of [
     null,
@@ -53,6 +63,11 @@ test('failed or malformed auth responses are unavailable', () => {
     { signedIn: 'yes' },
     { signedIn: true },
     { signedIn: true, email: '' },
+    { signedIn: false },
+    { signedIn: false, methods: {} },
+    { signedIn: false, methods: { github: true } },
+    { signedIn: false, methods: { github: 'yes', code: false } },
+    { signedIn: false, methods: { github: false, code: 'yes' } },
   ]) {
     expect(resolveAuthResponse(200, body)).toEqual({ status: 'unavailable' })
   }

@@ -5,32 +5,18 @@ import {
   SHARED_CODE_DISABLED,
   SIGN_IN_NOT_CONFIGURED,
   workspaceIdForEmail,
-  type AllowlistAuth,
 } from './auth'
 import { createAuthFlow, type AuthFlowDeps } from './auth-flow'
 import { createGitHubSignIn } from './github-sign-in'
 import {
   clearCookieHeader,
   json,
+  readJsonObject,
   SESSION_COOKIE,
   sessionIdFrom,
 } from './http'
 import { blockedRetrySeconds, normalizeClientIp } from './limits'
 import { logError } from './log'
-import { readBodyLimited } from './upload'
-
-const MAX_SIGN_IN_BODY_BYTES = 4096
-
-export type AuthRoutesDeps = AuthFlowDeps
-
-export type AuthRoutes = {
-  handle(
-    req: Request,
-    url: URL,
-    socketAddress?: string | null,
-  ): Promise<Response | null>
-  currentUser(req: Request): string | null
-}
 
 /**
  * `/api/auth/*` route dispatch, local shared-code sign-in, and sign-out.
@@ -38,61 +24,52 @@ export type AuthRoutes = {
  * same auth-flow helpers for completion, failures, limiter resets, and session
  * teardown.
  */
-export function createAuthRoutes(deps: AuthRoutesDeps): AuthRoutes {
+export function createAuthRoutes(deps: AuthFlowDeps) {
   const { auth, manager, localOpen } = deps
   const flow = createAuthFlow(deps)
   const githubSignIn = createGitHubSignIn({ auth, flow })
-  const decoder = new TextDecoder()
 
   async function handleCodeSignIn(req: Request, ip: string): Promise<Response> {
-    if (!auth.configured()) {
+    const methods = auth.methods()
+    if (!methods.github && !methods.code) {
       flow.recordSignInFailure('not-configured', ip, null)
       return json({ error: SIGN_IN_NOT_CONFIGURED }, 503)
     }
-    if (!auth.methods().code) {
+    if (!methods.code) {
       return json({ error: SHARED_CODE_DISABLED }, 403)
     }
-    let ipRetry: number
-    try {
-      ipRetry = await flow.signInFailuresByIp.retryAfterSeconds(ip)
-    } catch (error) {
-      logError('Could not check sign-in attempts', error)
+    const ipLimit = await flow.checkIpRateLimit(ip, `ip:${ip}`)
+    if (!ipLimit.ok) {
       return json({ error: 'Could not check sign-in attempts. Please try again.' }, 503)
     }
-    if (ipRetry > 0) {
-      const seconds = flow.recordRateLimited(ipRetry, ip, null, `ip:${ip}`)
-      return flow.rateLimitJsonResponse(seconds)
-    }
-    const mediaType = (req.headers.get('content-type') ?? '')
-      .split(';', 1)[0]!
-      .trim()
-      .toLowerCase()
-    if (mediaType !== 'application/json') {
-      return json({ error: 'Send JSON with email and code.' }, 415)
-    }
-    const bodyBytes = await readBodyLimited(req, MAX_SIGN_IN_BODY_BYTES)
-    if (!bodyBytes) {
+    if (ipLimit.retryAfter !== null) return flow.rateLimitJsonResponse(ipLimit.retryAfter)
+    const parsedBody = await readJsonObject(req)
+    if (!parsedBody.ok) {
+      if (parsedBody.status === 415) {
+        return json({ error: 'Send JSON with email and code.' }, 415)
+      }
       await flow.recordFailedAttempt(ip, null)
-      flow.recordSignInFailure('body-too-large', ip, null)
-      return json({ error: 'Request body is too large.' }, 413)
+      flow.recordSignInFailure(
+        parsedBody.status === 413 ? 'body-too-large' : 'bad-request',
+        ip,
+        null,
+      )
+      return json(
+        {
+          error:
+            parsedBody.status === 413
+              ? 'Request body is too large.'
+              : 'Send JSON with email and code.',
+        },
+        parsedBody.status,
+      )
     }
-    const rawBody = decoder.decode(bodyBytes)
-    let body: Record<string, unknown>
-    try {
-      const parsed = JSON.parse(rawBody) as unknown
-      if (!parsed || typeof parsed !== 'object') throw new Error('bad body')
-      body = parsed as Record<string, unknown>
-    } catch {
-      await flow.recordFailedAttempt(ip, null)
-      flow.recordSignInFailure('bad-request', ip, null)
-      return json({ error: 'Send JSON with email and code.' }, 400)
-    }
+    const body = parsedBody.body
     const emailInput = typeof body.email === 'string' ? body.email : ''
     const normalizedEmail = normalizeEmail(emailInput)
-    const attemptedEmail =
-      normalizedEmail ?? (emailInput.trim().toLowerCase().slice(0, 254) || null)
-    const emailKey =
-      normalizedEmail ?? `invalid:${emailInput.trim().toLowerCase().slice(0, 80)}`
+    const lowerEmail = emailInput.trim().toLowerCase()
+    const attemptedEmail = normalizedEmail ?? (lowerEmail.slice(0, 254) || null)
+    const emailKey = normalizedEmail ?? `invalid:${lowerEmail.slice(0, 80)}`
     let retry: number | null
     try {
       retry = await blockedRetrySeconds(
@@ -131,7 +108,6 @@ export function createAuthRoutes(deps: AuthRoutesDeps): AuthRoutes {
         if (req.method !== 'GET') return json({ error: 'Method not allowed.' }, 405)
         const email = flow.currentUser(req)
         return json({
-          configured: auth.configured(),
           methods: auth.methods(),
           signedIn: email !== null,
           ...(email ? { email } : {}),

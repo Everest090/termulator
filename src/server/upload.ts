@@ -1,4 +1,5 @@
 import { closeSync } from 'node:fs'
+import { readBodyLimited } from './http'
 import { PinnedDir, writeAllFd } from './pinned-dir'
 import {
   measurePinnedHome,
@@ -61,42 +62,6 @@ function nameError(name: string): string | null {
     return 'File names cannot contain slashes, backslashes or control characters.'
   }
   return null
-}
-
-export async function readBodyLimited(
-  req: Request,
-  limit: number,
-): Promise<Uint8Array<ArrayBuffer> | null> {
-  const declared = Number(req.headers.get('content-length'))
-  if (Number.isFinite(declared) && declared > limit) return null
-  if (!req.body) return new Uint8Array(0)
-  const reader = req.body.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      if (!value || value.byteLength === 0) continue
-      total += value.byteLength
-      if (total > limit) {
-        await reader.cancel().catch(() => {})
-        return null
-      }
-      chunks.push(value)
-    }
-  } finally {
-    try {
-      reader.releaseLock()
-    } catch {}
-  }
-  const body = new Uint8Array(total)
-  let offset = 0
-  for (const chunk of chunks) {
-    body.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  return body
 }
 
 type ParsedUpload =

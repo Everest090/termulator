@@ -7,14 +7,16 @@ import {
   AUTH_COOKIE_MAX_AGE_SECONDS,
   LOCAL_DEV_EMAIL,
   normalizeEmail,
-  OAUTH_STATE_COOKIE,
-  OAUTH_STATE_MAX_AGE_SECONDS,
   SHARED_CODE_DISABLED,
   sharedCodeAllowed,
   SIGN_IN_NOT_CONFIGURED,
   workspaceIdForEmail,
 } from '../src/server/auth'
-import { GitHubOAuth } from '../src/server/github-oauth'
+import {
+  GitHubOAuth,
+  OAUTH_STATE_COOKIE,
+  OAUTH_STATE_MAX_AGE_SECONDS,
+} from '../src/server/github-oauth'
 import { projectRoot } from '../src/server/container'
 import {
   MAX_REQUESTS_PER_USER,
@@ -482,12 +484,10 @@ test('allowlist sign-in gates the app and rate-limits failed attempts', async ()
   const { base, proc, tempRoot } = await startTestServer()
   try {
     const signedOut = (await (await fetch(`${base}/api/auth/me`)).json()) as {
-      configured: boolean
       methods: { github: boolean; code: boolean }
       signedIn: boolean
     }
     expect(signedOut).toEqual({
-      configured: true,
       methods: { github: false, code: true },
       signedIn: false,
     })
@@ -516,13 +516,11 @@ test('allowlist sign-in gates the app and rate-limits failed attempts', async ()
     const me = (await (
       await fetch(`${base}/api/auth/me`, { headers: { Cookie: cookieHeader(jar) } })
     ).json()) as {
-      configured: boolean
       methods: { github: boolean; code: boolean }
       signedIn: boolean
       email: string
     }
     expect(me).toEqual({
-      configured: true,
       methods: { github: false, code: true },
       signedIn: true,
       email: 'alice@example.test',
@@ -572,11 +570,31 @@ test('sign-in requires JSON and limits repeated malformed requests', async () =>
     expect(plain.status).toBe(415)
     expect(plain.headers.getSetCookie()).toEqual([])
 
-    for (let i = 0; i < MAX_SIGN_IN_FAILURES_PER_IP; i++) {
+    const rejectedBodies = [
+      {
+        body: JSON.stringify({ email: 'alice@example.test', code: 'wrong', pad: 'x'.repeat(5000) }),
+        status: 413,
+        error: 'Request body is too large.',
+      },
+      { body: '{', status: 400, error: 'Send JSON with email and code.' },
+      { body: '[]', status: 400, error: 'Send JSON with email and code.' },
+      { body: 'null', status: 400, error: 'Send JSON with email and code.' },
+    ]
+    for (const item of rejectedBodies) {
       const bad = await fetch(`${base}/api/auth/sign-in`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: '{',
+        body: item.body,
+      })
+      expect(bad.status).toBe(item.status)
+      expect(bad.headers.getSetCookie()).toEqual([])
+      expect(((await bad.json()) as { error: string }).error).toBe(item.error)
+    }
+    for (let i = rejectedBodies.length; i < MAX_SIGN_IN_FAILURES_PER_IP; i++) {
+      const bad = await fetch(`${base}/api/auth/sign-in`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: i % 2 === 0 ? '[]' : '{',
       })
       expect(bad.status).toBe(400)
     }
@@ -600,14 +618,12 @@ test('local development is open without sign-in and uses one local account', asy
   })
   try {
     const me = (await (await fetch(`${base}/api/auth/me`)).json()) as {
-      configured: boolean
       methods: { github: boolean; code: boolean }
       signedIn: boolean
       email: string
       local: boolean
     }
     expect(me).toEqual({
-      configured: false,
       methods: { github: false, code: false },
       signedIn: true,
       email: LOCAL_DEV_EMAIL,
@@ -655,14 +671,12 @@ test('TERMINAL_LOCAL_OPEN opens local development even when sign-in is configure
   const { base, proc, tempRoot } = await startTestServer({ TERMINAL_LOCAL_OPEN: '1' })
   try {
     const me = (await (await fetch(`${base}/api/auth/me`)).json()) as {
-      configured: boolean
       methods: { github: boolean; code: boolean }
       signedIn: boolean
       email: string
       local: boolean
     }
     expect(me).toEqual({
-      configured: true,
       methods: { github: false, code: true },
       signedIn: true,
       email: LOCAL_DEV_EMAIL,
@@ -709,12 +723,10 @@ test('managed runtime requires sign-in even without auth settings or local open'
   })
   try {
     const me = (await (await fetch(`${base}/api/auth/me`)).json()) as {
-      configured: boolean
       methods: { github: boolean; code: boolean }
       signedIn: boolean
     }
     expect(me).toEqual({
-      configured: false,
       methods: { github: false, code: false },
       signedIn: false,
     })
@@ -872,7 +884,7 @@ test('GitHub OAuth signs in only verified allowlisted emails in production', asy
     ],
   })
   try {
-    const { base, proc, tempRoot } = await startTestServer((baseUrl) => ({
+    const { base, proc, tempRoot } = await startTestServer(() => ({
       NODE_ENV: 'production',
       TERMINAL_LOCAL_OPEN: '1',
       TERMINAL_ALLOWED_EMAILS: 'alice@example.test,bob@example.test',
@@ -885,13 +897,11 @@ test('GitHub OAuth signs in only verified allowlisted emails in production', asy
     }))
     try {
       const signedOut = (await (await fetch(`${base}/api/auth/me`)).json()) as {
-        configured: boolean
         methods: { github: boolean; code: boolean }
         signedIn: boolean
       }
       // Production ignores TERMINAL_LOCAL_OPEN and uses GitHub OAuth only.
       expect(signedOut).toEqual({
-        configured: true,
         methods: { github: true, code: false },
         signedIn: false,
       })
@@ -945,13 +955,11 @@ test('GitHub OAuth signs in only verified allowlisted emails in production', asy
       const me = (await (
         await fetch(`${base}/api/auth/me`, { headers: { Cookie: cookieHeader(jar) } })
       ).json()) as {
-        configured: boolean
         methods: { github: boolean; code: boolean }
         signedIn: boolean
         email: string
       }
       expect(me).toEqual({
-        configured: true,
         methods: { github: true, code: false },
         signedIn: true,
         email: 'alice@example.test',
@@ -1062,12 +1070,10 @@ test('production without GitHub OAuth disables shared code and local open', asyn
   })
   try {
     const me = (await (await fetch(`${base}/api/auth/me`)).json()) as {
-      configured: boolean
       methods: { github: boolean; code: boolean }
       signedIn: boolean
     }
     expect(me).toEqual({
-      configured: false,
       methods: { github: false, code: false },
       signedIn: false,
     })

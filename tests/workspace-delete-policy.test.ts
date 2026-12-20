@@ -2,7 +2,7 @@ import { afterEach, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { deleteSavedWorkspaceWithPolicy } from '../src/server/workspace-actions'
+import { handleUserWorkspaceDelete } from '../src/server/workspace-actions'
 
 const WID = '11111111-1111-4111-a111-111111111111'
 const originalWorkspacesDir = process.env.TERMINAL_WORKSPACES_DIR
@@ -20,125 +20,58 @@ function makeTempDir(): string {
   return dir
 }
 
-type PolicySessions = Parameters<typeof deleteSavedWorkspaceWithPolicy>[0]
+type DeleteOptions = Parameters<typeof handleUserWorkspaceDelete>[1]
 
-function fakeSessions(
-  activity: { live?: unknown[]; starting?: boolean; ending?: boolean },
-  end: () => Promise<number> = async () => 1,
-) {
-  let endCalls = 0
-  const sessions: PolicySessions = {
-    getWorkspaceActivity: () =>
-      ({
-        live: [],
-        starting: false,
-        ending: false,
-        ...activity,
-      }) as ReturnType<PolicySessions['getWorkspaceActivity']>,
-    endWorkspaceSessions: async () => {
-      endCalls += 1
-      return await end()
-    },
-  }
-  return { sessions, endCalls: () => endCalls }
+function deleteOptions(activity: { live?: unknown[]; starting?: boolean; ending?: boolean }) {
+  const sessions = {
+    getWorkspaceActivity: () => ({
+      live: [],
+      starting: false,
+      ending: false,
+      ...activity,
+    }),
+  } as unknown as DeleteOptions['sessions']
+  return { sessions, isUploadInProgress: () => false }
 }
 
-test('workspace delete policy rejects an invalid workspace ID', async () => {
-  const { sessions, endCalls } = fakeSessions({})
-  const result = await deleteSavedWorkspaceWithPolicy(sessions, '../bad', {
-    reason: 'operator',
-    force: false,
-    conflictMessage: 'conflict',
-    sessionMessage: 'stopped',
+test('workspace delete rejects an invalid workspace ID and active sessions', async () => {
+  expect(await handleUserWorkspaceDelete('../bad', deleteOptions({}))).toEqual({
+    status: 400,
+    body: { error: 'Invalid workspace ID.' },
   })
-  expect(result).toEqual({ ok: false, status: 400, error: 'Invalid workspace ID.' })
-  expect(endCalls()).toBe(0)
+  for (const activity of [
+    { live: ['session'] },
+    { starting: true },
+    { ending: true },
+  ]) {
+    expect(await handleUserWorkspaceDelete(WID, deleteOptions(activity))).toEqual({
+      status: 409,
+      body: {
+        error:
+          'End the active session before deleting the saved workspace. Exit the shell or wait for it to end.',
+      },
+    })
+  }
 })
 
-test('workspace delete policy refuses an active session without force', async () => {
-  const { sessions, endCalls } = fakeSessions({ live: ['session'] })
-  const result = await deleteSavedWorkspaceWithPolicy(sessions, WID, {
-    reason: 'operator',
-    force: false,
-    conflictMessage: 'This workspace has an active session.',
-    sessionMessage: 'stopped',
+test('workspace delete refuses an upload in progress', async () => {
+  const result = await handleUserWorkspaceDelete(WID, {
+    ...deleteOptions({}),
+    isUploadInProgress: () => true,
   })
   expect(result).toEqual({
-    ok: false,
     status: 409,
-    error: 'This workspace has an active session.',
+    body: { error: 'An upload is in progress for this workspace. Wait for it to finish.' },
   })
-  expect(endCalls()).toBe(0)
 })
 
-test('workspace delete policy returns 503 when ending sessions fails', async () => {
-  const { sessions, endCalls } = fakeSessions({ live: ['session'] }, async () => {
-    throw new Error('end failed')
-  })
-  const result = await deleteSavedWorkspaceWithPolicy(sessions, WID, {
-    reason: 'operator',
-    force: true,
-    conflictMessage: 'conflict',
-    sessionMessage: 'stopped',
-  })
-  expect(result).toEqual({
-    ok: false,
-    status: 503,
-    error: 'Could not end the active session. Try again in a moment.',
-  })
-  expect(endCalls()).toBe(1)
-})
-
-test('workspace delete policy gives up after five busy attempts', async () => {
-  const { sessions, endCalls } = fakeSessions({ live: ['session'] }, async () => 0)
-  const result = await deleteSavedWorkspaceWithPolicy(sessions, WID, {
-    reason: 'operator',
-    force: true,
-    conflictMessage: 'conflict',
-    sessionMessage: 'stopped',
-  })
-  expect(result).toEqual({
-    ok: false,
-    status: 409,
-    error: 'The workspace is busy. Try again in a moment.',
-  })
-  expect(endCalls()).toBe(5)
-})
-
-test('workspace delete policy returns 500 when the workspace store cannot be locked', async () => {
+test('workspace delete returns 500 when the workspace store cannot be locked', async () => {
   const dir = makeTempDir()
   const blocker = join(dir, 'not-a-folder')
   writeFileSync(blocker, 'blocked\n')
   process.env.TERMINAL_WORKSPACES_DIR = blocker
-  const { sessions, endCalls } = fakeSessions({})
-  const result = await deleteSavedWorkspaceWithPolicy(sessions, WID, {
-    reason: 'user',
-    force: false,
-    conflictMessage: 'conflict',
-    sessionMessage: '',
-  })
-  expect(result).toEqual({
-    ok: false,
+  expect(await handleUserWorkspaceDelete(WID, deleteOptions({}))).toEqual({
     status: 500,
-    error: 'Could not delete the saved workspace. Please try again.',
+    body: { error: 'Could not delete the saved workspace. Please try again.' },
   })
-  expect(endCalls()).toBe(0)
-})
-
-test('workspace delete policy rechecks uploads under the lock', async () => {
-  process.env.TERMINAL_WORKSPACES_DIR = makeTempDir()
-  const { sessions, endCalls } = fakeSessions({})
-  const result = await deleteSavedWorkspaceWithPolicy(sessions, WID, {
-    reason: 'user',
-    force: false,
-    conflictMessage: 'conflict',
-    sessionMessage: '',
-    isUploadInProgress: () => true,
-  })
-  expect(result).toEqual({
-    ok: false,
-    status: 409,
-    error: 'An upload is in progress for this workspace. Wait for it to finish.',
-  })
-  expect(endCalls()).toBe(0)
 })

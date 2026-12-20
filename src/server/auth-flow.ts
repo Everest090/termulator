@@ -1,15 +1,17 @@
 import { auditLog, type SignInFailureReason } from './audit'
 import {
   AUTH_COOKIE,
+  AUTH_COOKIE_MAX_AGE_SECONDS,
   LOCAL_DEV_EMAIL,
   workspaceIdForEmail,
   type AllowlistAuth,
 } from './auth'
 import {
-  authCookieHeader,
+  cookieHeader,
   cookieValue,
   json,
-  sessionCookieHeader,
+  SESSION_COOKIE,
+  SESSION_COOKIE_MAX_AGE_SECONDS,
   sessionIdFrom,
 } from './http'
 import { SIGN_IN_WINDOW_MS, type RateLimiter } from './limits'
@@ -49,6 +51,10 @@ export type AuthFlow = {
     attemptedEmail: string | null,
     auditKey: string,
   ): number
+  checkIpRateLimit(
+    ip: string,
+    auditKey: string,
+  ): Promise<{ ok: true; retryAfter: number | null } | { ok: false }>
   rateLimitJsonResponse(seconds: number): Response
 }
 
@@ -103,6 +109,21 @@ export function createAuthFlow(deps: AuthFlowDeps): AuthFlow {
     return seconds
   }
 
+  /** Returns retry seconds when blocked, null when allowed, or ok false on limiter error. */
+  async function checkIpRateLimit(
+    ip: string,
+    auditKey: string,
+  ): Promise<{ ok: true; retryAfter: number | null } | { ok: false }> {
+    try {
+      const retryAfter = await signInFailuresByIp.retryAfterSeconds(ip)
+      if (retryAfter <= 0) return { ok: true, retryAfter: null }
+      return { ok: true, retryAfter: recordRateLimited(retryAfter, ip, null, auditKey) }
+    } catch (error) {
+      logError('Could not check sign-in attempts', error)
+      return { ok: false }
+    }
+  }
+
   function rateLimitJsonResponse(seconds: number): Response {
     return json(
       { error: 'Too many sign-in attempts. Wait a few minutes and try again.' },
@@ -150,8 +171,13 @@ export function createAuthFlow(deps: AuthFlowDeps): AuthFlow {
       )
     }
     return [
-      authCookieHeader(req, auth.createToken(email)),
-      sessionCookieHeader(req, crypto.randomUUID()),
+      cookieHeader(req, AUTH_COOKIE, auth.createToken(email), AUTH_COOKIE_MAX_AGE_SECONDS),
+      cookieHeader(
+        req,
+        SESSION_COOKIE,
+        crypto.randomUUID(),
+        SESSION_COOKIE_MAX_AGE_SECONDS,
+      ),
       ...extraCookies,
     ]
   }
@@ -166,6 +192,7 @@ export function createAuthFlow(deps: AuthFlowDeps): AuthFlow {
     recordFailedAttempt,
     resetFailedAttempts,
     recordRateLimited,
+    checkIpRateLimit,
     rateLimitJsonResponse,
   }
 }

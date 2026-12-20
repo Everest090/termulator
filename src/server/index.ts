@@ -1,3 +1,4 @@
+import { createHmac, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { extname, join, normalize, sep } from 'node:path'
 import { buildWorkspaceZip } from './archive'
@@ -5,7 +6,14 @@ import { AllowlistAuth, sharedCodeAllowed, workspaceIdForEmail } from './auth'
 import { createAuthRoutes } from './auth-routes'
 import { projectRoot } from './container'
 import { tokensMatch } from './crypto'
-import { json, sessionCookieHeader, sessionIdFrom } from './http'
+import {
+  bearerTokenMatches,
+  cookieHeader,
+  json,
+  SESSION_COOKIE,
+  SESSION_COOKIE_MAX_AGE_SECONDS,
+  sessionIdFrom,
+} from './http'
 import {
   API_RATE_WINDOW_MS,
   blockedRetrySeconds,
@@ -51,11 +59,9 @@ import {
 } from './test-hooks'
 import { MAX_UPLOAD_BODY_BYTES, saveUploads } from './upload'
 import {
-  handleOperatorWorkspaceDelete,
   handleUserWorkspaceDelete,
   handleWorkspaceReset,
   UPLOAD_IN_PROGRESS,
-  uploadInProgressBody,
 } from './workspace-actions'
 import {
   measureUsage,
@@ -201,22 +207,13 @@ const rateLimitCleanup = setInterval(() => {
   ]).catch(() => {})
 }, RATE_LIMIT_CLEANUP_MS)
 
-const encoder = new TextEncoder()
-
-// Signs a short-lived token for each session. The token proves that the
+// Signs a per-process token for each session. The token proves that the
 // WebSocket client came from this site, even behind a preview proxy that
-// rewrites the Host header.
-const tokenKey = crypto.subtle.importKey(
-  'raw',
-  crypto.getRandomValues(new Uint8Array(32)),
-  { name: 'HMAC', hash: 'SHA-256' },
-  false,
-  ['sign'],
-)
+// rewrites the Host header. The key is in memory, so tokens end on restart.
+const wsTokenKey = randomBytes(32)
 
-async function wsToken(sessionId: string): Promise<string> {
-  const signature = await crypto.subtle.sign('HMAC', await tokenKey, encoder.encode(sessionId))
-  return Buffer.from(signature).toString('base64url')
+function wsToken(sessionId: string): string {
+  return createHmac('sha256', wsTokenKey).update(sessionId).digest('base64url')
 }
 
 const MIME: Record<string, string> = {
@@ -318,7 +315,7 @@ async function authenticateWorkspaceRequest(
   const limited = await checkApiRateLimit(user, ip)
   if (limited) return limited
   const token = req.headers.get('x-terminal-token')
-  if (!token || !tokensMatch(token, await wsToken(sessionId))) {
+  if (!token || !tokensMatch(token, wsToken(sessionId))) {
     return json({ error: 'Forbidden.' }, 403)
   }
   return { sessionId, workspaceId: workspaceIdForEmail(user) }
@@ -386,7 +383,7 @@ const server = Bun.serve<SocketData>({
       const id = sessionIdFrom(req)
       if (!id) return new Response('Session cookie required', { status: 401 })
       const token = url.searchParams.get('token')
-      if (!token || !tokensMatch(token, await wsToken(id))) {
+      if (!token || !tokensMatch(token, wsToken(id))) {
         return new Response('Forbidden', { status: 403 })
       }
       const ip = normalizeClientIp(req, srv.requestIP(req)?.address)
@@ -411,10 +408,10 @@ const server = Bun.serve<SocketData>({
       const cookies: string[] = []
       let id = sessionIdFrom(req)
       if (!id || manager.reconnectTimedOut(id)) {
-        id = crypto.randomUUID()
-        cookies.push(sessionCookieHeader(req, id))
+        id = randomUUID()
+        cookies.push(cookieHeader(req, SESSION_COOKIE, id, SESSION_COOKIE_MAX_AGE_SECONDS))
       }
-      return json({ token: await wsToken(id) }, 200, cookies)
+      return json({ token: wsToken(id) }, 200, cookies)
     }
 
     if (url.pathname === '/api/ready') {
@@ -463,13 +460,8 @@ const server = Bun.serve<SocketData>({
       if (req.method !== 'GET' && req.method !== 'HEAD') {
         return json({ error: 'Method not allowed.' }, 405)
       }
-      if (metricsToken) {
-        const authorization = (req.headers.get('authorization') ?? '').trim()
-        const match = /^Bearer\s+(.+)$/i.exec(authorization)
-        const supplied = match?.[1]?.trim() ?? ''
-        if (!tokensMatch(supplied, metricsToken)) {
-          return json({ error: 'Not authorized.' }, 401, [], { 'WWW-Authenticate': 'Bearer' })
-        }
+      if (metricsToken && !bearerTokenMatches(req, metricsToken)) {
+        return json({ error: 'Not authorized.' }, 401, [], { 'WWW-Authenticate': 'Bearer' })
       }
       return json({
         ok: true,
@@ -498,7 +490,9 @@ const server = Bun.serve<SocketData>({
           workspaceIdForEmail(user),
         )
       }
-      const cookies = [sessionCookieHeader(req, crypto.randomUUID())]
+      const cookies = [
+        cookieHeader(req, SESSION_COOKIE, randomUUID(), SESSION_COOKIE_MAX_AGE_SECONDS),
+      ]
       return json({ ok: true }, 200, cookies)
     }
 
@@ -512,7 +506,7 @@ const server = Bun.serve<SocketData>({
       const { sessionId, workspaceId } = authz
       if (uploadsInProgress.has(workspaceId)) {
         await discardBody(req)
-        return json(uploadInProgressBody(), UPLOAD_IN_PROGRESS.status)
+        return json(UPLOAD_IN_PROGRESS.body, UPLOAD_IN_PROGRESS.status)
       }
       uploadsInProgress.add(workspaceId)
       try {
@@ -645,14 +639,6 @@ const server = Bun.serve<SocketData>({
         isUploadInProgress: () => uploadsInProgress.has(workspaceId),
       })
       return json(result.body, result.status)
-    }
-
-    if (url.pathname === '/api/operator/workspaces/delete') {
-      const result = await handleOperatorWorkspaceDelete(req, {
-        metricsToken,
-        sessions: manager,
-      })
-      return json(result.body, result.status, [], result.headers ?? {})
     }
 
     if (req.method !== 'GET' && req.method !== 'HEAD') {

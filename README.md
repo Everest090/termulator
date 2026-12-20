@@ -135,8 +135,8 @@ random code in `TERMINAL_SIGN_IN_CODE`, and `TERMINAL_LOCAL_OPEN` is not set.
 `TERMINAL_HOST=0.0.0.0` keeps the cloud preview reachable through the sign-in
 page. Set `TERMINAL_HOST=127.0.0.1` for loopback-only access on a local
 machine; removing it keeps the all-interfaces `0.0.0.0` default when sign-in is
-required. `TERMINAL_METRICS_TOKEN` is also set, so `/api/metrics` and operator
-delete need the bearer token from `.env`. Read the code and token from `.env`;
+required. `TERMINAL_METRICS_TOKEN` is also set, so `/api/metrics` needs the
+bearer token from `.env`. Read the code and token from `.env`;
 do not commit `.env`. Generate values with `openssl rand -hex 16` for the
 sign-in code and `openssl rand -hex 32` for secrets and tokens. Without an
 allowlist and sign-in code, the local runtime opens as `local@dev.local` on
@@ -151,12 +151,12 @@ it takes priority over the local shared code.
 
 ## How it works
 
-- `src/client/main.tsx` — xterm.js terminal view and sign-in form. It shows a
-  "Sign in with GitHub" button when GitHub OAuth is configured, or the local
-  development email and code form. It sends keystrokes and window size over a
-  WebSocket, writes binary frames to the screen, shows the signed-in email or
-  "Local development", and has buttons to upload files, download the workspace
-  as a zip and sign out.
+- `src/client/main.tsx` — app shell: signed-in account, session status, upload,
+  download, reset/delete, new session and sign out. `src/client/sign-in.tsx`
+  shows a "Sign in with GitHub" button when GitHub OAuth is configured, the
+  local development email and code form, or the setup message.
+  `src/client/terminal-connection.ts` owns the xterm.js terminal and WebSocket,
+  sends keystrokes and window size, and writes binary frames to the screen.
 - `src/server/index.ts` — Bun HTTP and WebSocket server. It serves the built
   page, wires the auth routes, checks the allowlist cookie on protected routes
   (or uses the open local account on the local runtime), issues a signed token
@@ -185,8 +185,8 @@ it takes priority over the local shared code.
   tokens never reach the browser.
 - `src/server/http.ts`, `src/server/crypto.ts`, `src/server/log.ts`,
   `src/server/email.ts` — small shared helpers for JSON/redirect/cookie
-  responses, constant-time token comparison, error logging, and email
-  normalization.
+  responses, small JSON request bodies, constant-time token comparison, error
+  logging, and email normalization.
 - `src/server/upload.ts` — checks upload requests: file count, names, sizes,
   workspace limits, and safe writes into the live `/root` folder.
 - `src/server/archive.ts` — builds the workspace zip with the same size limits
@@ -691,8 +691,7 @@ Operators can diagnose abuse and capacity from audit events and counters:
   rejected starts by reason, limit stops by kind (`process`, `memory`, `cpu`,
   `disk`, `output`, `pending-output`, `start-timeout` and `session-time`),
   workspace prune removals by reason with bytes removed, workspace resets and
-  deletes (with bytes and delete reason), and sign-in failures
-  by reason.
+  deletes with bytes removed, and sign-in failures by reason.
   Counters have fixed labels and do not include emails or IPs. Like
   `/api/health`, this route needs no cookie. When `TERMINAL_METRICS_TOKEN` is
   unset, anyone who can reach the server can read `/api/metrics`. Set it to a
@@ -791,35 +790,9 @@ Both actions call `POST /api/workspace/reset` or `POST /api/workspace/delete`
 with the signed-in cookies and the `X-Terminal-Token` header. They count toward
 the same per-user and per-IP request limits as upload and download. A reset
 records `workspace.reset` and adds a reset counter. A delete records
-`workspace.deleted` with reason `user` and adds a delete counter only when a
-saved workspace is removed. A no-op delete returns `deleted: false` with
-`bytesRemoved: 0` and adds no audit event or counter.
-
-Operators can delete one saved workspace and its files without a browser
-cookie. Send `POST /api/operator/workspaces/delete` with
-`Authorization: Bearer <TERMINAL_METRICS_TOKEN>` and JSON containing exactly
-one of `workspaceId` or `email`:
-
-```sh
-curl -X POST https://your-host/api/operator/workspaces/delete \
-  -H "Authorization: Bearer $TERMINAL_METRICS_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"email":"user@example.com","force":false}'
-```
-
-`force` is optional and defaults to `false`. Without `force`, the route returns
-409 when the workspace has a live, starting or ending session. With
-`"force": true`, the server ends those sessions with a normal save, then
-deletes the saved workspace. The response is
-`{ "ok": true, "workspaceId": "...", "deleted": true, "bytesRemoved": 1234, "sessionsEnded": 0 }`.
-A delete records `workspace.deleted` with reason `operator` and adds an
-operator delete counter only when a saved workspace is removed. If no saved
-workspace exists, the response has `deleted: false` and `bytesRemoved: 0`, and
-the server adds no audit event or counter.
-
-A missing or wrong bearer token gets 401 with `WWW-Authenticate: Bearer`. When
-`TERMINAL_METRICS_TOKEN` is unset, the route returns 503. A malformed body or
-fields get 400, a non-JSON body gets 415, and a body over 4 KB gets 413.
+`workspace.deleted` and adds a delete counter only when a saved workspace is
+removed. A no-op delete returns `deleted: false` with `bytesRemoved: 0` and
+adds no audit event or counter.
 
 On a host where the server can write cgroup v2, it creates a `coding-terminal`
 folder in the cgroup mount and a child cgroup for each sandbox. Set
@@ -882,7 +855,7 @@ store.
 
 ## Upload and download files
 
-The page has two buttons: **Upload files** and **Download zip**.
+The top bar has two buttons: **Upload files** and **Download zip**.
 
 **Upload files** sends the files you pick into `/root` of the live container.
 The files show up in the shell at once and are saved with the rest of `/root`

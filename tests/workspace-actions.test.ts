@@ -27,7 +27,7 @@ import {
 
 setDefaultTimeout(90_000)
 
-const OPERATOR_TOKEN = 'operator-test-token-0123456789abcdef'
+const METRICS_TOKEN = 'metrics-test-token-0123456789abcdef'
 
 let base = ''
 let port = 0
@@ -66,7 +66,7 @@ async function jsonBody(response: Response): Promise<Record<string, unknown>> {
 
 async function workspaceChanges(): Promise<Record<string, unknown>> {
   const response = await fetch(`${base}/api/metrics`, {
-    headers: { Authorization: `Bearer ${OPERATOR_TOKEN}` },
+    headers: { Authorization: `Bearer ${METRICS_TOKEN}` },
   })
   expect(response.status).toBe(200)
   const data = await jsonBody(response)
@@ -98,7 +98,7 @@ beforeAll(async () => {
       PORT: String(port),
       TERMINAL_INSTANCES_DIR: instancesDir,
       TERMINAL_WORKSPACES_DIR: workspacesDir,
-      TERMINAL_METRICS_TOKEN: OPERATOR_TOKEN,
+      TERMINAL_METRICS_TOKEN: METRICS_TOKEN,
     },
     stdout: 'ignore',
     stderr: 'ignore',
@@ -301,138 +301,6 @@ test('workspace reset clears live and saved files, and delete waits for an ended
   await exitTerminal(t)
 })
 
-test('operator delete checks auth, validates input, refuses live sessions unless forced, and cleans files', async () => {
-  if (!rootfsReady()) throw new Error('Container image is missing.')
-  const jar: CookieJar = new Map()
-  expect((await signIn(base, jar, 'alice@example.test')).status).toBe(200)
-  const workspaceId = workspaceIdForEmail('alice@example.test')
-  const savedDir = join(workspacesDir, workspaceId)
-  const operatorUrl = `${base}/api/operator/workspaces/delete`
-  const operator = (
-    bodyText: string,
-    options: { auth?: string; contentType?: string; method?: string } = {},
-  ) =>
-    fetch(operatorUrl, {
-      method: options.method ?? 'POST',
-      headers: {
-        'Content-Type': options.contentType ?? 'application/json',
-        ...(options.auth === undefined ? {} : { Authorization: options.auth }),
-      },
-      ...(options.method === 'GET' ? {} : { body: bodyText }),
-    })
-
-  // Create a saved workspace first.
-  let t = await connect(jar)
-  expect((await callUpload(t, 'operator.txt', 'saved for operator\n')).status).toBe(200)
-  await exitTerminal(t)
-  expect(existsSync(join(savedDir, 'root', 'operator.txt'))).toBe(true)
-
-  // Missing, wrong and malformed operator requests are rejected.
-  const missingAuth = await operator(JSON.stringify({ workspaceId }))
-  expect(missingAuth.status).toBe(401)
-  expect(missingAuth.headers.get('www-authenticate')).toBe('Bearer')
-  expect((await operator(JSON.stringify({ workspaceId }), { auth: 'Bearer wrong' })).status).toBe(401)
-  expect(
-    (
-      await operator('', {
-        auth: `Bearer ${OPERATOR_TOKEN}`,
-        method: 'GET',
-        contentType: '',
-      })
-    ).status,
-  ).toBe(405)
-  expect(
-    (
-      await operator(JSON.stringify({ workspaceId }), {
-        auth: `Bearer ${OPERATOR_TOKEN}`,
-        contentType: 'text/plain',
-      })
-    ).status,
-  ).toBe(415)
-  const auth = `Bearer ${OPERATOR_TOKEN}`
-  expect((await operator('{', { auth })).status).toBe(400)
-  expect((await operator('{}', { auth })).status).toBe(400)
-  expect((await operator(JSON.stringify({ workspaceId, email: 'alice@example.test' }), { auth })).status).toBe(400)
-  expect((await operator(JSON.stringify({ workspaceId: '../../escape' }), { auth })).status).toBe(400)
-  expect((await operator(JSON.stringify({ email: 'not-an-email' }), { auth })).status).toBe(400)
-  expect((await operator(JSON.stringify({ email: 'alice@example.test', force: 'yes' }), { auth })).status).toBe(400)
-  expect(
-    (
-      await operator(JSON.stringify({ email: 'alice@example.test', pad: 'x'.repeat(5000) }), {
-        auth,
-      })
-    ).status,
-  ).toBe(413)
-
-  // A live session blocks operator delete without force.
-  t = await connect(jar)
-  const liveUpload = await callUpload(t, 'live.txt', 'live file\n')
-  expect(liveUpload.status).toBe(200)
-  const refused = await operator(JSON.stringify({ email: 'alice@example.test' }), { auth })
-  expect(refused.status).toBe(409)
-  expect((await jsonBody(refused)).error).toContain('active session')
-  expect((await t.run('cat live.txt')).output).toContain('live file')
-  expect(existsSync(join(savedDir, 'root', 'operator.txt'))).toBe(true)
-
-  // Force ends the live session, saves, then removes the saved workspace.
-  const forced = await operator(
-    JSON.stringify({ workspaceId, force: true }),
-    { auth },
-  )
-  expect(forced.status).toBe(200)
-  const forcedBody = await jsonBody(forced)
-  expect(forcedBody).toMatchObject({
-    ok: true,
-    workspaceId,
-    deleted: true,
-    sessionsEnded: 1,
-  })
-  expect(Number(forcedBody.bytesRemoved)).toBeGreaterThan(0)
-  const ended = await waitFor('ended message', () =>
-    t.controls.find((message) => message.type === 'ended'),
-  )
-  if (ended.type === 'ended') {
-    expect(ended.message).toContain('An operator deleted this workspace.')
-    expect(ended.message).not.toContain('files in /root are saved')
-  }
-  await waitFor('instance folder removal', () => !existsSync(join(instancesDir, t.sessionId)))
-  t.close()
-  expect(existsSync(savedDir)).toBe(false)
-
-  // Deleting again is safe and adds no audit event or counter.
-  const changesBeforeNoop = await workspaceChanges()
-  const missing = await operator(JSON.stringify({ workspaceId }), { auth })
-  expect(missing.status).toBe(200)
-  expect(await jsonBody(missing)).toEqual({
-    ok: true,
-    workspaceId,
-    deleted: false,
-    bytesRemoved: 0,
-    sessionsEnded: 0,
-  })
-  expect(await workspaceChanges()).toEqual(changesBeforeNoop)
-
-  // Delete by normalized email works after the session ends.
-  t = await connect(jar)
-  expect((await callUpload(t, 'by-email.txt', 'delete by email\n')).status).toBe(200)
-  await exitTerminal(t)
-  expect(existsSync(savedDir)).toBe(true)
-  const byEmail = await operator(JSON.stringify({ email: '  ALICE@Example.Test  ' }), {
-    auth,
-  })
-  expect(byEmail.status).toBe(200)
-  const byEmailBody = await jsonBody(byEmail)
-  expect(byEmailBody).toMatchObject({
-    ok: true,
-    workspaceId,
-    deleted: true,
-    sessionsEnded: 0,
-  })
-  expect(Number(byEmailBody.bytesRemoved)).toBeGreaterThan(0)
-  expect(existsSync(savedDir)).toBe(false)
-  expect((await operator(JSON.stringify({ email: 'alice@example.test' }), { auth })).status).toBe(200)
-})
-
 test('workspace actions share the API rate limit and return Retry-After', async () => {
   if (!rootfsReady()) throw new Error('Container image is missing.')
   const jar: CookieJar = new Map()
@@ -451,53 +319,6 @@ test('workspace actions share the API rate limit and return Retry-After', async 
   expect(limited.status).toBe(429)
   expect(Number(limited.headers.get('retry-after'))).toBeGreaterThanOrEqual(1)
   expect((await jsonBody(limited)).error).toContain('Too many requests')
-})
-
-test('operator delete is disabled when TERMINAL_METRICS_TOKEN is not set', async () => {
-  const disabledPort = await freePort()
-  const proc = Bun.spawn([process.execPath, 'src/server/index.ts'], {
-    cwd: projectRoot,
-    env: {
-      ...process.env,
-      ...authTestEnv(),
-      PORT: String(disabledPort),
-      TERMINAL_INSTANCES_DIR: join(tempRoot, 'disabled-instances'),
-      TERMINAL_WORKSPACES_DIR: join(tempRoot, 'disabled-workspaces'),
-      TERMINAL_METRICS_TOKEN: '',
-    },
-    stdout: 'ignore',
-    stderr: 'ignore',
-  })
-  try {
-    const response = await waitFor(
-      'disabled operator endpoint',
-      async () => {
-        try {
-          const result = await fetch(
-            `http://127.0.0.1:${disabledPort}/api/operator/workspaces/delete`,
-            {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: 'Bearer anything',
-              },
-              body: JSON.stringify({ workspaceId: workspaceIdForEmail('alice@example.test') }),
-            },
-          )
-          return result.status === 503 ? result : false
-        } catch {
-          return false
-        }
-      },
-      10_000,
-    )
-    expect((await jsonBody(response)).error).toContain('TERMINAL_METRICS_TOKEN')
-  } finally {
-    try {
-      proc.kill('SIGKILL')
-    } catch {}
-    await proc.exited
-  }
 })
 
 async function callUpload(terminal: Terminal, name: string, data: string) {

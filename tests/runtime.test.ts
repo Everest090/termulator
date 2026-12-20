@@ -248,7 +248,7 @@ test('SessionManager starts, writes to, resizes and stops containers through the
   expect(manager.count()).toBe(0)
 })
 
-test('SessionManager reports workspace activity and force end can omit the saved note', async () => {
+test('SessionManager reports workspace activity for starting and live sessions', async () => {
   const runtime = new FakeRuntime()
   const manager = new SessionManager(runtime)
   let releaseStart!: () => void
@@ -269,12 +269,8 @@ test('SessionManager reports workspace activity and force end can omit the saved
     ending: false,
   })
 
-  // Force ending a starting session closes its socket and releases the slot.
-  expect(
-    await manager.endWorkspaceSessions(wid(20), 'An operator deleted this workspace.', {
-      omitSavedNote: true,
-    }),
-  ).toBe(1)
+  // Ending a starting session closes its socket and releases the slot.
+  await manager.endSession(sid(20), 'stopped', 'Test stop.')
   releaseStart()
   await attaching
   await waitFor('late container stop', () => runtime.containers.get(sid(20))?.stopped === true)
@@ -293,17 +289,7 @@ test('SessionManager reports workspace activity and force end can omit the saved
   expect(live.live).toHaveLength(1)
   expect(live.live[0]?.homeDir).toBeNull()
 
-  const ending = manager.endWorkspaceSessions(
-    wid(20),
-    'An operator deleted this workspace. Start a new session to continue.',
-    { omitSavedNote: true },
-  )
-  expect(manager.getWorkspaceActivity(wid(20))).toEqual({
-    live: [],
-    starting: false,
-    ending: true,
-  })
-  expect(await ending).toBe(1)
+  await manager.endSession(sid(21), 'stopped', 'Test stop.')
   expect(manager.getWorkspaceActivity(wid(20))).toEqual({
     live: [],
     starting: false,
@@ -311,10 +297,7 @@ test('SessionManager reports workspace activity and force end can omit the saved
   })
   const ended = liveWs.controls().find((message) => message.type === 'ended')
   expect(ended?.type).toBe('ended')
-  if (ended?.type === 'ended') {
-    expect(ended.message).toContain('An operator deleted this workspace.')
-    expect(ended.message).not.toContain('files in /root are saved')
-  }
+  if (ended?.type === 'ended') expect(ended.message).toContain('Test stop.')
   expect(runtime.containers.get(sid(21))?.stopped).toBe(true)
   expect(manager.count()).toBe(0)
 })

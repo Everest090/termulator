@@ -521,7 +521,7 @@ test('resetSavedWorkspace writes an empty workspace, cleans artifacts and audits
   }
 })
 
-test('deleteWorkspace removes one saved workspace, its artifacts and records the reason', async () => {
+test('deleteWorkspace removes one saved workspace, its artifacts and records the delete', async () => {
   const temp = makeTempRoot('ws-delete-')
   const store = join(temp, 'workspaces')
   try {
@@ -537,7 +537,7 @@ test('deleteWorkspace removes one saved workspace, its artifacts and records the
     mkdirSync(join(keepArtifact, 'root'), { recursive: true })
     const { audit, events, metrics } = collectWorkspaceObservers()
 
-    expect(await deleteWorkspace(WID, store, { audit, metrics, reason: 'operator' })).toEqual({
+    expect(await deleteWorkspace(WID, store, { audit, metrics })).toEqual({
       ok: true,
       deleted: true,
       bytesRemoved: 5432,
@@ -551,14 +551,12 @@ test('deleteWorkspace removes one saved workspace, its artifacts and records the
       expect.objectContaining({
         event: 'workspace.deleted',
         workspaceId: WID,
-        reason: 'operator',
         bytes: 5432,
       }),
     )
     expect(metrics.snapshot().workspaceChanges).toMatchObject({
       deletes: 1,
       bytesDeleted: 5432,
-      deletesByReason: { user: 0, operator: 1 },
     })
 
     // Deleting a missing workspace is safe and adds no event or counter.
@@ -573,7 +571,6 @@ test('deleteWorkspace removes one saved workspace, its artifacts and records the
     expect(changesBeforeNoop).toMatchObject({
       deletes: 1,
       bytesDeleted: 5432,
-      deletesByReason: { user: 0, operator: 1 },
     })
 
     // Leftover artifacts are removed, but the no-op result still adds no event.
@@ -592,11 +589,14 @@ test('deleteWorkspace removes one saved workspace, its artifacts and records the
     expect(isWorkspaceId(WID)).toBe(true)
     expect(isWorkspaceId('../outside')).toBe(false)
 
-    expect(await deleteWorkspace(WID2, store, { audit, metrics, reason: 'user' })).toMatchObject({
+    expect(await deleteWorkspace(WID2, store, { audit, metrics })).toMatchObject({
       ok: true,
       deleted: true,
     })
-    expect(metrics.snapshot().workspaceChanges.deletesByReason).toEqual({ user: 1, operator: 1 })
+    expect(metrics.snapshot().workspaceChanges).toMatchObject({
+      deletes: 2,
+      bytesDeleted: 5442,
+    })
   } finally {
     removeTree(temp)
   }

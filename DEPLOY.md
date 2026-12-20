@@ -14,8 +14,9 @@ The production image builds from these files:
 - Server code: `src/server/`
 - Built page: `dist/` (the image builds it from source)
 
-Do not copy `.env` into the image. The repo `.env` has local preview values,
-including a known sign-in code. The image does not copy it.
+Do not copy `.env` into the image or commit it. The local workspace `.env` is
+ignored and holds private preview values, including a random sign-in code. The
+image does not copy it.
 
 The server needs a persistent writable disk for `TERMINAL_WORKSPACES_DIR`.
 It stores saved workspaces, `.locks/`, and `.limits/state.json` there. The
@@ -96,7 +97,7 @@ command line in production.
 | `PORT` | Optional | No | Whole number from `1` to `65535`; default `3000` |
 | `TERMINAL_MAX_SESSIONS` | Optional | No | Positive whole number, default `10` |
 | `TERMINAL_AUDIT_LOG` | Optional | No | File path on a writable volume, or unset/`-` for stdout |
-| `TERMINAL_METRICS_TOKEN` | Optional; set it to protect metrics and enable operator workspace delete | **Yes** | Bearer token required by `GET /api/metrics` and `POST /api/operator/workspaces/delete` when set; operator delete returns 503 when unset |
+| `TERMINAL_METRICS_TOKEN` | Optional; set it to protect metrics | **Yes** | Bearer token required by `GET /api/metrics` when set |
 | `TRUST_PROXY` | Optional | No | Set to `1` only behind a trusted proxy that sets `X-Forwarded-For` |
 
 Do not set `TERMINAL_LOCAL_OPEN=1` or `TERMINAL_SIGN_IN_CODE` in a deployment.
@@ -468,7 +469,6 @@ updates.
 
 ```json
 {
-  "configured": true,
   "methods": { "github": true, "code": false },
   "signedIn": false
 }
@@ -479,15 +479,8 @@ counters. It needs no cookie. When `TERMINAL_METRICS_TOKEN` is unset, anyone
 who can reach the server can read it. For a public deployment, set
 `TERMINAL_METRICS_TOKEN` to a long random secret and send
 `Authorization: Bearer <token>`. A missing or wrong token returns 401 with
-`WWW-Authenticate: Bearer`. The same token enables
-`POST /api/operator/workspaces/delete`; when the token is unset, that route
-returns 503. The operator route accepts JSON with exactly one of `workspaceId`
-or `email`, plus optional boolean `force`. Without `force` it returns 409 for
-a live, starting or ending session; with `force: true` it ends those sessions
-with a normal save, then deletes the saved workspace and its files. A delete
-of a missing saved workspace returns `deleted: false`, `bytesRemoved: 0` and
-adds no `workspace.deleted` audit event or delete counter. Restrict
-both routes at the reverse proxy as well if they should not be public.
+`WWW-Authenticate: Bearer`. Restrict the route at the reverse proxy as well if
+it should not be public.
 
 **Logs:** Startup log must include `(runtime: managed)`. There must be no
 warning about missing sign-in settings, a missing `E2B_API_KEY`, or a missing

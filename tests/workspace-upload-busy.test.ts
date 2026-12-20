@@ -6,13 +6,12 @@ import {
   handleUserWorkspaceDelete,
   handleWorkspaceReset,
   UPLOAD_IN_PROGRESS,
-  uploadInProgressBody,
 } from '../src/server/workspace-actions'
 
 const WID = '11111111-1111-4111-a111-111111111111'
 const UPLOAD_BUSY_RESPONSE = {
-  status: 409,
-  body: { error: 'An upload is in progress for this workspace. Wait for it to finish.' },
+  status: UPLOAD_IN_PROGRESS.status,
+  body: UPLOAD_IN_PROGRESS.body,
 }
 const originalWorkspacesDir = process.env.TERMINAL_WORKSPACES_DIR
 const tempDirs: string[] = []
@@ -37,7 +36,6 @@ function makeSavedWorkspace(): string {
 function idleSessions() {
   return {
     getWorkspaceActivity: () => ({ live: [], starting: false, ending: false }),
-    endWorkspaceSessions: async () => 0,
   }
 }
 
@@ -54,7 +52,7 @@ function uploadState(initial: boolean) {
 function expectBusy(result: { status: number; body: Record<string, unknown> }) {
   expect(result).toEqual(UPLOAD_BUSY_RESPONSE)
   expect(result.status).toBe(UPLOAD_IN_PROGRESS.status)
-  expect(result.body).toEqual(uploadInProgressBody())
+  expect(result.body).toEqual(UPLOAD_IN_PROGRESS.body)
 }
 
 test('workspace reset refuses an upload that is already in progress before taking the lock', async () => {

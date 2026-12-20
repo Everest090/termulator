@@ -111,8 +111,7 @@ export function SignIn({
         ) : (
           <>
             <p className="auth-copy">
-              Local development sign-in. Enter an approved email and the sign-in code for this
-              server.
+              Enter the approved email and the sign-in code for this server.
             </p>
             <form className="auth-form" onSubmit={(event) => void submit(event)}>
               <label>

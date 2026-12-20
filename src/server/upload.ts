@@ -65,14 +65,16 @@ function nameError(name: string): string | null {
 }
 
 type ParsedUpload =
-  | { ok: true; files: File[]; replaceExisting: boolean }
+  | { ok: true; files: File[]; overwriteNames: Set<string> }
   | { ok: false; status: number; error: string }
 
-function requestsOverwrite(req: Request): boolean {
+function requestedOverwriteNames(req: Request): Set<string> {
   try {
-    return new URL(req.url).searchParams.get('overwrite') === '1'
+    return new Set(
+      new URL(req.url).searchParams.getAll('overwrite').filter((name) => name.length > 0),
+    )
   } catch {
-    return false
+    return new Set()
   }
 }
 
@@ -125,7 +127,7 @@ async function parseUpload(req: Request): Promise<ParsedUpload> {
     }
     files.push(value)
   }
-  return { ok: true, files, replaceExisting: requestsOverwrite(req) }
+  return { ok: true, files, overwriteNames: requestedOverwriteNames(req) }
 }
 
 async function removeStaged(target: UploadTarget, staged: { temp: string }[]): Promise<void> {
@@ -149,7 +151,7 @@ export async function saveUploadsToTarget(
   const parsed = await parseUpload(req)
   if (!parsed.ok) return parsed
   const files = parsed.files
-  const replaceExisting = parsed.replaceExisting
+  const overwriteNames = parsed.overwriteNames
 
   if (!(await target.open())) {
     return fail(409, 'The /root folder is not available. Start a new session or check /root.')
@@ -178,7 +180,7 @@ export async function saveUploadsToTarget(
         if (existing.kind !== 'file') {
           return fail(409, `"${file.name}" already exists in /root and is not a regular file.`)
         }
-        if (!replaceExisting) existingFiles.push(file.name)
+        if (!overwriteNames.has(file.name)) existingFiles.push(file.name)
         nextBytes -= existing.size
       } else {
         nextEntries += 1

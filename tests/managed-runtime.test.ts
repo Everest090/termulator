@@ -391,11 +391,14 @@ const startOptions = (
 
 function uploadRequest(
   files: { name: string; data: string | Uint8Array<ArrayBuffer> }[],
-  overwrite = false,
+  overwrite: string[] = [],
 ): Request {
   const form = new FormData()
   for (const file of files) form.append('files', new File([file.data], file.name))
-  return new Request(`http://upload.test/${overwrite ? '?overwrite=1' : ''}`, {
+  const query = overwrite
+    .map((name) => `overwrite=${encodeURIComponent(name)}`)
+    .join('&')
+  return new Request(`http://upload.test/${query ? `?${query}` : ''}`, {
     method: 'POST',
     body: form,
   })
@@ -1472,13 +1475,22 @@ test('managed workspace uploads, downloads, usage and saved files use the local 
       existing: ['upload.txt'],
     })
     expect(sandbox.files.fileText('/root/upload.txt')).toBe('managed upload\n')
+    const wrongNameUpload = await workspace.upload(
+      uploadRequest([{ name: 'upload.txt', data: 'second upload\n' }], ['other.txt']),
+    )
+    expect(wrongNameUpload).toMatchObject({
+      ok: false,
+      status: 409,
+      existing: ['upload.txt'],
+    })
+    expect(sandbox.files.fileText('/root/upload.txt')).toBe('managed upload\n')
     const replacedUpload = await workspace.upload(
-      uploadRequest([{ name: 'upload.txt', data: 'second upload\n' }], true),
+      uploadRequest([{ name: 'upload.txt', data: 'second upload\n' }], ['upload.txt']),
     )
     expect(replacedUpload).toEqual({ ok: true, files: ['upload.txt'], bytes: 14 })
     expect(sandbox.files.fileText('/root/upload.txt')).toBe('second upload\n')
     const restoreOriginalUpload = await workspace.upload(
-      uploadRequest([{ name: 'upload.txt', data: 'managed upload\n' }], true),
+      uploadRequest([{ name: 'upload.txt', data: 'managed upload\n' }], ['upload.txt']),
     )
     expect(restoreOriginalUpload).toEqual({ ok: true, files: ['upload.txt'], bytes: 15 })
 

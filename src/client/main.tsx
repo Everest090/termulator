@@ -89,6 +89,10 @@ function formatRemaining(ms: number): string {
   return `${minutes}:${seconds.toString().padStart(2, '0')}`
 }
 
+function sessionIsActive(current: TerminalStatus): boolean {
+  return current === 'ready' || current === 'connecting' || current === 'reconnecting'
+}
+
 function App() {
   const fileInputRef = useRef<HTMLInputElement>(null)
   const usageRefreshPausedRef = useRef(false)
@@ -105,8 +109,12 @@ function App() {
   const [resetting, setResetting] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [usage, setUsage] = useState<WorkspaceUsage | null>(null)
+  const [workspaceDeleted, setWorkspaceDeleted] = useState(false)
   const [runtimeName, setRuntimeName] = useState<'local' | 'managed' | null>(null)
   const [displaced, setDisplaced] = useState(false)
+  const [hintOpen, setHintOpen] = useState(
+    () => typeof window === 'undefined' || !window.matchMedia('(max-width: 640px)').matches,
+  )
   const { hostRef, tokenRef, reconnectNowRef } = useTerminalConnection({
     signedIn: auth.status === 'signed-in',
     setStatus,
@@ -131,6 +139,14 @@ function App() {
     return () => {
       cancelled = true
     }
+  }, [])
+
+  useEffect(() => {
+    const query = window.matchMedia('(max-width: 640px)')
+    const sync = () => setHintOpen(!query.matches)
+    sync()
+    query.addEventListener('change', sync)
+    return () => query.removeEventListener('change', sync)
   }, [])
 
   const refreshUsage = useCallback(async () => {
@@ -202,6 +218,14 @@ function App() {
 
   async function startNewSession() {
     if (restarting || signingOut) return
+    if (
+      sessionIsActive(status) &&
+      !window.confirm(
+        'Start a new session? This ends the current session and stops running commands. Files in /root are saved.',
+      )
+    ) {
+      return
+    }
     usageRefreshPausedRef.current = true
     setRestarting(true)
     try {
@@ -218,6 +242,14 @@ function App() {
 
   async function signOut() {
     if (restarting || signingOut) return
+    if (
+      sessionIsActive(status) &&
+      !window.confirm(
+        'Sign out and end the current session? Running commands will stop. Files in /root are saved.',
+      )
+    ) {
+      return
+    }
     usageRefreshPausedRef.current = true
     setSigningOut(true)
     try {
@@ -242,17 +274,20 @@ function App() {
       return
     }
     setUploading(true)
-    const send = (overwrite: boolean) => {
+    const send = (overwrite: string[]) => {
       const form = new FormData()
       for (const file of files) form.append('files', file, file.name)
-      return fetch(`/api/workspace/upload${overwrite ? '?overwrite=1' : ''}`, {
+      const query = overwrite
+        .map((name) => `overwrite=${encodeURIComponent(name)}`)
+        .join('&')
+      return fetch(`/api/workspace/upload${query ? `?${query}` : ''}`, {
         method: 'POST',
         headers: { 'X-Terminal-Token': token },
         body: form,
       })
     }
     try {
-      let response = await send(false)
+      let response = await send([])
       let body = (await response.json().catch(() => null)) as {
         files?: string[]
         error?: string
@@ -275,7 +310,7 @@ function App() {
             setNotice('Upload canceled. Existing files were not changed.')
             return
           }
-          response = await send(true)
+          response = await send(replaced)
           body = (await response.json().catch(() => null)) as typeof body
         }
       }
@@ -302,7 +337,7 @@ function App() {
   }
 
   async function downloadWorkspace() {
-    if (downloading) return
+    if (downloading || resetting || deleting || workspaceDeleted) return
     const token = tokenRef.current
     if (!token) {
       setNotice('Could not download the workspace. Reload the page to try again.')
@@ -400,12 +435,12 @@ function App() {
       setBusy: setDeleting,
       onSuccess: (body) => {
         setUsage(null)
+        setWorkspaceDeleted(true)
         setNotice(
           body.deleted
             ? 'Deleted the saved workspace and its files.'
             : 'There was no saved workspace to delete.',
         )
-        if (status === 'ended') void refreshUsage()
       },
     })
   }
@@ -481,6 +516,76 @@ function App() {
       <code>Delete workspace</code> to remove the saved copy after the session ends.
     </>
   )
+  const hintContent =
+    runtimeName === 'local' ? (
+      <>
+        Each account gets its own container with no network access. It stops after 15 minutes, and
+        gets one CPU core and 60 seconds of total CPU time. It has <code>python3</code>,{' '}
+        <code>node</code> and <code>npm</code>. Sample programs are ready: try{' '}
+        <code>python3 hello.py</code> or <code>node hello.js</code>, or edit them with{' '}
+        <code>vi hello.py</code>. {savedHint}
+      </>
+    ) : runtimeName === 'managed' ? (
+      <>
+        Each account gets its own isolated cloud sandbox with no network access. It stops after 15
+        minutes. The available tools depend on the server template. {savedHint}
+      </>
+    ) : (
+      <>
+        Each account gets its own isolated sandbox with no network access. It stops after 15
+        minutes. {savedHint}
+      </>
+    )
+  const workspaceBusy = resetting || deleting
+  const deleteDisabledReason =
+    status !== 'ended'
+      ? 'Exit the shell to delete the saved workspace.'
+      : uploading
+        ? 'Wait for the upload to finish before deleting the saved workspace.'
+        : ''
+  const actionNote = signingOut
+    ? 'Signing out. Wait for it to finish.'
+    : restarting
+      ? 'Starting a new session. Wait for it to finish.'
+      : workspaceBusy
+        ? 'Wait for the workspace action to finish. Upload and download are paused.'
+        : workspaceDeleted
+          ? 'Saved workspace deleted. Start a new session to upload or download files.'
+          : displaced
+            ? 'This session is open in another window. Reload the page to take over.'
+            : status === 'ended' && uploading
+              ? 'Wait for the upload to finish.'
+              : status === 'ended'
+                ? 'Upload is off after the shell exits. Start a new session to add files. Download and delete are still available.'
+                : ''
+  const uploadTitle = signingOut
+    ? 'Signing out. Wait for it to finish.'
+    : restarting
+      ? 'Starting a new session. Wait for it to finish.'
+      : uploading
+        ? 'Wait for the upload to finish.'
+        : workspaceBusy
+          ? 'Wait for the workspace action to finish.'
+          : displaced
+            ? 'Reload the page to take over this session.'
+            : status !== 'ready'
+              ? 'Start a session before uploading files.'
+              : 'Add files to /root.'
+  const downloadTitle = signingOut
+    ? 'Signing out. Wait for it to finish.'
+    : restarting
+      ? 'Starting a new session. Wait for it to finish.'
+      : displaced
+        ? 'Reload the page to take over this session.'
+        : workspaceDeleted
+          ? 'Start a new session before downloading files.'
+          : workspaceBusy
+            ? 'Wait for the workspace action to finish.'
+            : status === 'connecting' || status === 'reconnecting'
+              ? 'Wait for the session to connect.'
+              : status === 'error'
+                ? 'The session is unavailable. Reload the page to try again.'
+                : 'Download the files in /root as workspace.zip.'
 
   return (
     <main className="app">
@@ -513,7 +618,16 @@ function App() {
             type="button"
             className="tool-button"
             onClick={() => fileInputRef.current?.click()}
-            disabled={uploading || restarting || status !== 'ready'}
+            disabled={
+              uploading ||
+              restarting ||
+              signingOut ||
+              resetting ||
+              deleting ||
+              displaced ||
+              status !== 'ready'
+            }
+            title={uploadTitle}
           >
             {uploading ? 'Uploading…' : 'Upload files'}
           </button>
@@ -531,10 +645,16 @@ function App() {
             disabled={
               downloading ||
               restarting ||
+              signingOut ||
+              resetting ||
+              deleting ||
+              workspaceDeleted ||
+              displaced ||
               status === 'connecting' ||
               status === 'reconnecting' ||
               status === 'error'
             }
+            title={downloadTitle}
           >
             {downloading ? 'Preparing zip…' : 'Download zip'}
           </button>
@@ -565,7 +685,9 @@ function App() {
         </div>
       </header>
 
-      {usage && workspaceView && (
+      {actionNote && <p className="action-note">{actionNote}</p>}
+
+      {!workspaceDeleted && usage && workspaceView && (
         <section
           className={`workspace-panel workspace-${workspaceView.level}`}
           aria-label="Workspace size and limits"
@@ -596,7 +718,9 @@ function App() {
                 type="button"
                 className="workspace-action"
                 onClick={() => void resetWorkspace()}
-                disabled={resetting || deleting || restarting || uploading}
+                disabled={
+                  resetting || deleting || restarting || signingOut || uploading || displaced
+                }
                 title="Remove all files in /root and the saved copy."
               >
                 {resetting ? 'Resetting…' : 'Reset workspace'}
@@ -605,17 +729,31 @@ function App() {
                 type="button"
                 className="workspace-action workspace-action-danger"
                 onClick={() => void deleteWorkspace()}
-                disabled={deleting || resetting || restarting || uploading || status !== 'ended'}
+                disabled={
+                  deleting ||
+                  resetting ||
+                  restarting ||
+                  signingOut ||
+                  uploading ||
+                  displaced ||
+                  status !== 'ended'
+                }
                 title={
                   status === 'ended'
                     ? 'Delete the saved workspace and all its files.'
                     : 'Exit the shell session before deleting the saved workspace.'
                 }
+                aria-describedby={deleteDisabledReason ? 'delete-workspace-help' : undefined}
               >
                 {deleting ? 'Deleting…' : 'Delete workspace'}
               </button>
             </div>
           </div>
+          {deleteDisabledReason && (
+            <p className="workspace-note" id="delete-workspace-help">
+              {deleteDisabledReason}
+            </p>
+          )}
           <div
             className="workspace-meter"
             role="progressbar"
@@ -658,27 +796,16 @@ function App() {
       <p className="notice" role="status" aria-live="polite">
         {notice}
       </p>
-      <p className="hint">
-        {runtimeName === 'local' ? (
-          <>
-            Each account gets its own container with no network access. It stops after 15 minutes,
-            and gets one CPU core and 60 seconds of total CPU time. It has <code>python3</code>,{' '}
-            <code>node</code> and <code>npm</code>. Sample programs are ready: try{' '}
-            <code>python3 hello.py</code> or <code>node hello.js</code>, or edit them with{' '}
-            <code>vi hello.py</code>. {savedHint}
-          </>
-        ) : runtimeName === 'managed' ? (
-          <>
-            Each account gets its own isolated cloud sandbox with no network access. It stops
-            after 15 minutes. The available tools depend on the server template. {savedHint}
-          </>
-        ) : (
-          <>
-            Each account gets its own isolated sandbox with no network access. It stops after 15
-            minutes. {savedHint}
-          </>
-        )}
-      </p>
+      <details
+        className="hint-details"
+        open={hintOpen}
+        onToggle={(event) => {
+          if (event.currentTarget.open !== hintOpen) setHintOpen(event.currentTarget.open)
+        }}
+      >
+        <summary>About this sandbox</summary>
+        <p className="hint">{hintContent}</p>
+      </details>
     </main>
   )
 }

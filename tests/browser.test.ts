@@ -252,14 +252,28 @@ async function waitForWorkspacePanel(page: Page): Promise<void> {
     .waitFor({ timeout: 15_000 })
 }
 
-async function acceptNextConfirm(page: Page, buttonName: string, messagePart: string): Promise<void> {
+async function answerNextConfirm(
+  page: Page,
+  buttonName: string,
+  messagePart: string,
+  decision: 'accept' | 'dismiss',
+): Promise<void> {
   let message = ''
   page.once('dialog', async (dialog) => {
     message = dialog.message()
-    await dialog.accept()
+    if (decision === 'accept') await dialog.accept()
+    else await dialog.dismiss()
   })
   await page.getByRole('button', { name: buttonName, exact: true }).click()
   await waitFor(`confirm dialog for ${buttonName}`, () => message.includes(messagePart), 5_000)
+}
+
+function acceptNextConfirm(page: Page, buttonName: string, messagePart: string): Promise<void> {
+  return answerNextConfirm(page, buttonName, messagePart, 'accept')
+}
+
+function dismissNextConfirm(page: Page, buttonName: string, messagePart: string): Promise<void> {
+  return answerNextConfirm(page, buttonName, messagePart, 'dismiss')
 }
 
 async function uploadThroughPage(page: Page, path: string, name: string): Promise<void> {
@@ -268,6 +282,30 @@ async function uploadThroughPage(page: Page, path: string, name: string): Promis
   const chooser = await chooserPromise
   await chooser.setFiles(path)
   await waitForNotice(page, `Uploaded to /root: ${name}`)
+}
+
+async function uploadWithReplacePrompt(
+  page: Page,
+  path: string,
+  name: string,
+  accept: boolean,
+): Promise<void> {
+  let message = ''
+  page.once('dialog', async (dialog) => {
+    message = dialog.message()
+    if (accept) await dialog.accept()
+    else await dialog.dismiss()
+  })
+  const chooserPromise = page.waitForEvent('filechooser')
+  await page.getByRole('button', { name: 'Upload files', exact: true }).click()
+  const chooser = await chooserPromise
+  await chooser.setFiles(path)
+  await waitFor(`replace confirm for ${name}`, () => message.includes(`- ${name}`), 5_000)
+  if (accept) {
+    await waitForNotice(page, `Uploaded to /root: ${name} (replaced existing file).`)
+  } else {
+    await waitForNotice(page, 'Upload canceled. Existing files were not changed.')
+  }
 }
 
 browserTest('sign-in page retries after an auth check failure and after a wrong code', async () => {
@@ -292,6 +330,8 @@ browserTest('sign-in page retries after an auth check failure and after a wrong 
     await page.getByRole('alert').filter({ hasText: 'Could not reach the terminal server.' }).waitFor()
     await page.getByRole('button', { name: 'Try again', exact: true }).click()
     await page.getByRole('heading', { name: 'Sign in', exact: true }).waitFor()
+    await page.getByText('Enter the approved email and the sign-in code for this server.').waitFor()
+    expect(await page.getByText('Local development sign-in').count()).toBe(0)
     expect(failedOnce).toBe(true)
 
     await page.getByLabel('Email address').fill('alice@example.test')
@@ -426,12 +466,23 @@ browserTest('uploaded files appear in the terminal and in the downloaded workspa
       const tag = Math.random().toString(36).slice(2, 8)
       const name = `page-upload-${tag}.txt`
       const content = `uploaded from the browser ${tag}\n`
+      const updatedContent = `updated from the browser ${tag}\n`
       const uploadPath = join(server.dir, name)
       writeFileSync(uploadPath, content)
       await uploadThroughPage(page, uploadPath, name)
 
       await runTaggedCommand(page, 'CAT', `cat /root/${name}`)
       expect(await terminalText(page)).toContain(content.trim())
+
+      await uploadWithReplacePrompt(page, uploadPath, name, false)
+      await runTaggedCommand(page, 'UNCHANGED', `cat /root/${name}`)
+      expect(await terminalText(page)).toContain(content.trim())
+      expect(await terminalText(page)).not.toContain(updatedContent.trim())
+
+      writeFileSync(uploadPath, updatedContent)
+      await uploadWithReplacePrompt(page, uploadPath, name, true)
+      await runTaggedCommand(page, 'UPDATED', `cat /root/${name}`)
+      expect(await terminalText(page)).toContain(updatedContent.trim())
 
       const downloadPromise = page.waitForEvent('download')
       await page.getByRole('button', { name: 'Download zip', exact: true }).click()
@@ -441,7 +492,7 @@ browserTest('uploaded files appear in the terminal and in the downloaded workspa
       await download.saveAs(zipPath)
       const zip = await verifyZip(zipPath)
       expect(zip.names).toContain(name)
-      expect(zip.texts[name]).toBe(content)
+      expect(zip.texts[name]).toBe(updatedContent)
       await waitForNotice(page, 'Downloaded workspace.zip.')
     },
     { acceptDownloads: true },
@@ -453,6 +504,10 @@ browserTest('reset and delete workspace act from the page and remove saved files
   await withPage(activeBrowser, async ({ server, page }) => {
     await signInThroughPage(page, server.base)
     await waitForWorkspacePanel(page)
+    await page.getByText('Exit the shell to delete the saved workspace.').waitFor()
+    expect(await page.getByRole('button', { name: 'Delete workspace', exact: true }).isDisabled()).toBe(
+      true,
+    )
 
     const tag = Math.random().toString(36).slice(2, 8)
     const resetName = `page-reset-${tag}.txt`
@@ -493,15 +548,92 @@ browserTest('reset and delete workspace act from the page and remove saved files
       'Delete the saved workspace and all its files?',
     )
     await waitForNotice(page, 'Deleted the saved workspace and its files.')
+    expect(await page.getByRole('region', { name: 'Workspace size and limits' }).count()).toBe(0)
+    expect(await page.getByRole('button', { name: 'Download zip', exact: true }).isDisabled()).toBe(
+      true,
+    )
+    await page
+      .getByText('Saved workspace deleted. Start a new session to upload or download files.')
+      .waitFor()
 
     await page.getByRole('button', { name: 'New session', exact: true }).click()
     await waitForStatus(page, 'Connected')
     await waitForTerminal(page, 'dev@box:')
+    await waitForWorkspacePanel(page)
     const afterDeleteTag = await runTaggedCommand(
       page,
       'AFTER-DELETE',
       `test -e /root/${savedName} && echo KEPT-$T || echo REMOVED-$T`,
     )
     expect(await terminalText(page)).toContain(`REMOVED-${afterDeleteTag}`)
+  })
+})
+
+browserTest('active session actions ask first and phone layout stays compact', async () => {
+  const activeBrowser = requireBrowser()
+  await withPage(activeBrowser, async ({ server, page }) => {
+    await signInThroughPage(page, server.base)
+    await waitForWorkspacePanel(page)
+
+    await dismissNextConfirm(page, 'New session', 'Start a new session?')
+    await waitForStatus(page, 'Connected')
+    await dismissNextConfirm(page, 'Sign out', 'Sign out and end the current session?')
+    await waitForStatus(page, 'Connected')
+    await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor()
+
+    let releaseReset!: () => void
+    const resetGate = new Promise<void>((resolve) => {
+      releaseReset = resolve
+    })
+    await page.route('**/api/workspace/reset', async (route) => {
+      await resetGate
+      await route.continue()
+    })
+    try {
+      await acceptNextConfirm(page, 'Reset workspace', 'Reset the workspace?')
+      await page
+        .getByText('Wait for the workspace action to finish. Upload and download are paused.')
+        .waitFor()
+      expect(await page.getByRole('button', { name: 'Upload files', exact: true }).isDisabled()).toBe(
+        true,
+      )
+      expect(await page.getByRole('button', { name: 'Download zip', exact: true }).isDisabled()).toBe(
+        true,
+      )
+    } finally {
+      releaseReset()
+      await page.unroute('**/api/workspace/reset')
+    }
+    await waitForNotice(page, 'Workspace reset.')
+
+    await page.setViewportSize({ width: 390, height: 844 })
+    const summary = page.locator('.hint-details summary')
+    await summary.waitFor({ state: 'visible' })
+    expect(await summary.innerText()).toContain('About this sandbox')
+    const hint = page.locator('.hint')
+    expect(await hint.isVisible()).toBe(false)
+    await summary.click()
+    await waitFor('expanded sandbox hint', () => hint.isVisible(), 3_000)
+    const smallTargets = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('.tool-button, .new-session, .workspace-action'))
+        .filter((element) => (element as HTMLElement).offsetParent !== null)
+        .map((element) => ({
+          label: element.textContent?.trim() ?? '',
+          height: Math.round(element.getBoundingClientRect().height),
+        }))
+        .filter((item) => item.height < 44),
+    )
+    expect(smallTargets).toEqual([])
+
+    const newSessionLoaded = page.waitForEvent('load')
+    await acceptNextConfirm(page, 'New session', 'Start a new session?')
+    await newSessionLoaded
+    await waitForStatus(page, 'Connected')
+    await waitForTerminal(page, 'dev@box:')
+
+    const signOutLoaded = page.waitForEvent('load')
+    await acceptNextConfirm(page, 'Sign out', 'Sign out and end the current session?')
+    await signOutLoaded
+    await page.getByRole('heading', { name: 'Sign in', exact: true }).waitFor()
   })
 })

@@ -129,8 +129,8 @@ body {
   font: inherit;
   font-size: 13px;
   font-weight: 600;
-  min-height: 36px;
-  padding: 8px 14px;
+  min-height: 40px;
+  padding: 9px 14px;
   border: 0;
   border-radius: 8px;
   color: #1b1304;
@@ -151,8 +151,8 @@ body {
   font: inherit;
   font-size: 13px;
   font-weight: 600;
-  min-height: 36px;
-  padding: 8px 14px;
+  min-height: 40px;
+  padding: 9px 14px;
   border: 1px solid var(--line);
   border-radius: 8px;
   color: var(--text);
@@ -208,7 +208,8 @@ body {
   font: inherit;
   font-size: 12px;
   font-weight: 600;
-  padding: 5px 10px;
+  min-height: 38px;
+  padding: 8px 11px;
   border: 1px solid var(--line);
   border-radius: 7px;
   color: var(--muted);
@@ -367,11 +368,29 @@ body {
   height: 100%;
 }
 
+.action-note,
+.workspace-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
 .notice {
   margin: 0;
   min-height: 1.5em;
   font-size: 13px;
   color: var(--muted);
+}
+
+.hint-details {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--faint);
+}
+
+.hint-details summary {
+  display: none;
 }
 
 .hint {
@@ -499,6 +518,32 @@ body {
 
   .session-info {
     gap: 10px;
+  }
+
+  .tool-button,
+  .new-session,
+  .workspace-action {
+    min-height: 44px;
+  }
+
+  .workspace-action {
+    padding: 9px 12px;
+  }
+
+  .hint-details summary {
+    display: list-item;
+    min-height: 44px;
+    line-height: 44px;
+    margin-left: 4px;
+    cursor: pointer;
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 600;
+    user-select: none;
+  }
+
+  .hint-details[open] summary {
+    margin-bottom: 2px;
   }
 
   .terminal-shell {

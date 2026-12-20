@@ -113,11 +113,14 @@ test('file uploads and workspace zip downloads check paths, sizes and auth', asy
     const uploadForm = (
       t: Terminal,
       files: { name: string; data: string | Uint8Array<ArrayBuffer> }[],
-      overwrite = false,
+      overwrite: string[] = [],
     ) => {
       const form = new FormData()
       for (const file of files) form.append('files', new File([file.data], file.name))
-      return fetch(`${base}/api/workspace/upload${overwrite ? '?overwrite=1' : ''}`, {
+      const query = overwrite
+        .map((name) => `overwrite=${encodeURIComponent(name)}`)
+        .join('&')
+      return fetch(`${base}/api/workspace/upload${query ? `?${query}` : ''}`, {
         method: 'POST',
         headers: uploadHeaders(t),
         body: form,
@@ -417,6 +420,15 @@ test('file uploads and workspace zip downloads check paths, sizes and auth', asy
     })
     expect(readFileSync(join(home, 'note.txt'), 'utf8')).toBe('first upload\n')
 
+    const wrongNameOverwrite = await uploadForm(
+      a,
+      [{ name: 'note.txt', data: 'wrong overwrite name\n' }],
+      ['other.txt'],
+    )
+    expect(wrongNameOverwrite.status).toBe(409)
+    expect(await wrongNameOverwrite.json()).toMatchObject({ existing: ['note.txt'] })
+    expect(readFileSync(join(home, 'note.txt'), 'utf8')).toBe('first upload\n')
+
     const mixedConflict = await uploadForm(a, [
       { name: 'note.txt', data: 'second version\n' },
       { name: 'mixed-new.txt', data: 'new file\n' },
@@ -429,7 +441,7 @@ test('file uploads and workspace zip downloads check paths, sizes and auth', asy
     const overwrite = await uploadForm(
       a,
       [{ name: 'note.txt', data: 'second version\n' }],
-      true,
+      ['note.txt'],
     )
     expect(overwrite.status).toBe(200)
     expect(readFileSync(join(home, 'note.txt'), 'utf8')).toBe('second version\n')
@@ -467,12 +479,12 @@ test('file uploads and workspace zip downloads check paths, sizes and auth', asy
     expect(readFileSync(join(home, 'note.txt'), 'utf8')).toBe('second version\n')
 
     // A folder or a symlink with the same name cannot be replaced, even when overwrite is set.
-    const overFolder = await uploadForm(a, [{ name: 'notes', data: 'x' }], true)
+    const overFolder = await uploadForm(a, [{ name: 'notes', data: 'x' }], ['notes'])
     expect(overFolder.status).toBe(409)
     expect(((await overFolder.json()) as { error: string }).error).toContain('folder')
     expect(lstatSync(join(home, 'notes')).isDirectory()).toBe(true)
 
-    const overLink = await uploadForm(a, [{ name: 'link', data: 'x' }], true)
+    const overLink = await uploadForm(a, [{ name: 'link', data: 'x' }], ['link'])
     expect(overLink.status).toBe(409)
     expect(((await overLink.json()) as { error: string }).error).toContain('link')
     expect(lstatSync(join(home, 'link')).isSymbolicLink()).toBe(true)

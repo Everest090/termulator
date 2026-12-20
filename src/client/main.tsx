@@ -89,8 +89,10 @@ function formatRemaining(ms: number): string {
   return `${minutes}:${seconds.toString().padStart(2, '0')}`
 }
 
-function sessionIsActive(current: TerminalStatus): boolean {
-  return current === 'ready' || current === 'connecting' || current === 'reconnecting'
+// A session is running while connected or while reconnecting, when the server
+// keeps the shell alive. A sandbox that is still starting has no shell to stop.
+function sessionIsRunning(current: TerminalStatus): boolean {
+  return current === 'ready' || current === 'reconnecting'
 }
 
 function App() {
@@ -208,7 +210,7 @@ function App() {
   async function startNewSession() {
     if (restarting || signingOut) return
     if (
-      sessionIsActive(status) &&
+      sessionIsRunning(status) &&
       !window.confirm(
         'Start a new session? This ends the current session and stops running commands. Files in /root are saved.',
       )
@@ -232,7 +234,7 @@ function App() {
   async function signOut() {
     if (restarting || signingOut) return
     if (
-      sessionIsActive(status) &&
+      sessionIsRunning(status) &&
       !window.confirm(
         'Sign out and end the current session? Running commands will stop. Files in /root are saved.',
       )

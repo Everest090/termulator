@@ -648,3 +648,61 @@ browserTest('active session actions ask first and phone layout stays compact', a
     await page.getByRole('heading', { name: 'Sign in', exact: true }).waitFor()
   })
 })
+
+browserTest('session end confirmations show only while a shell session is running', async () => {
+  const activeBrowser = requireBrowser()
+  await withPage(activeBrowser, async ({ server, page }) => {
+    const dialogs: string[] = []
+    page.on('dialog', async (dialog) => {
+      dialogs.push(dialog.message())
+      await dialog.dismiss()
+    })
+
+    // Hold /api/session so the page stays in "Starting sandbox" long enough to
+    // click Sign out before any shell is running.
+    let releaseSession!: () => void
+    let sessionRouteDone: Promise<void> | null = null
+    const sessionGate = new Promise<void>((resolve) => {
+      releaseSession = resolve
+    })
+    const sessionHandler = (route: Route) => {
+      sessionRouteDone = (async () => {
+        await sessionGate
+        await route.continue().catch(() => {})
+      })()
+      return sessionRouteDone
+    }
+    await page.route('**/api/session', sessionHandler)
+    try {
+      await page.goto(server.base)
+      await page.getByLabel('Email address').waitFor({ timeout: 15_000 })
+      await page.getByLabel('Email address').fill('alice@example.test')
+      await page.getByLabel('Sign-in code').fill(TEST_SIGN_IN_CODE)
+      await page.getByRole('button', { name: 'Sign in', exact: true }).click()
+      await waitForStatus(page, 'Starting sandbox')
+      await page.getByRole('button', { name: 'Sign out', exact: true }).click()
+      await page.getByRole('heading', { name: 'Sign in', exact: true }).waitFor({ timeout: 10_000 })
+      expect(dialogs).toEqual([])
+    } finally {
+      releaseSession()
+      // Let the held request finish before removing the route.
+      if (sessionRouteDone) await sessionRouteDone
+      await page.unroute('**/api/session', sessionHandler)
+    }
+
+    await signInThroughPage(page, server.base)
+    await runTerminalCommand(page, 'exit 0')
+    await waitForStatus(page, 'Session ended')
+    await page.getByRole('button', { name: 'New session', exact: true }).click()
+    await waitForStatus(page, 'Connected')
+    await waitForTerminal(page, 'dev@box:')
+
+    await runTerminalCommand(page, 'exit 0')
+    await waitForStatus(page, 'Session ended')
+    const signedOut = page.waitForEvent('load')
+    await page.getByRole('button', { name: 'Sign out', exact: true }).click()
+    await signedOut
+    await page.getByRole('heading', { name: 'Sign in', exact: true }).waitFor({ timeout: 10_000 })
+    expect(dialogs).toEqual([])
+  })
+})
